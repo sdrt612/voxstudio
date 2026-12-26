@@ -1,0 +1,3429 @@
+{
+  "contract_version": "0.1.0",
+  "enums": {
+    "ProjectMode": [
+      "audiobook",
+      "radio_drama",
+      "video_dubbing"
+    ],
+    "ReviewStage": [
+      "draft",
+      "review_1",
+      "review_2",
+      "review_3",
+      "final"
+    ],
+    "ReviewStatus": [
+      "open",
+      "resolved"
+    ],
+    "LoudnessPreset": [
+      "broadcast_ebu",
+      "broadcast_atsc",
+      "podcast_drama",
+      "web_streaming"
+    ],
+    "PluginCapability": [
+      "tts",
+      "audio_process",
+      "asr_qa",
+      "llm",
+      "media_search",
+      "audio_fx"
+    ],
+    "PluginProviderType": [
+      "mock",
+      "http",
+      "builtin"
+    ],
+    "AssetKind": [
+      "voice_master",
+      "dialogue_take",
+      "bgm",
+      "sfx",
+      "room_tone",
+      "video",
+      "ir_impulse",
+      "export_master"
+    ],
+    "EffectTier": [
+      "web_ir_preset",
+      "builtin_dsp",
+      "external_vst"
+    ],
+    "TrackType": [
+      "dialogue_main",
+      "dialogue_overlap",
+      "sfx_anchored",
+      "bgm",
+      "room_tone"
+    ],
+    "CanvasNodeType": [
+      "script_node",
+      "character_voice_node",
+      "take_compare_node",
+      "audio_fx_node",
+      "music_sfx_node",
+      "review_sticky_node"
+    ],
+    "ProjectRole": [
+      "owner",
+      "director",
+      "editor",
+      "sound_designer",
+      "reviewer"
+    ],
+    "AudioProcessOperation": [
+      "super_resolution",
+      "denoise",
+      "stem_separation"
+    ]
+  },
+  "models": {
+    "Project": {
+      "$defs": {
+        "Episode": {
+          "properties": {
+            "episode_id": {
+              "title": "Episode Id",
+              "type": "string"
+            },
+            "project_id": {
+              "title": "Project Id",
+              "type": "string"
+            },
+            "title": {
+              "title": "Title",
+              "type": "string"
+            },
+            "episode_number": {
+              "default": 1,
+              "minimum": 1,
+              "title": "Episode Number",
+              "type": "integer"
+            },
+            "review_stage": {
+              "$ref": "#/$defs/ReviewStage",
+              "default": "draft"
+            },
+            "script_ir": {
+              "anyOf": [
+                {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Script Ir"
+            },
+            "canvas_graph": {
+              "anyOf": [
+                {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Canvas Graph"
+            },
+            "timeline_json": {
+              "anyOf": [
+                {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Timeline Json"
+            },
+            "snapshots": {
+              "items": {
+                "$ref": "#/$defs/VersionSnapshot"
+              },
+              "title": "Snapshots",
+              "type": "array"
+            },
+            "created_at": {
+              "format": "date-time",
+              "title": "Created At",
+              "type": "string"
+            },
+            "updated_at": {
+              "format": "date-time",
+              "title": "Updated At",
+              "type": "string"
+            }
+          },
+          "required": [
+            "episode_id",
+            "project_id",
+            "title"
+          ],
+          "title": "Episode",
+          "type": "object"
+        },
+        "PluginCapability": {
+          "enum": [
+            "tts",
+            "audio_process",
+            "asr_qa",
+            "llm",
+            "media_search",
+            "audio_fx"
+          ],
+          "title": "PluginCapability",
+          "type": "string"
+        },
+        "PluginUsageRecord": {
+          "properties": {
+            "plugin_id": {
+              "title": "Plugin Id",
+              "type": "string"
+            },
+            "capability": {
+              "$ref": "#/$defs/PluginCapability"
+            },
+            "call_count": {
+              "default": 0,
+              "minimum": 0,
+              "title": "Call Count",
+              "type": "integer"
+            },
+            "total_duration_ms": {
+              "default": 0,
+              "minimum": 0,
+              "title": "Total Duration Ms",
+              "type": "integer"
+            },
+            "estimated_cost_usd": {
+              "default": 0.0,
+              "minimum": 0.0,
+              "title": "Estimated Cost Usd",
+              "type": "number"
+            }
+          },
+          "required": [
+            "plugin_id",
+            "capability"
+          ],
+          "title": "PluginUsageRecord",
+          "type": "object"
+        },
+        "ProjectMember": {
+          "properties": {
+            "user_id": {
+              "title": "User Id",
+              "type": "string"
+            },
+            "display_name": {
+              "title": "Display Name",
+              "type": "string"
+            },
+            "role": {
+              "$ref": "#/$defs/ProjectRole",
+              "default": "editor"
+            }
+          },
+          "required": [
+            "user_id",
+            "display_name"
+          ],
+          "title": "ProjectMember",
+          "type": "object"
+        },
+        "ProjectMode": {
+          "enum": [
+            "audiobook",
+            "radio_drama",
+            "video_dubbing"
+          ],
+          "title": "ProjectMode",
+          "type": "string"
+        },
+        "ProjectRole": {
+          "enum": [
+            "owner",
+            "director",
+            "editor",
+            "sound_designer",
+            "reviewer"
+          ],
+          "title": "ProjectRole",
+          "type": "string"
+        },
+        "ReviewStage": {
+          "enum": [
+            "draft",
+            "review_1",
+            "review_2",
+            "review_3",
+            "final"
+          ],
+          "title": "ReviewStage",
+          "type": "string"
+        },
+        "VersionSnapshot": {
+          "properties": {
+            "snapshot_id": {
+              "title": "Snapshot Id",
+              "type": "string"
+            },
+            "episode_id": {
+              "title": "Episode Id",
+              "type": "string"
+            },
+            "version_number": {
+              "minimum": 1,
+              "title": "Version Number",
+              "type": "integer"
+            },
+            "label": {
+              "title": "Label",
+              "type": "string"
+            },
+            "created_by": {
+              "title": "Created By",
+              "type": "string"
+            },
+            "created_at": {
+              "format": "date-time",
+              "title": "Created At",
+              "type": "string"
+            },
+            "payload": {
+              "additionalProperties": true,
+              "title": "Payload",
+              "type": "object"
+            }
+          },
+          "required": [
+            "snapshot_id",
+            "episode_id",
+            "version_number",
+            "label",
+            "created_by"
+          ],
+          "title": "VersionSnapshot",
+          "type": "object"
+        }
+      },
+      "properties": {
+        "project_id": {
+          "title": "Project Id",
+          "type": "string"
+        },
+        "title": {
+          "title": "Title",
+          "type": "string"
+        },
+        "mode": {
+          "$ref": "#/$defs/ProjectMode"
+        },
+        "description": {
+          "default": "",
+          "title": "Description",
+          "type": "string"
+        },
+        "members": {
+          "items": {
+            "$ref": "#/$defs/ProjectMember"
+          },
+          "title": "Members",
+          "type": "array"
+        },
+        "episodes": {
+          "items": {
+            "$ref": "#/$defs/Episode"
+          },
+          "title": "Episodes",
+          "type": "array"
+        },
+        "plugin_usage": {
+          "items": {
+            "$ref": "#/$defs/PluginUsageRecord"
+          },
+          "title": "Plugin Usage",
+          "type": "array"
+        },
+        "created_at": {
+          "format": "date-time",
+          "title": "Created At",
+          "type": "string"
+        },
+        "updated_at": {
+          "format": "date-time",
+          "title": "Updated At",
+          "type": "string"
+        }
+      },
+      "required": [
+        "project_id",
+        "title",
+        "mode"
+      ],
+      "title": "Project",
+      "type": "object"
+    },
+    "Episode": {
+      "$defs": {
+        "ReviewStage": {
+          "enum": [
+            "draft",
+            "review_1",
+            "review_2",
+            "review_3",
+            "final"
+          ],
+          "title": "ReviewStage",
+          "type": "string"
+        },
+        "VersionSnapshot": {
+          "properties": {
+            "snapshot_id": {
+              "title": "Snapshot Id",
+              "type": "string"
+            },
+            "episode_id": {
+              "title": "Episode Id",
+              "type": "string"
+            },
+            "version_number": {
+              "minimum": 1,
+              "title": "Version Number",
+              "type": "integer"
+            },
+            "label": {
+              "title": "Label",
+              "type": "string"
+            },
+            "created_by": {
+              "title": "Created By",
+              "type": "string"
+            },
+            "created_at": {
+              "format": "date-time",
+              "title": "Created At",
+              "type": "string"
+            },
+            "payload": {
+              "additionalProperties": true,
+              "title": "Payload",
+              "type": "object"
+            }
+          },
+          "required": [
+            "snapshot_id",
+            "episode_id",
+            "version_number",
+            "label",
+            "created_by"
+          ],
+          "title": "VersionSnapshot",
+          "type": "object"
+        }
+      },
+      "properties": {
+        "episode_id": {
+          "title": "Episode Id",
+          "type": "string"
+        },
+        "project_id": {
+          "title": "Project Id",
+          "type": "string"
+        },
+        "title": {
+          "title": "Title",
+          "type": "string"
+        },
+        "episode_number": {
+          "default": 1,
+          "minimum": 1,
+          "title": "Episode Number",
+          "type": "integer"
+        },
+        "review_stage": {
+          "$ref": "#/$defs/ReviewStage",
+          "default": "draft"
+        },
+        "script_ir": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Script Ir"
+        },
+        "canvas_graph": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Canvas Graph"
+        },
+        "timeline_json": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Timeline Json"
+        },
+        "snapshots": {
+          "items": {
+            "$ref": "#/$defs/VersionSnapshot"
+          },
+          "title": "Snapshots",
+          "type": "array"
+        },
+        "created_at": {
+          "format": "date-time",
+          "title": "Created At",
+          "type": "string"
+        },
+        "updated_at": {
+          "format": "date-time",
+          "title": "Updated At",
+          "type": "string"
+        }
+      },
+      "required": [
+        "episode_id",
+        "project_id",
+        "title"
+      ],
+      "title": "Episode",
+      "type": "object"
+    },
+    "MediaAsset": {
+      "$defs": {
+        "AssetKind": {
+          "enum": [
+            "voice_master",
+            "dialogue_take",
+            "bgm",
+            "sfx",
+            "room_tone",
+            "video",
+            "ir_impulse",
+            "export_master"
+          ],
+          "title": "AssetKind",
+          "type": "string"
+        },
+        "CopyrightMetadata": {
+          "properties": {
+            "source": {
+              "title": "Source",
+              "type": "string"
+            },
+            "license_type": {
+              "title": "License Type",
+              "type": "string"
+            },
+            "attribution": {
+              "default": "",
+              "title": "Attribution",
+              "type": "string"
+            },
+            "commercial_allowed": {
+              "default": true,
+              "title": "Commercial Allowed",
+              "type": "boolean"
+            },
+            "tags": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Tags",
+              "type": "array"
+            }
+          },
+          "required": [
+            "source",
+            "license_type"
+          ],
+          "title": "CopyrightMetadata",
+          "type": "object"
+        },
+        "VoiceRightsMetadata": {
+          "properties": {
+            "licensor": {
+              "title": "Licensor",
+              "type": "string"
+            },
+            "valid_from": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Valid From"
+            },
+            "valid_until": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Valid Until"
+            },
+            "allowed_programs": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Allowed Programs",
+              "type": "array"
+            },
+            "notes": {
+              "default": "",
+              "title": "Notes",
+              "type": "string"
+            }
+          },
+          "required": [
+            "licensor"
+          ],
+          "title": "VoiceRightsMetadata",
+          "type": "object"
+        }
+      },
+      "properties": {
+        "media_asset_id": {
+          "title": "Media Asset Id",
+          "type": "string"
+        },
+        "project_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Project Id"
+        },
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/AssetKind"
+        },
+        "master_s3_key": {
+          "title": "Master S3 Key",
+          "type": "string"
+        },
+        "preview_s3_key": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Preview S3 Key"
+        },
+        "peaks_s3_key": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Peaks S3 Key"
+        },
+        "duration_ms": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Duration Ms",
+          "type": "integer"
+        },
+        "sample_rate": {
+          "default": 48000,
+          "exclusiveMinimum": 0,
+          "title": "Sample Rate",
+          "type": "integer"
+        },
+        "bit_depth": {
+          "default": 24,
+          "maximum": 32,
+          "minimum": 8,
+          "title": "Bit Depth",
+          "type": "integer"
+        },
+        "channels": {
+          "default": 1,
+          "maximum": 8,
+          "minimum": 1,
+          "title": "Channels",
+          "type": "integer"
+        },
+        "lufs": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Lufs"
+        },
+        "true_peak_dbtp": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "True Peak Dbtp"
+        },
+        "voice_rights": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/VoiceRightsMetadata"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "copyright": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CopyrightMetadata"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "embedding_model": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Embedding Model"
+        },
+        "created_at": {
+          "format": "date-time",
+          "title": "Created At",
+          "type": "string"
+        }
+      },
+      "required": [
+        "media_asset_id",
+        "name",
+        "kind",
+        "master_s3_key"
+      ],
+      "title": "MediaAsset",
+      "type": "object"
+    },
+    "PeaksData": {
+      "properties": {
+        "sample_rate": {
+          "default": 48000,
+          "exclusiveMinimum": 0,
+          "title": "Sample Rate",
+          "type": "integer"
+        },
+        "channels": {
+          "default": 1,
+          "maximum": 2,
+          "minimum": 1,
+          "title": "Channels",
+          "type": "integer"
+        },
+        "samples_per_pixel": {
+          "default": 512,
+          "exclusiveMinimum": 0,
+          "title": "Samples Per Pixel",
+          "type": "integer"
+        },
+        "duration_ms": {
+          "minimum": 0,
+          "title": "Duration Ms",
+          "type": "integer"
+        },
+        "min_peaks": {
+          "items": {
+            "type": "number"
+          },
+          "title": "Min Peaks",
+          "type": "array"
+        },
+        "max_peaks": {
+          "items": {
+            "type": "number"
+          },
+          "title": "Max Peaks",
+          "type": "array"
+        }
+      },
+      "required": [
+        "duration_ms"
+      ],
+      "title": "PeaksData",
+      "type": "object"
+    },
+    "CharacterBible": {
+      "properties": {
+        "character_id": {
+          "title": "Character Id",
+          "type": "string"
+        },
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "aliases": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Aliases",
+          "type": "array"
+        },
+        "voice_asset_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Voice Asset Id"
+        },
+        "preferred_tts_plugin_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Preferred Tts Plugin Id"
+        },
+        "default_params": {
+          "additionalProperties": true,
+          "title": "Default Params",
+          "type": "object"
+        }
+      },
+      "required": [
+        "character_id",
+        "name"
+      ],
+      "title": "CharacterBible",
+      "type": "object"
+    },
+    "ScriptIR": {
+      "$defs": {
+        "CharacterBible": {
+          "properties": {
+            "character_id": {
+              "title": "Character Id",
+              "type": "string"
+            },
+            "name": {
+              "title": "Name",
+              "type": "string"
+            },
+            "aliases": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Aliases",
+              "type": "array"
+            },
+            "voice_asset_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Voice Asset Id"
+            },
+            "preferred_tts_plugin_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Preferred Tts Plugin Id"
+            },
+            "default_params": {
+              "additionalProperties": true,
+              "title": "Default Params",
+              "type": "object"
+            }
+          },
+          "required": [
+            "character_id",
+            "name"
+          ],
+          "title": "CharacterBible",
+          "type": "object"
+        },
+        "LineTake": {
+          "properties": {
+            "take_id": {
+              "title": "Take Id",
+              "type": "string"
+            },
+            "plugin_id": {
+              "title": "Plugin Id",
+              "type": "string"
+            },
+            "media_asset_id": {
+              "title": "Media Asset Id",
+              "type": "string"
+            },
+            "duration_ms": {
+              "minimum": 0,
+              "title": "Duration Ms",
+              "type": "integer"
+            },
+            "emotion_tag": {
+              "default": "neutral",
+              "title": "Emotion Tag",
+              "type": "string"
+            },
+            "speed_factor": {
+              "default": 1.0,
+              "exclusiveMinimum": 0.0,
+              "title": "Speed Factor",
+              "type": "number"
+            },
+            "params": {
+              "additionalProperties": true,
+              "title": "Params",
+              "type": "object"
+            },
+            "created_at": {
+              "format": "date-time",
+              "title": "Created At",
+              "type": "string"
+            }
+          },
+          "required": [
+            "take_id",
+            "plugin_id",
+            "media_asset_id",
+            "duration_ms"
+          ],
+          "title": "LineTake",
+          "type": "object"
+        },
+        "PinyinOverride": {
+          "properties": {
+            "char_index": {
+              "minimum": 0,
+              "title": "Char Index",
+              "type": "integer"
+            },
+            "text": {
+              "title": "Text",
+              "type": "string"
+            },
+            "pinyin": {
+              "title": "Pinyin",
+              "type": "string"
+            }
+          },
+          "required": [
+            "char_index",
+            "text",
+            "pinyin"
+          ],
+          "title": "PinyinOverride",
+          "type": "object"
+        },
+        "QAReport": {
+          "properties": {
+            "status": {
+              "default": "pending",
+              "title": "Status",
+              "type": "string"
+            },
+            "transcript": {
+              "default": "",
+              "title": "Transcript",
+              "type": "string"
+            },
+            "cer": {
+              "default": 0.0,
+              "minimum": 0.0,
+              "title": "Cer",
+              "type": "number"
+            },
+            "diffs": {
+              "items": {
+                "$ref": "#/$defs/WordDiffItem"
+              },
+              "title": "Diffs",
+              "type": "array"
+            },
+            "checked_at": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Checked At"
+            },
+            "plugin_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Plugin Id"
+            }
+          },
+          "title": "QAReport",
+          "type": "object"
+        },
+        "ScriptLine": {
+          "properties": {
+            "line_id": {
+              "title": "Line Id",
+              "type": "string"
+            },
+            "character_id": {
+              "title": "Character Id",
+              "type": "string"
+            },
+            "text": {
+              "title": "Text",
+              "type": "string"
+            },
+            "pinyin_overrides": {
+              "items": {
+                "$ref": "#/$defs/PinyinOverride"
+              },
+              "title": "Pinyin Overrides",
+              "type": "array"
+            },
+            "emotion_tag": {
+              "default": "neutral",
+              "title": "Emotion Tag",
+              "type": "string"
+            },
+            "speed_factor": {
+              "default": 1.0,
+              "exclusiveMinimum": 0.0,
+              "maximum": 3.0,
+              "title": "Speed Factor",
+              "type": "number"
+            },
+            "target_duration_ms": {
+              "anyOf": [
+                {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Target Duration Ms"
+            },
+            "sfx_hints": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Sfx Hints",
+              "type": "array"
+            },
+            "bgm_mood": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Bgm Mood"
+            },
+            "active_take_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Active Take Id"
+            },
+            "takes": {
+              "items": {
+                "$ref": "#/$defs/LineTake"
+              },
+              "title": "Takes",
+              "type": "array"
+            },
+            "qa_report": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/QAReport"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            }
+          },
+          "required": [
+            "line_id",
+            "character_id",
+            "text"
+          ],
+          "title": "ScriptLine",
+          "type": "object"
+        },
+        "ScriptScene": {
+          "properties": {
+            "scene_id": {
+              "title": "Scene Id",
+              "type": "string"
+            },
+            "title": {
+              "title": "Title",
+              "type": "string"
+            },
+            "description": {
+              "default": "",
+              "title": "Description",
+              "type": "string"
+            },
+            "room_tone_asset_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Room Tone Asset Id"
+            },
+            "lines": {
+              "items": {
+                "$ref": "#/$defs/ScriptLine"
+              },
+              "title": "Lines",
+              "type": "array"
+            }
+          },
+          "required": [
+            "scene_id",
+            "title"
+          ],
+          "title": "ScriptScene",
+          "type": "object"
+        },
+        "WordDiffItem": {
+          "properties": {
+            "op": {
+              "title": "Op",
+              "type": "string"
+            },
+            "expected": {
+              "default": "",
+              "title": "Expected",
+              "type": "string"
+            },
+            "actual": {
+              "default": "",
+              "title": "Actual",
+              "type": "string"
+            },
+            "start_index": {
+              "default": 0,
+              "minimum": 0,
+              "title": "Start Index",
+              "type": "integer"
+            },
+            "end_index": {
+              "default": 0,
+              "minimum": 0,
+              "title": "End Index",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "op"
+          ],
+          "title": "WordDiffItem",
+          "type": "object"
+        }
+      },
+      "properties": {
+        "episode_id": {
+          "title": "Episode Id",
+          "type": "string"
+        },
+        "characters": {
+          "items": {
+            "$ref": "#/$defs/CharacterBible"
+          },
+          "title": "Characters",
+          "type": "array"
+        },
+        "scenes": {
+          "items": {
+            "$ref": "#/$defs/ScriptScene"
+          },
+          "title": "Scenes",
+          "type": "array"
+        },
+        "version": {
+          "default": 1,
+          "minimum": 1,
+          "title": "Version",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "episode_id"
+      ],
+      "title": "ScriptIR",
+      "type": "object"
+    },
+    "CanvasGraph": {
+      "$defs": {
+        "CanvasEdge": {
+          "properties": {
+            "id": {
+              "title": "Id",
+              "type": "string"
+            },
+            "source": {
+              "title": "Source",
+              "type": "string"
+            },
+            "target": {
+              "title": "Target",
+              "type": "string"
+            },
+            "source_handle": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Source Handle"
+            },
+            "target_handle": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Target Handle"
+            },
+            "label": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Label"
+            },
+            "animated": {
+              "default": false,
+              "title": "Animated",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "id",
+            "source",
+            "target"
+          ],
+          "title": "CanvasEdge",
+          "type": "object"
+        },
+        "CanvasNode": {
+          "properties": {
+            "id": {
+              "title": "Id",
+              "type": "string"
+            },
+            "type": {
+              "$ref": "#/$defs/CanvasNodeType"
+            },
+            "position": {
+              "$ref": "#/$defs/XYPosition"
+            },
+            "data": {
+              "additionalProperties": true,
+              "title": "Data",
+              "type": "object"
+            }
+          },
+          "required": [
+            "id",
+            "type",
+            "position"
+          ],
+          "title": "CanvasNode",
+          "type": "object"
+        },
+        "CanvasNodeType": {
+          "enum": [
+            "script_node",
+            "character_voice_node",
+            "take_compare_node",
+            "audio_fx_node",
+            "music_sfx_node",
+            "review_sticky_node"
+          ],
+          "title": "CanvasNodeType",
+          "type": "string"
+        },
+        "CanvasViewport": {
+          "properties": {
+            "x": {
+              "default": 0.0,
+              "title": "X",
+              "type": "number"
+            },
+            "y": {
+              "default": 0.0,
+              "title": "Y",
+              "type": "number"
+            },
+            "zoom": {
+              "default": 1.0,
+              "exclusiveMinimum": 0.0,
+              "title": "Zoom",
+              "type": "number"
+            }
+          },
+          "title": "CanvasViewport",
+          "type": "object"
+        },
+        "XYPosition": {
+          "properties": {
+            "x": {
+              "title": "X",
+              "type": "number"
+            },
+            "y": {
+              "title": "Y",
+              "type": "number"
+            }
+          },
+          "required": [
+            "x",
+            "y"
+          ],
+          "title": "XYPosition",
+          "type": "object"
+        }
+      },
+      "properties": {
+        "episode_id": {
+          "title": "Episode Id",
+          "type": "string"
+        },
+        "nodes": {
+          "items": {
+            "$ref": "#/$defs/CanvasNode"
+          },
+          "title": "Nodes",
+          "type": "array"
+        },
+        "edges": {
+          "items": {
+            "$ref": "#/$defs/CanvasEdge"
+          },
+          "title": "Edges",
+          "type": "array"
+        },
+        "viewport": {
+          "$ref": "#/$defs/CanvasViewport"
+        }
+      },
+      "required": [
+        "episode_id"
+      ],
+      "title": "CanvasGraph",
+      "type": "object"
+    },
+    "TimelineJSON": {
+      "$defs": {
+        "AudioClip": {
+          "properties": {
+            "clip_id": {
+              "title": "Clip Id",
+              "type": "string"
+            },
+            "media_asset_id": {
+              "title": "Media Asset Id",
+              "type": "string"
+            },
+            "linked_line_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Linked Line Id"
+            },
+            "start_ms": {
+              "minimum": 0,
+              "title": "Start Ms",
+              "type": "integer"
+            },
+            "duration_ms": {
+              "exclusiveMinimum": 0,
+              "title": "Duration Ms",
+              "type": "integer"
+            },
+            "source_offset_ms": {
+              "default": 0,
+              "minimum": 0,
+              "title": "Source Offset Ms",
+              "type": "integer"
+            },
+            "gain_db": {
+              "default": 0.0,
+              "title": "Gain Db",
+              "type": "number"
+            },
+            "fade_in_ms": {
+              "default": 10,
+              "minimum": 0,
+              "title": "Fade In Ms",
+              "type": "integer"
+            },
+            "fade_out_ms": {
+              "default": 10,
+              "minimum": 0,
+              "title": "Fade Out Ms",
+              "type": "integer"
+            },
+            "volume_envelope": {
+              "items": {
+                "$ref": "#/$defs/VolumeEnvelopePoint"
+              },
+              "title": "Volume Envelope",
+              "type": "array"
+            },
+            "effect_chain": {
+              "items": {
+                "$ref": "#/$defs/EffectChainNode"
+              },
+              "title": "Effect Chain",
+              "type": "array"
+            }
+          },
+          "required": [
+            "clip_id",
+            "media_asset_id",
+            "start_ms",
+            "duration_ms"
+          ],
+          "title": "AudioClip",
+          "type": "object"
+        },
+        "AutoDuckingConfig": {
+          "properties": {
+            "enabled": {
+              "default": true,
+              "title": "Enabled",
+              "type": "boolean"
+            },
+            "trigger_track_ids": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Trigger Track Ids",
+              "type": "array"
+            },
+            "lookahead_ms": {
+              "default": 120,
+              "maximum": 2000,
+              "minimum": 0,
+              "title": "Lookahead Ms",
+              "type": "integer"
+            },
+            "duck_db": {
+              "default": -12.0,
+              "maximum": 0.0,
+              "minimum": -48.0,
+              "title": "Duck Db",
+              "type": "number"
+            },
+            "attack_ms": {
+              "default": 80,
+              "maximum": 2000,
+              "minimum": 5,
+              "title": "Attack Ms",
+              "type": "integer"
+            },
+            "release_ms": {
+              "default": 350,
+              "maximum": 5000,
+              "minimum": 10,
+              "title": "Release Ms",
+              "type": "integer"
+            }
+          },
+          "title": "AutoDuckingConfig",
+          "type": "object"
+        },
+        "EffectChainNode": {
+          "properties": {
+            "node_id": {
+              "title": "Node Id",
+              "type": "string"
+            },
+            "plugin_id": {
+              "title": "Plugin Id",
+              "type": "string"
+            },
+            "effect_name": {
+              "title": "Effect Name",
+              "type": "string"
+            },
+            "tier": {
+              "$ref": "#/$defs/EffectTier"
+            },
+            "bypass": {
+              "default": false,
+              "title": "Bypass",
+              "type": "boolean"
+            },
+            "parameters": {
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "boolean"
+                  }
+                ]
+              },
+              "title": "Parameters",
+              "type": "object"
+            },
+            "raw_state_b64": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Raw State B64"
+            }
+          },
+          "required": [
+            "node_id",
+            "plugin_id",
+            "effect_name",
+            "tier"
+          ],
+          "title": "EffectChainNode",
+          "type": "object"
+        },
+        "EffectTier": {
+          "enum": [
+            "web_ir_preset",
+            "builtin_dsp",
+            "external_vst"
+          ],
+          "title": "EffectTier",
+          "type": "string"
+        },
+        "LoudnessPreset": {
+          "enum": [
+            "broadcast_ebu",
+            "broadcast_atsc",
+            "podcast_drama",
+            "web_streaming"
+          ],
+          "title": "LoudnessPreset",
+          "type": "string"
+        },
+        "TimelineTrack": {
+          "properties": {
+            "track_id": {
+              "title": "Track Id",
+              "type": "string"
+            },
+            "name": {
+              "title": "Name",
+              "type": "string"
+            },
+            "track_type": {
+              "$ref": "#/$defs/TrackType"
+            },
+            "muted": {
+              "default": false,
+              "title": "Muted",
+              "type": "boolean"
+            },
+            "solo": {
+              "default": false,
+              "title": "Solo",
+              "type": "boolean"
+            },
+            "gain_db": {
+              "default": 0.0,
+              "title": "Gain Db",
+              "type": "number"
+            },
+            "auto_ducking": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/AutoDuckingConfig"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "clips": {
+              "items": {
+                "$ref": "#/$defs/AudioClip"
+              },
+              "title": "Clips",
+              "type": "array"
+            },
+            "effect_chain": {
+              "items": {
+                "$ref": "#/$defs/EffectChainNode"
+              },
+              "title": "Effect Chain",
+              "type": "array"
+            }
+          },
+          "required": [
+            "track_id",
+            "name",
+            "track_type"
+          ],
+          "title": "TimelineTrack",
+          "type": "object"
+        },
+        "TrackType": {
+          "enum": [
+            "dialogue_main",
+            "dialogue_overlap",
+            "sfx_anchored",
+            "bgm",
+            "room_tone"
+          ],
+          "title": "TrackType",
+          "type": "string"
+        },
+        "VolumeEnvelopePoint": {
+          "properties": {
+            "offset_ms": {
+              "minimum": 0,
+              "title": "Offset Ms",
+              "type": "integer"
+            },
+            "gain_db": {
+              "title": "Gain Db",
+              "type": "number"
+            }
+          },
+          "required": [
+            "offset_ms",
+            "gain_db"
+          ],
+          "title": "VolumeEnvelopePoint",
+          "type": "object"
+        }
+      },
+      "properties": {
+        "episode_id": {
+          "title": "Episode Id",
+          "type": "string"
+        },
+        "sample_rate": {
+          "default": 48000,
+          "exclusiveMinimum": 0,
+          "title": "Sample Rate",
+          "type": "integer"
+        },
+        "bit_depth": {
+          "default": 24,
+          "maximum": 32,
+          "minimum": 16,
+          "title": "Bit Depth",
+          "type": "integer"
+        },
+        "is_magnetic": {
+          "default": true,
+          "title": "Is Magnetic",
+          "type": "boolean"
+        },
+        "video_asset_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Video Asset Id"
+        },
+        "loudness_preset": {
+          "$ref": "#/$defs/LoudnessPreset",
+          "default": "broadcast_ebu"
+        },
+        "tracks": {
+          "items": {
+            "$ref": "#/$defs/TimelineTrack"
+          },
+          "title": "Tracks",
+          "type": "array"
+        }
+      },
+      "required": [
+        "episode_id"
+      ],
+      "title": "TimelineJSON",
+      "type": "object"
+    },
+    "ReviewAnnotation": {
+      "$defs": {
+        "ReviewStage": {
+          "enum": [
+            "draft",
+            "review_1",
+            "review_2",
+            "review_3",
+            "final"
+          ],
+          "title": "ReviewStage",
+          "type": "string"
+        },
+        "ReviewStatus": {
+          "enum": [
+            "open",
+            "resolved"
+          ],
+          "title": "ReviewStatus",
+          "type": "string"
+        }
+      },
+      "properties": {
+        "annotation_id": {
+          "title": "Annotation Id",
+          "type": "string"
+        },
+        "episode_id": {
+          "title": "Episode Id",
+          "type": "string"
+        },
+        "reviewer_id": {
+          "title": "Reviewer Id",
+          "type": "string"
+        },
+        "reviewer_name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Reviewer Name"
+        },
+        "stage": {
+          "$ref": "#/$defs/ReviewStage"
+        },
+        "timestamp_ms": {
+          "minimum": 0,
+          "title": "Timestamp Ms",
+          "type": "integer"
+        },
+        "linked_line_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Linked Line Id"
+        },
+        "linked_clip_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Linked Clip Id"
+        },
+        "comment": {
+          "title": "Comment",
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/ReviewStatus",
+          "default": "open"
+        },
+        "created_at": {
+          "format": "date-time",
+          "title": "Created At",
+          "type": "string"
+        },
+        "resolved_at": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Resolved At"
+        }
+      },
+      "required": [
+        "annotation_id",
+        "episode_id",
+        "reviewer_id",
+        "stage",
+        "timestamp_ms",
+        "comment"
+      ],
+      "title": "ReviewAnnotation",
+      "type": "object"
+    },
+    "PluginConfig": {
+      "$defs": {
+        "PluginCapability": {
+          "enum": [
+            "tts",
+            "audio_process",
+            "asr_qa",
+            "llm",
+            "media_search",
+            "audio_fx"
+          ],
+          "title": "PluginCapability",
+          "type": "string"
+        },
+        "PluginProviderType": {
+          "enum": [
+            "mock",
+            "http",
+            "builtin"
+          ],
+          "title": "PluginProviderType",
+          "type": "string"
+        }
+      },
+      "properties": {
+        "plugin_id": {
+          "title": "Plugin Id",
+          "type": "string"
+        },
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "capability": {
+          "$ref": "#/$defs/PluginCapability"
+        },
+        "provider_type": {
+          "$ref": "#/$defs/PluginProviderType"
+        },
+        "endpoint_url": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Endpoint Url"
+        },
+        "has_api_key": {
+          "default": false,
+          "title": "Has Api Key",
+          "type": "boolean"
+        },
+        "auth_header": {
+          "default": "Authorization",
+          "title": "Auth Header",
+          "type": "string"
+        },
+        "max_concurrency": {
+          "default": 4,
+          "maximum": 256,
+          "minimum": 1,
+          "title": "Max Concurrency",
+          "type": "integer"
+        },
+        "routing_weight": {
+          "default": 100,
+          "maximum": 1000,
+          "minimum": 1,
+          "title": "Routing Weight",
+          "type": "integer"
+        },
+        "timeout_s": {
+          "default": 60.0,
+          "exclusiveMinimum": 0.0,
+          "title": "Timeout S",
+          "type": "number"
+        },
+        "enabled": {
+          "default": true,
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "extra_config": {
+          "additionalProperties": true,
+          "title": "Extra Config",
+          "type": "object"
+        },
+        "created_at": {
+          "format": "date-time",
+          "title": "Created At",
+          "type": "string"
+        },
+        "updated_at": {
+          "format": "date-time",
+          "title": "Updated At",
+          "type": "string"
+        }
+      },
+      "required": [
+        "plugin_id",
+        "name",
+        "capability",
+        "provider_type"
+      ],
+      "title": "PluginConfig",
+      "type": "object"
+    },
+    "PluginConfigCreate": {
+      "$defs": {
+        "PluginCapability": {
+          "enum": [
+            "tts",
+            "audio_process",
+            "asr_qa",
+            "llm",
+            "media_search",
+            "audio_fx"
+          ],
+          "title": "PluginCapability",
+          "type": "string"
+        },
+        "PluginProviderType": {
+          "enum": [
+            "mock",
+            "http",
+            "builtin"
+          ],
+          "title": "PluginProviderType",
+          "type": "string"
+        }
+      },
+      "properties": {
+        "plugin_id": {
+          "title": "Plugin Id",
+          "type": "string"
+        },
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "capability": {
+          "$ref": "#/$defs/PluginCapability"
+        },
+        "provider_type": {
+          "$ref": "#/$defs/PluginProviderType",
+          "default": "http"
+        },
+        "endpoint_url": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Endpoint Url"
+        },
+        "api_key": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Api Key"
+        },
+        "auth_header": {
+          "default": "Authorization",
+          "title": "Auth Header",
+          "type": "string"
+        },
+        "max_concurrency": {
+          "default": 4,
+          "maximum": 256,
+          "minimum": 1,
+          "title": "Max Concurrency",
+          "type": "integer"
+        },
+        "routing_weight": {
+          "default": 100,
+          "maximum": 1000,
+          "minimum": 1,
+          "title": "Routing Weight",
+          "type": "integer"
+        },
+        "timeout_s": {
+          "default": 60.0,
+          "exclusiveMinimum": 0.0,
+          "title": "Timeout S",
+          "type": "number"
+        },
+        "enabled": {
+          "default": true,
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "extra_config": {
+          "additionalProperties": true,
+          "title": "Extra Config",
+          "type": "object"
+        }
+      },
+      "required": [
+        "plugin_id",
+        "name",
+        "capability"
+      ],
+      "title": "PluginConfigCreate",
+      "type": "object"
+    },
+    "PluginConfigUpdate": {
+      "properties": {
+        "name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Name"
+        },
+        "endpoint_url": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Endpoint Url"
+        },
+        "api_key": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Api Key"
+        },
+        "auth_header": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Auth Header"
+        },
+        "max_concurrency": {
+          "anyOf": [
+            {
+              "maximum": 256,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Concurrency"
+        },
+        "routing_weight": {
+          "anyOf": [
+            {
+              "maximum": 1000,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Routing Weight"
+        },
+        "timeout_s": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Timeout S"
+        },
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Enabled"
+        },
+        "extra_config": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Extra Config"
+        }
+      },
+      "title": "PluginConfigUpdate",
+      "type": "object"
+    },
+    "TTSRequest": {
+      "$defs": {
+        "PinyinOverride": {
+          "properties": {
+            "char_index": {
+              "minimum": 0,
+              "title": "Char Index",
+              "type": "integer"
+            },
+            "text": {
+              "title": "Text",
+              "type": "string"
+            },
+            "pinyin": {
+              "title": "Pinyin",
+              "type": "string"
+            }
+          },
+          "required": [
+            "char_index",
+            "text",
+            "pinyin"
+          ],
+          "title": "PinyinOverride",
+          "type": "object"
+        }
+      },
+      "properties": {
+        "text": {
+          "title": "Text",
+          "type": "string"
+        },
+        "pinyin_overrides": {
+          "items": {
+            "$ref": "#/$defs/PinyinOverride"
+          },
+          "title": "Pinyin Overrides",
+          "type": "array"
+        },
+        "voice_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Voice Id"
+        },
+        "reference_audio_url": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Reference Audio Url"
+        },
+        "reference_video_url": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Reference Video Url"
+        },
+        "emotion_tag": {
+          "default": "neutral",
+          "title": "Emotion Tag",
+          "type": "string"
+        },
+        "speed_factor": {
+          "default": 1.0,
+          "exclusiveMinimum": 0.0,
+          "maximum": 3.0,
+          "title": "Speed Factor",
+          "type": "number"
+        },
+        "target_duration_ms": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Target Duration Ms"
+        },
+        "sample_rate": {
+          "default": 48000,
+          "exclusiveMinimum": 0,
+          "title": "Sample Rate",
+          "type": "integer"
+        },
+        "params": {
+          "additionalProperties": true,
+          "title": "Params",
+          "type": "object"
+        }
+      },
+      "required": [
+        "text"
+      ],
+      "title": "TTSRequest",
+      "type": "object"
+    },
+    "TTSResponse": {
+      "properties": {
+        "audio_url": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Audio Url"
+        },
+        "audio_b64": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Audio B64"
+        },
+        "duration_ms": {
+          "minimum": 0,
+          "title": "Duration Ms",
+          "type": "integer"
+        },
+        "sample_rate": {
+          "default": 48000,
+          "exclusiveMinimum": 0,
+          "title": "Sample Rate",
+          "type": "integer"
+        },
+        "bit_depth": {
+          "default": 24,
+          "maximum": 32,
+          "minimum": 8,
+          "title": "Bit Depth",
+          "type": "integer"
+        },
+        "stems": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "title": "Stems",
+          "type": "object"
+        },
+        "metadata": {
+          "additionalProperties": true,
+          "title": "Metadata",
+          "type": "object"
+        }
+      },
+      "required": [
+        "duration_ms"
+      ],
+      "title": "TTSResponse",
+      "type": "object"
+    },
+    "AudioProcessRequest": {
+      "$defs": {
+        "AudioProcessOperation": {
+          "enum": [
+            "super_resolution",
+            "denoise",
+            "stem_separation"
+          ],
+          "title": "AudioProcessOperation",
+          "type": "string"
+        }
+      },
+      "properties": {
+        "operation": {
+          "$ref": "#/$defs/AudioProcessOperation"
+        },
+        "audio_url": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Audio Url"
+        },
+        "audio_b64": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Audio B64"
+        },
+        "target_sample_rate": {
+          "default": 48000,
+          "exclusiveMinimum": 0,
+          "title": "Target Sample Rate",
+          "type": "integer"
+        },
+        "params": {
+          "additionalProperties": true,
+          "title": "Params",
+          "type": "object"
+        }
+      },
+      "required": [
+        "operation"
+      ],
+      "title": "AudioProcessRequest",
+      "type": "object"
+    },
+    "AudioProcessResponse": {
+      "$defs": {
+        "AudioProcessOperation": {
+          "enum": [
+            "super_resolution",
+            "denoise",
+            "stem_separation"
+          ],
+          "title": "AudioProcessOperation",
+          "type": "string"
+        }
+      },
+      "properties": {
+        "operation": {
+          "$ref": "#/$defs/AudioProcessOperation"
+        },
+        "output_audio_url": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Output Audio Url"
+        },
+        "output_audio_b64": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Output Audio B64"
+        },
+        "stems_b64": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "title": "Stems B64",
+          "type": "object"
+        },
+        "stems_url": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "title": "Stems Url",
+          "type": "object"
+        },
+        "sample_rate": {
+          "default": 48000,
+          "exclusiveMinimum": 0,
+          "title": "Sample Rate",
+          "type": "integer"
+        },
+        "bit_depth": {
+          "default": 24,
+          "maximum": 32,
+          "minimum": 8,
+          "title": "Bit Depth",
+          "type": "integer"
+        },
+        "metadata": {
+          "additionalProperties": true,
+          "title": "Metadata",
+          "type": "object"
+        }
+      },
+      "required": [
+        "operation"
+      ],
+      "title": "AudioProcessResponse",
+      "type": "object"
+    },
+    "ASRQARequest": {
+      "properties": {
+        "expected_text": {
+          "title": "Expected Text",
+          "type": "string"
+        },
+        "audio_url": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Audio Url"
+        },
+        "audio_b64": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Audio B64"
+        },
+        "language": {
+          "default": "zh",
+          "title": "Language",
+          "type": "string"
+        },
+        "params": {
+          "additionalProperties": true,
+          "title": "Params",
+          "type": "object"
+        }
+      },
+      "required": [
+        "expected_text"
+      ],
+      "title": "ASRQARequest",
+      "type": "object"
+    },
+    "ASRQAResponse": {
+      "$defs": {
+        "QAReport": {
+          "properties": {
+            "status": {
+              "default": "pending",
+              "title": "Status",
+              "type": "string"
+            },
+            "transcript": {
+              "default": "",
+              "title": "Transcript",
+              "type": "string"
+            },
+            "cer": {
+              "default": 0.0,
+              "minimum": 0.0,
+              "title": "Cer",
+              "type": "number"
+            },
+            "diffs": {
+              "items": {
+                "$ref": "#/$defs/WordDiffItem"
+              },
+              "title": "Diffs",
+              "type": "array"
+            },
+            "checked_at": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Checked At"
+            },
+            "plugin_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Plugin Id"
+            }
+          },
+          "title": "QAReport",
+          "type": "object"
+        },
+        "WordDiffItem": {
+          "properties": {
+            "op": {
+              "title": "Op",
+              "type": "string"
+            },
+            "expected": {
+              "default": "",
+              "title": "Expected",
+              "type": "string"
+            },
+            "actual": {
+              "default": "",
+              "title": "Actual",
+              "type": "string"
+            },
+            "start_index": {
+              "default": 0,
+              "minimum": 0,
+              "title": "Start Index",
+              "type": "integer"
+            },
+            "end_index": {
+              "default": 0,
+              "minimum": 0,
+              "title": "End Index",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "op"
+          ],
+          "title": "WordDiffItem",
+          "type": "object"
+        }
+      },
+      "properties": {
+        "qa_report": {
+          "$ref": "#/$defs/QAReport"
+        },
+        "metadata": {
+          "additionalProperties": true,
+          "title": "Metadata",
+          "type": "object"
+        }
+      },
+      "required": [
+        "qa_report"
+      ],
+      "title": "ASRQAResponse",
+      "type": "object"
+    },
+    "LLMRequest": {
+      "$defs": {
+        "LLMChatMessage": {
+          "properties": {
+            "role": {
+              "title": "Role",
+              "type": "string"
+            },
+            "content": {
+              "title": "Content",
+              "type": "string"
+            }
+          },
+          "required": [
+            "role",
+            "content"
+          ],
+          "title": "LLMChatMessage",
+          "type": "object"
+        }
+      },
+      "properties": {
+        "messages": {
+          "items": {
+            "$ref": "#/$defs/LLMChatMessage"
+          },
+          "title": "Messages",
+          "type": "array"
+        },
+        "model": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Model"
+        },
+        "temperature": {
+          "default": 0.3,
+          "maximum": 2.0,
+          "minimum": 0.0,
+          "title": "Temperature",
+          "type": "number"
+        },
+        "response_schema": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Response Schema"
+        },
+        "params": {
+          "additionalProperties": true,
+          "title": "Params",
+          "type": "object"
+        }
+      },
+      "required": [
+        "messages"
+      ],
+      "title": "LLMRequest",
+      "type": "object"
+    },
+    "LLMResponse": {
+      "properties": {
+        "content": {
+          "title": "Content",
+          "type": "string"
+        },
+        "parsed_json": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Parsed Json"
+        },
+        "model": {
+          "default": "mock-llm",
+          "title": "Model",
+          "type": "string"
+        },
+        "usage": {
+          "additionalProperties": {
+            "type": "integer"
+          },
+          "title": "Usage",
+          "type": "object"
+        }
+      },
+      "required": [
+        "content"
+      ],
+      "title": "LLMResponse",
+      "type": "object"
+    },
+    "MediaSearchRequest": {
+      "$defs": {
+        "AssetKind": {
+          "enum": [
+            "voice_master",
+            "dialogue_take",
+            "bgm",
+            "sfx",
+            "room_tone",
+            "video",
+            "ir_impulse",
+            "export_master"
+          ],
+          "title": "AssetKind",
+          "type": "string"
+        }
+      },
+      "properties": {
+        "query": {
+          "title": "Query",
+          "type": "string"
+        },
+        "kinds": {
+          "items": {
+            "$ref": "#/$defs/AssetKind"
+          },
+          "title": "Kinds",
+          "type": "array"
+        },
+        "mood": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Mood"
+        },
+        "limit": {
+          "default": 10,
+          "maximum": 100,
+          "minimum": 1,
+          "title": "Limit",
+          "type": "integer"
+        },
+        "params": {
+          "additionalProperties": true,
+          "title": "Params",
+          "type": "object"
+        }
+      },
+      "required": [
+        "query"
+      ],
+      "title": "MediaSearchRequest",
+      "type": "object"
+    },
+    "MediaSearchResponse": {
+      "$defs": {
+        "AssetKind": {
+          "enum": [
+            "voice_master",
+            "dialogue_take",
+            "bgm",
+            "sfx",
+            "room_tone",
+            "video",
+            "ir_impulse",
+            "export_master"
+          ],
+          "title": "AssetKind",
+          "type": "string"
+        },
+        "CopyrightMetadata": {
+          "properties": {
+            "source": {
+              "title": "Source",
+              "type": "string"
+            },
+            "license_type": {
+              "title": "License Type",
+              "type": "string"
+            },
+            "attribution": {
+              "default": "",
+              "title": "Attribution",
+              "type": "string"
+            },
+            "commercial_allowed": {
+              "default": true,
+              "title": "Commercial Allowed",
+              "type": "boolean"
+            },
+            "tags": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Tags",
+              "type": "array"
+            }
+          },
+          "required": [
+            "source",
+            "license_type"
+          ],
+          "title": "CopyrightMetadata",
+          "type": "object"
+        },
+        "MediaSearchHit": {
+          "properties": {
+            "asset_id": {
+              "title": "Asset Id",
+              "type": "string"
+            },
+            "title": {
+              "title": "Title",
+              "type": "string"
+            },
+            "kind": {
+              "$ref": "#/$defs/AssetKind"
+            },
+            "preview_url": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Preview Url"
+            },
+            "download_url": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Download Url"
+            },
+            "duration_ms": {
+              "minimum": 0,
+              "title": "Duration Ms",
+              "type": "integer"
+            },
+            "score": {
+              "default": 1.0,
+              "maximum": 1.0,
+              "minimum": 0.0,
+              "title": "Score",
+              "type": "number"
+            },
+            "mood_tags": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Mood Tags",
+              "type": "array"
+            },
+            "copyright": {
+              "$ref": "#/$defs/CopyrightMetadata"
+            }
+          },
+          "required": [
+            "asset_id",
+            "title",
+            "kind",
+            "duration_ms",
+            "copyright"
+          ],
+          "title": "MediaSearchHit",
+          "type": "object"
+        }
+      },
+      "properties": {
+        "hits": {
+          "items": {
+            "$ref": "#/$defs/MediaSearchHit"
+          },
+          "title": "Hits",
+          "type": "array"
+        },
+        "total": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Total",
+          "type": "integer"
+        }
+      },
+      "title": "MediaSearchResponse",
+      "type": "object"
+    },
+    "AudioFXDescribeResponse": {
+      "$defs": {
+        "EffectParameterSpec": {
+          "properties": {
+            "name": {
+              "title": "Name",
+              "type": "string"
+            },
+            "label": {
+              "title": "Label",
+              "type": "string"
+            },
+            "param_type": {
+              "title": "Param Type",
+              "type": "string"
+            },
+            "default": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "boolean"
+                }
+              ],
+              "title": "Default"
+            },
+            "min_value": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Min Value"
+            },
+            "max_value": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Max Value"
+            },
+            "unit": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Unit"
+            },
+            "choices": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Choices",
+              "type": "array"
+            }
+          },
+          "required": [
+            "name",
+            "label",
+            "param_type",
+            "default"
+          ],
+          "title": "EffectParameterSpec",
+          "type": "object"
+        },
+        "EffectTier": {
+          "enum": [
+            "web_ir_preset",
+            "builtin_dsp",
+            "external_vst"
+          ],
+          "title": "EffectTier",
+          "type": "string"
+        }
+      },
+      "properties": {
+        "plugin_id": {
+          "title": "Plugin Id",
+          "type": "string"
+        },
+        "effect_name": {
+          "title": "Effect Name",
+          "type": "string"
+        },
+        "tier": {
+          "$ref": "#/$defs/EffectTier"
+        },
+        "parameters": {
+          "items": {
+            "$ref": "#/$defs/EffectParameterSpec"
+          },
+          "title": "Parameters",
+          "type": "array"
+        },
+        "presets": {
+          "additionalProperties": {
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "boolean"
+                }
+              ]
+            },
+            "type": "object"
+          },
+          "title": "Presets",
+          "type": "object"
+        }
+      },
+      "required": [
+        "plugin_id",
+        "effect_name",
+        "tier"
+      ],
+      "title": "AudioFXDescribeResponse",
+      "type": "object"
+    },
+    "AudioFXRequest": {
+      "properties": {
+        "effect_name": {
+          "title": "Effect Name",
+          "type": "string"
+        },
+        "audio_url": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Audio Url"
+        },
+        "audio_b64": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Audio B64"
+        },
+        "parameters": {
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "boolean"
+              }
+            ]
+          },
+          "title": "Parameters",
+          "type": "object"
+        },
+        "raw_state_b64": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Raw State B64"
+        },
+        "audition_start_ms": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Audition Start Ms"
+        },
+        "audition_duration_ms": {
+          "anyOf": [
+            {
+              "maximum": 15000,
+              "minimum": 100,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Audition Duration Ms"
+        },
+        "sample_rate": {
+          "default": 48000,
+          "exclusiveMinimum": 0,
+          "title": "Sample Rate",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "effect_name"
+      ],
+      "title": "AudioFXRequest",
+      "type": "object"
+    },
+    "AudioFXResponse": {
+      "properties": {
+        "output_audio_url": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Output Audio Url"
+        },
+        "output_audio_b64": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Output Audio B64"
+        },
+        "raw_state_b64": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Raw State B64"
+        },
+        "sample_rate": {
+          "default": 48000,
+          "exclusiveMinimum": 0,
+          "title": "Sample Rate",
+          "type": "integer"
+        },
+        "bit_depth": {
+          "default": 24,
+          "maximum": 32,
+          "minimum": 8,
+          "title": "Bit Depth",
+          "type": "integer"
+        },
+        "duration_ms": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Duration Ms",
+          "type": "integer"
+        },
+        "metadata": {
+          "additionalProperties": true,
+          "title": "Metadata",
+          "type": "object"
+        }
+      },
+      "title": "AudioFXResponse",
+      "type": "object"
+    },
+    "WebhookEnvelope": {
+      "$defs": {
+        "PluginCapability": {
+          "enum": [
+            "tts",
+            "audio_process",
+            "asr_qa",
+            "llm",
+            "media_search",
+            "audio_fx"
+          ],
+          "title": "PluginCapability",
+          "type": "string"
+        }
+      },
+      "properties": {
+        "event_id": {
+          "title": "Event Id",
+          "type": "string"
+        },
+        "plugin_id": {
+          "title": "Plugin Id",
+          "type": "string"
+        },
+        "capability": {
+          "$ref": "#/$defs/PluginCapability"
+        },
+        "job_id": {
+          "title": "Job Id",
+          "type": "string"
+        },
+        "status": {
+          "title": "Status",
+          "type": "string"
+        },
+        "payload": {
+          "additionalProperties": true,
+          "title": "Payload",
+          "type": "object"
+        },
+        "error": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Error"
+        },
+        "sent_at": {
+          "format": "date-time",
+          "title": "Sent At",
+          "type": "string"
+        }
+      },
+      "required": [
+        "event_id",
+        "plugin_id",
+        "capability",
+        "job_id",
+        "status"
+      ],
+      "title": "WebhookEnvelope",
+      "type": "object"
+    }
+  }
+}

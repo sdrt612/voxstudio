@@ -1,0 +1,16 @@
+{
+  "name": "VoxStudio",
+  "short_name": "VoxStudio",
+  "description": "广电级专业声音创作与协同平台（插件化版）",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#090d14",
+  "theme_color": "#090d14",
+  "icons": [
+    {
+      "src": "/icons/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

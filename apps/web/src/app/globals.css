@@ -1,0 +1,86 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html,
+  body {
+    background-color: #090d14;
+    color: #e2e8f0;
+    color-scheme: dark;
+  }
+
+  * {
+    border-color: #233046;
+  }
+}
+
+.studio-card {
+  @apply rounded-xl border border-studio-border bg-studio-panel/90 shadow-lg shadow-black/20;
+}
+
+.studio-input {
+  @apply rounded-lg border border-studio-border bg-studio-bg px-3 py-2 text-sm text-slate-100 placeholder-slate-500 outline-none transition focus:border-studio-accent;
+}
+
+.studio-btn-primary {
+  @apply inline-flex items-center justify-center gap-1.5 rounded-lg bg-studio-accent px-3.5 py-2 text-sm font-medium text-slate-950 transition hover:bg-sky-300 disabled:cursor-not-allowed disabled:opacity-50;
+}
+
+.studio-btn-secondary {
+  @apply inline-flex items-center justify-center gap-1.5 rounded-lg border border-studio-border bg-studio-surface px-3 py-2 text-sm font-medium text-slate-200 transition hover:border-slate-500 hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50;
+}
+
+/* React Flow Dark Mode Overrides */
+.react-flow__controls {
+  background: #0f172a;
+  border: 1px solid #233046;
+  border-radius: 10px;
+  overflow: hidden;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+}
+
+.react-flow__controls-button {
+  background: #0f172a !important;
+  border-bottom: 1px solid #1e293b !important;
+  fill: #cbd5e1 !important;
+  color: #cbd5e1 !important;
+}
+
+.react-flow__controls-button:hover {
+  background: #1e293b !important;
+  fill: #38bdf8 !important;
+}
+
+.react-flow__controls-button:last-child {
+  border-bottom: none !important;
+}
+
+.react-flow__minimap {
+  background: #0c1320 !important;
+  border: 1px solid #233046 !important;
+  border-radius: 10px !important;
+  overflow: hidden;
+}
+
+.react-flow__edge-textbg {
+  fill: #0f172a !important;
+  rx: 4;
+  ry: 4;
+}
+
+.react-flow__edge-text {
+  fill: #cbd5e1 !important;
+  font-size: 10px;
+  font-weight: 500;
+}
+
+.react-flow__attribution {
+  background: rgba(9, 13, 20, 0.72) !important;
+  color: #64748b !important;
+  border-radius: 4px 0 0 0;
+}
+
+.react-flow__attribution a {
+  color: #64748b !important;
+}

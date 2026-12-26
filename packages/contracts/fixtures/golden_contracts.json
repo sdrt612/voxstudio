@@ -1,0 +1,458 @@
+{
+  "Project": {
+    "project_id": "proj-001",
+    "title": "夜航广播剧第一季",
+    "mode": "radio_drama",
+    "description": "48kHz/24bit 精品悬疑广播剧",
+    "members": [
+      { "user_id": "u-1", "display_name": "导演林", "role": "owner" },
+      { "user_id": "u-2", "display_name": "审片员周", "role": "reviewer" }
+    ],
+    "episodes": [
+      {
+        "episode_id": "ep-001",
+        "project_id": "proj-001",
+        "title": "第一集：迷雾灯塔",
+        "episode_number": 1,
+        "review_stage": "draft",
+        "script_ir": null,
+        "canvas_graph": null,
+        "timeline_json": null,
+        "snapshots": [
+          {
+            "snapshot_id": "snap-001",
+            "episode_id": "ep-001",
+            "version_number": 1,
+            "label": "初稿基线",
+            "created_by": "u-1",
+            "created_at": "2026-12-25T10:00:00Z",
+            "payload": { "note": "baseline" }
+          }
+        ],
+        "created_at": "2026-12-25T10:00:00Z",
+        "updated_at": "2026-12-25T10:00:00Z"
+      }
+    ],
+    "plugin_usage": [
+      {
+        "plugin_id": "mock-tts",
+        "capability": "tts",
+        "call_count": 3,
+        "total_duration_ms": 9200,
+        "estimated_cost_usd": 0.0
+      }
+    ],
+    "created_at": "2026-12-25T10:00:00Z",
+    "updated_at": "2026-12-25T10:00:00Z"
+  },
+  "Episode": {
+    "episode_id": "ep-001",
+    "project_id": "proj-001",
+    "title": "第一集：迷雾灯塔",
+    "episode_number": 1,
+    "review_stage": "review_1",
+    "script_ir": null,
+    "canvas_graph": null,
+    "timeline_json": null,
+    "snapshots": [],
+    "created_at": "2026-12-25T10:00:00Z",
+    "updated_at": "2026-12-25T10:00:00Z"
+  },
+  "MediaAsset": {
+    "media_asset_id": "asset-001",
+    "project_id": "proj-001",
+    "name": "陈默_台词_01",
+    "kind": "dialogue_take",
+    "master_s3_key": "proj-001/ep-001/asset-001/master.wav",
+    "preview_s3_key": "proj-001/ep-001/asset-001/preview.opus",
+    "peaks_s3_key": "proj-001/ep-001/asset-001/peaks.json",
+    "duration_ms": 2400,
+    "sample_rate": 48000,
+    "bit_depth": 24,
+    "channels": 1,
+    "lufs": -23.1,
+    "true_peak_dbtp": -2.1,
+    "voice_rights": {
+      "licensor": "星声工作室",
+      "valid_from": "2026-01-01T00:00:00Z",
+      "valid_until": "2028-01-01T00:00:00Z",
+      "allowed_programs": ["radio_drama", "audiobook"],
+      "notes": "内部授权"
+    },
+    "copyright": {
+      "source": "internal",
+      "license_type": "royalty_free",
+      "attribution": "",
+      "commercial_allowed": true,
+      "tags": ["dialogue", "suspense"]
+    },
+    "embedding_model": null,
+    "created_at": "2026-12-25T10:00:00Z"
+  },
+  "PeaksData": {
+    "sample_rate": 48000,
+    "channels": 1,
+    "samples_per_pixel": 512,
+    "duration_ms": 2400,
+    "min_peaks": [-0.3, -0.5, -0.1],
+    "max_peaks": [0.3, 0.55, 0.12]
+  },
+  "CharacterBible": {
+    "character_id": "char-narrator",
+    "name": "陈默",
+    "aliases": ["旁白", "老陈"],
+    "voice_asset_id": "asset-voice-001",
+    "preferred_tts_plugin_id": "mock-tts",
+    "default_params": { "pitch_shift": 0 }
+  },
+  "ScriptIR": {
+    "episode_id": "ep-001",
+    "version": 1,
+    "characters": [
+      {
+        "character_id": "char-narrator",
+        "name": "陈默",
+        "aliases": ["旁白"],
+        "voice_asset_id": "asset-voice-001",
+        "preferred_tts_plugin_id": "mock-tts",
+        "default_params": {}
+      }
+    ],
+    "scenes": [
+      {
+        "scene_id": "scene-1",
+        "title": "灯塔甲板",
+        "description": "海风呼啸的深夜",
+        "room_tone_asset_id": "asset-roomtone-01",
+        "lines": [
+          {
+            "line_id": "line-1",
+            "character_id": "char-narrator",
+            "text": "重重迷雾里，灯塔重新亮起。",
+            "pinyin_overrides": [
+              { "char_index": 0, "text": "重", "pinyin": "chong2" }
+            ],
+            "emotion_tag": "tense",
+            "speed_factor": 1.0,
+            "target_duration_ms": 2400,
+            "sfx_hints": ["海浪", "风声"],
+            "bgm_mood": "suspense",
+            "active_take_id": "take-1",
+            "takes": [
+              {
+                "take_id": "take-1",
+                "plugin_id": "mock-tts",
+                "media_asset_id": "asset-001",
+                "duration_ms": 2400,
+                "emotion_tag": "tense",
+                "speed_factor": 1.0,
+                "params": {},
+                "created_at": "2026-12-25T10:00:00Z"
+              }
+            ],
+            "qa_report": {
+              "status": "pass",
+              "transcript": "重重迷雾里，灯塔重新亮起。",
+              "cer": 0.0,
+              "diffs": [],
+              "checked_at": "2026-12-25T10:00:05Z",
+              "plugin_id": "mock-asr-qa"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "CanvasGraph": {
+    "episode_id": "ep-001",
+    "viewport": { "x": 0, "y": 0, "zoom": 1.0 },
+    "nodes": [
+      { "id": "n1", "type": "script_node", "position": { "x": 0, "y": 0 }, "data": { "scene_id": "scene-1" } },
+      { "id": "n2", "type": "character_voice_node", "position": { "x": 200, "y": 0 }, "data": { "character_id": "char-narrator" } },
+      { "id": "n3", "type": "take_compare_node", "position": { "x": 400, "y": 0 }, "data": { "line_id": "line-1" } },
+      { "id": "n4", "type": "audio_fx_node", "position": { "x": 600, "y": 0 }, "data": { "preset": "hall" } },
+      { "id": "n5", "type": "music_sfx_node", "position": { "x": 200, "y": 200 }, "data": { "query": "海浪" } },
+      { "id": "n6", "type": "review_sticky_node", "position": { "x": 400, "y": 200 }, "data": { "note": "注意句尾气口" } }
+    ],
+    "edges": [
+      { "id": "e1", "source": "n1", "target": "n3", "source_handle": null, "target_handle": null, "label": null, "animated": false },
+      { "id": "e2", "source": "n2", "target": "n3", "source_handle": null, "target_handle": null, "label": "音色", "animated": true }
+    ]
+  },
+  "TimelineJSON": {
+    "episode_id": "ep-001",
+    "sample_rate": 48000,
+    "bit_depth": 24,
+    "is_magnetic": true,
+    "video_asset_id": null,
+    "loudness_preset": "broadcast_ebu",
+    "tracks": [
+      {
+        "track_id": "trk-main",
+        "name": "主对白",
+        "track_type": "dialogue_main",
+        "muted": false,
+        "solo": false,
+        "gain_db": 0.0,
+        "auto_ducking": null,
+        "effect_chain": [],
+        "clips": [
+          {
+            "clip_id": "clip-1",
+            "media_asset_id": "asset-001",
+            "linked_line_id": "line-1",
+            "start_ms": 500,
+            "duration_ms": 2400,
+            "source_offset_ms": 0,
+            "gain_db": 0.0,
+            "fade_in_ms": 10,
+            "fade_out_ms": 12,
+            "volume_envelope": [
+              { "offset_ms": 0, "gain_db": 0.0 },
+              { "offset_ms": 2400, "gain_db": -1.0 }
+            ],
+            "effect_chain": [
+              {
+                "node_id": "fx-1",
+                "plugin_id": "mock-audio-fx",
+                "effect_name": "hall",
+                "tier": "web_ir_preset",
+                "bypass": false,
+                "parameters": { "wet_dry_mix": 0.35, "gain_db": 0.0 },
+                "raw_state_b64": null
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "track_id": "trk-overlap",
+        "name": "抢话叠声",
+        "track_type": "dialogue_overlap",
+        "muted": false,
+        "solo": false,
+        "gain_db": -1.0,
+        "auto_ducking": null,
+        "effect_chain": [],
+        "clips": []
+      },
+      {
+        "track_id": "trk-sfx",
+        "name": "锚定音效",
+        "track_type": "sfx_anchored",
+        "muted": false,
+        "solo": false,
+        "gain_db": -3.0,
+        "auto_ducking": null,
+        "effect_chain": [],
+        "clips": []
+      },
+      {
+        "track_id": "trk-bgm",
+        "name": "配乐",
+        "track_type": "bgm",
+        "muted": false,
+        "solo": false,
+        "gain_db": -6.0,
+        "auto_ducking": {
+          "enabled": true,
+          "trigger_track_ids": ["trk-main"],
+          "lookahead_ms": 120,
+          "duck_db": -12.0,
+          "attack_ms": 80,
+          "release_ms": 350
+        },
+        "effect_chain": [],
+        "clips": []
+      },
+      {
+        "track_id": "trk-roomtone",
+        "name": "环境底噪",
+        "track_type": "room_tone",
+        "muted": false,
+        "solo": false,
+        "gain_db": -18.0,
+        "auto_ducking": null,
+        "effect_chain": [],
+        "clips": []
+      }
+    ]
+  },
+  "ReviewAnnotation": {
+    "annotation_id": "ann-001",
+    "episode_id": "ep-001",
+    "reviewer_id": "u-2",
+    "reviewer_name": "审片员周",
+    "stage": "review_1",
+    "timestamp_ms": 1250,
+    "linked_line_id": "line-1",
+    "linked_clip_id": "clip-1",
+    "comment": "此处重音略急",
+    "status": "open",
+    "created_at": "2026-12-25T11:00:00Z",
+    "resolved_at": null
+  },
+  "PluginConfig": {
+    "plugin_id": "mock-tts",
+    "name": "内置 Mock TTS",
+    "capability": "tts",
+    "provider_type": "mock",
+    "endpoint_url": null,
+    "has_api_key": false,
+    "auth_header": "Authorization",
+    "max_concurrency": 4,
+    "routing_weight": 100,
+    "timeout_s": 60.0,
+    "enabled": true,
+    "extra_config": {},
+    "created_at": "2026-12-25T10:00:00Z",
+    "updated_at": "2026-12-25T10:00:00Z"
+  },
+  "TTSRequest": {
+    "text": "你好，VoxStudio。",
+    "pinyin_overrides": [],
+    "voice_id": "voice-1",
+    "reference_audio_url": null,
+    "reference_video_url": null,
+    "emotion_tag": "neutral",
+    "speed_factor": 1.0,
+    "target_duration_ms": 1000,
+    "sample_rate": 48000,
+    "params": {}
+  },
+  "TTSResponse": {
+    "audio_url": null,
+    "audio_b64": "UklGRg==",
+    "duration_ms": 1000,
+    "sample_rate": 48000,
+    "bit_depth": 24,
+    "stems": {},
+    "metadata": { "provider": "mock" }
+  },
+  "AudioProcessRequest": {
+    "operation": "stem_separation",
+    "audio_url": null,
+    "audio_b64": "UklGRg==",
+    "target_sample_rate": 48000,
+    "params": {}
+  },
+  "AudioProcessResponse": {
+    "operation": "stem_separation",
+    "output_audio_url": null,
+    "output_audio_b64": "UklGRg==",
+    "stems_b64": { "vocals": "UklGRg==", "accompaniment": "UklGRg==" },
+    "stems_url": {},
+    "sample_rate": 48000,
+    "bit_depth": 24,
+    "metadata": {}
+  },
+  "ASRQARequest": {
+    "expected_text": "你好世界",
+    "audio_url": null,
+    "audio_b64": null,
+    "language": "zh",
+    "params": {}
+  },
+  "ASRQAResponse": {
+    "qa_report": {
+      "status": "pass",
+      "transcript": "你好世界",
+      "cer": 0.0,
+      "diffs": [],
+      "checked_at": "2026-12-25T10:00:00Z",
+      "plugin_id": "mock-asr-qa"
+    },
+    "metadata": {}
+  },
+  "LLMRequest": {
+    "messages": [{ "role": "user", "content": "分镜：雨夜街头" }],
+    "model": "mock-llm",
+    "temperature": 0.3,
+    "response_schema": null,
+    "params": {}
+  },
+  "LLMResponse": {
+    "content": "{\"scenes\": []}",
+    "parsed_json": { "scenes": [] },
+    "model": "mock-llm",
+    "usage": { "prompt_tokens": 12, "completion_tokens": 8 }
+  },
+  "MediaSearchRequest": {
+    "query": "海浪",
+    "kinds": ["sfx"],
+    "mood": "calm",
+    "limit": 5,
+    "params": {}
+  },
+  "MediaSearchResponse": {
+    "hits": [
+      {
+        "asset_id": "lib-sfx-01",
+        "title": "深夜海浪声",
+        "kind": "sfx",
+        "preview_url": "mock://preview/lib-sfx-01.opus",
+        "download_url": "mock://master/lib-sfx-01.wav",
+        "duration_ms": 15000,
+        "score": 0.95,
+        "mood_tags": ["ocean", "night"],
+        "copyright": {
+          "source": "builtin_mock",
+          "license_type": "cc0",
+          "attribution": "",
+          "commercial_allowed": true,
+          "tags": ["sfx", "nature"]
+        }
+      }
+    ],
+    "total": 1
+  },
+  "AudioFXDescribeResponse": {
+    "plugin_id": "mock-audio-fx",
+    "effect_name": "VoxFX Rack",
+    "tier": "builtin_dsp",
+    "parameters": [
+      {
+        "name": "wet_dry_mix",
+        "label": "干湿比",
+        "param_type": "float",
+        "default": 0.3,
+        "min_value": 0.0,
+        "max_value": 1.0,
+        "unit": "%",
+        "choices": []
+      }
+    ],
+    "presets": {
+      "phone": { "wet_dry_mix": 0.6 }
+    }
+  },
+  "AudioFXRequest": {
+    "effect_name": "phone",
+    "audio_url": null,
+    "audio_b64": "UklGRg==",
+    "parameters": { "wet_dry_mix": 0.5 },
+    "raw_state_b64": null,
+    "audition_start_ms": 0,
+    "audition_duration_ms": 5000,
+    "sample_rate": 48000
+  },
+  "AudioFXResponse": {
+    "output_audio_url": null,
+    "output_audio_b64": "UklGRg==",
+    "raw_state_b64": "eyJ2IjoxfQ==",
+    "sample_rate": 48000,
+    "bit_depth": 24,
+    "duration_ms": 5000,
+    "metadata": {}
+  },
+  "WebhookEnvelope": {
+    "event_id": "evt-001",
+    "plugin_id": "ext-tts-01",
+    "capability": "tts",
+    "job_id": "job-001",
+    "status": "succeeded",
+    "payload": { "audio_url": "https://example.com/out.wav" },
+    "error": null,
+    "sent_at": "2026-12-25T10:00:00Z"
+  }
+}

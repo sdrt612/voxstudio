@@ -1,0 +1,25 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "vox-media-worker"
+version = "0.1.0"
+description = "VoxStudio CPU-only broadcast audio media engine and Celery worker (Phase 1)"
+requires-python = ">=3.12"
+dependencies = [
+    "celery>=5.4,<6.0",
+    "redis>=6.1.0,<7.0",
+    "packaging>=24.0",
+    "boto3>=1.35,<2.0",
+    "numpy>=2.0,<3.0",
+    "scipy>=1.14,<2.0",
+    "soundfile>=0.12,<1.0",
+    "pyloudnorm>=0.1.1,<1.0",
+    "pedalboard>=0.9.10,<1.0",
+    "vox-contracts",
+    "vox-plugin-sdk",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["vox_media_worker"]

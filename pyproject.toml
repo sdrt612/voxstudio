@@ -1,0 +1,37 @@
+[project]
+name = "voxstudio-workspace"
+version = "0.1.0"
+description = "VoxStudio plugin-first audio creation platform (Phase 0 workspace)"
+requires-python = ">=3.12"
+dependencies = []
+
+[tool.uv.workspace]
+members = [
+    "packages/contracts/python",
+    "packages/plugin-sdk",
+    "apps/api",
+    "workers/media",
+]
+
+[tool.uv.sources]
+vox-contracts = { workspace = true }
+vox-plugin-sdk = { workspace = true }
+vox-api = { workspace = true }
+vox-media-worker = { workspace = true }
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3,<9.0",
+    "pytest-asyncio>=0.24,<1.0",
+    "aiosqlite>=0.20,<1.0",
+    "pyyaml>=6.0,<7.0",
+    "vox-contracts",
+    "vox-plugin-sdk",
+    "vox-media-worker",
+    "vox-api",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+pythonpath = ["apps/api"]

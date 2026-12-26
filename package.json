@@ -1,0 +1,15 @@
+{
+  "name": "voxstudio-monorepo",
+  "version": "0.1.0",
+  "private": true,
+  "workspaces": [
+    "packages/contracts/ts",
+    "apps/web"
+  ],
+  "scripts": {
+    "dev:web": "npm --workspace @voxstudio/web run dev",
+    "build:web": "npm --workspace @voxstudio/web run build",
+    "typecheck:ts": "npm --workspace @voxstudio/contracts run typecheck && npm --workspace @voxstudio/web run typecheck",
+    "test:contracts": "npm --workspace @voxstudio/contracts test"
+  }
+}
