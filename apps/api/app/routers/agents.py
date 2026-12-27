@@ -4,6 +4,7 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -13,7 +14,10 @@ from ..agents import (
     run_music_recommendation_agent,
 )
 from ..core.database import yield_session
+from ..core.security import AuthenticatedUser, get_optional_user
+from ..models.tables import EpisodeRow
 from ..plugins.registry import PluginRegistryService
+from ..services.jobs import AsyncJobService
 from ..services.storage import StorageBackend
 
 router = APIRouter(prefix="/api/v1/agents", tags=["agents"])
@@ -41,6 +45,8 @@ class BroadcastQARequest(BaseModel):
     asr_plugin_id: str | None = None
     measure_loudness: bool = True
     force_recheck_asr: bool = False
+    check_raw_mix: bool = False
+    async_mode: bool = False
 
 
 class MusicRecommendRequest(BaseModel):
@@ -71,10 +77,29 @@ async def editing_advice(
 async def qa_report(
     episode_id: str,
     payload: BroadcastQARequest,
+    request: Request,
     session: AsyncSession = Depends(get_db_session),
     registry: PluginRegistryService = Depends(get_registry),
     storage: StorageBackend = Depends(get_storage),
-) -> dict[str, Any]:
+    user: AuthenticatedUser | None = Depends(get_optional_user),
+) -> Any:
+    if payload.async_mode:
+        ep = await session.get(EpisodeRow, episode_id)
+        if ep is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Episode '{episode_id}' not found")
+        job_service: AsyncJobService = request.app.state.job_service
+        job_dto = await job_service.dispatch_qa_job(
+            session,
+            episode_id=episode_id,
+            project_id=ep.project_id,
+            asr_plugin_id=payload.asr_plugin_id,
+            measure_loudness=payload.measure_loudness,
+            force_recheck_asr=payload.force_recheck_asr,
+            check_raw_mix=payload.check_raw_mix,
+            created_by=user.user_id if user else None,
+        )
+        return JSONResponse(status_code=status.HTTP_202_ACCEPTED, content=job_dto)
+
     try:
         return await run_broadcast_qa_agent(
             session,
@@ -84,6 +109,7 @@ async def qa_report(
             asr_plugin_id=payload.asr_plugin_id,
             measure_loudness=payload.measure_loudness,
             force_recheck_asr=payload.force_recheck_asr,
+            check_raw_mix=payload.check_raw_mix,
         )
     except KeyError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc

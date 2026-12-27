@@ -6,14 +6,22 @@ const config: Config = {
     extend: {
       colors: {
         studio: {
-          bg: "#090d14",
-          panel: "#111827",
-          surface: "#161f30",
-          border: "#233046",
+          bg: "#0e0f12",
+          panel: "#14161b",
+          surface: "#1a1d24",
+          border: "#252934",
           accent: "#38bdf8",
           amber: "#f59e0b",
           emerald: "#10b981",
           rose: "#f43f5e",
+        },
+        daw: {
+          bg: "#0e0f12",
+          rail: "#111317",
+          surface: "#14161b",
+          panel: "#181b21",
+          elevated: "#1e2129",
+          border: "#252934",
         },
       },
     },

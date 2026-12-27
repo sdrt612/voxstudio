@@ -87,10 +87,19 @@ async def run_editing_advice_agent(
         capability=PluginCapability.LLM,
         payload={
             "messages": [
-                {"role": "system", "content": "你是广播剧剪辑指导 Agent。"},
+                {
+                    "role": "system",
+                    "content": (
+                        "你是广电广播剧剪辑指导 Agent。请严格输出合法 JSON 对象："
+                        "{\"editing_suggestions\": [\"建议1\", \"建议2\", \"建议3\"]}，"
+                        "给出 3-5 条精简可执行的剪辑节奏、气口、闪避与声场建议。"
+                    ),
+                },
                 {"role": "user", "content": prompt},
             ],
             "temperature": 0.3,
+            "response_schema": {"type": "object"},
+            "params": {"max_tokens": 1024},
         },
         plugin_id=llm_plugin_id,
         project_id=ep.project_id,
@@ -99,7 +108,13 @@ async def run_editing_advice_agent(
     suggestions: list[str] = []
     parsed = llm_res.get("parsed_json")
     if isinstance(parsed, dict) and isinstance(parsed.get("editing_suggestions"), list):
-        suggestions.extend(str(s) for s in parsed["editing_suggestions"])
+        suggestions.extend(str(s).strip() for s in parsed["editing_suggestions"] if str(s).strip())
+    elif isinstance(llm_res.get("content"), str) and llm_res["content"].strip():
+        for raw_ln in llm_res["content"].splitlines():
+            clean = raw_ln.strip().lstrip("-•*0123456789.、) ").strip()
+            if clean and not clean.startswith("{") and not clean.startswith("}"):
+                suggestions.append(clean)
+        suggestions = suggestions[:6]
     if not stats["has_room_tone"]:
         suggestions.append("当前未检测到 Room Tone 环境底噪轨，建议铺设低电平室内底噪防止句间死寂。")
     if not stats["has_bgm"]:

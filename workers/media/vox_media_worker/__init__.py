@@ -10,6 +10,8 @@ from .audio_io import (
     write_wav_pcm24,
 )
 from .dsp import (
+    apply_rate_stretch,
+    apply_stereo_pan,
     apply_volume_envelope,
     apply_zero_crossing_fades,
     compute_lookahead_ducking_gain,
@@ -35,6 +37,8 @@ __all__ = [
     "compute_peaks",
     "apply_zero_crossing_fades",
     "apply_volume_envelope",
+    "apply_stereo_pan",
+    "apply_rate_stretch",
     "synthesize_scene_ir_wav",
     "process_pedalboard_node",
     "compute_lookahead_ducking_gain",

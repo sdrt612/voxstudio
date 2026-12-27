@@ -17,6 +17,7 @@ dependencies = [
     "soundfile>=0.12,<1.0",
     "pyloudnorm>=0.1.1,<1.0",
     "pedalboard>=0.9.10,<1.0",
+    "httpx>=0.27,<1.0",
     "vox-contracts",
     "vox-plugin-sdk",
 ]

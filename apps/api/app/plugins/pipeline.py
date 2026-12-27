@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import uuid
+from collections.abc import Iterable
 from datetime import UTC, datetime
 from typing import Any
 
@@ -19,7 +20,9 @@ from vox_contracts import (
 from vox_media_worker import ingest_audio_asset
 from vox_plugin_sdk import parse_webhook_envelope
 
+from ..core.security import validate_external_url
 from ..models.tables import MediaAssetRow, PluginConfigRow, PluginJobRow
+from ..services.embeddings import EMBEDDING_MODEL, persist_asset_embedding
 from ..services.storage import StorageBackend
 from .registry import PluginRegistryService
 
@@ -45,10 +48,12 @@ async def persist_media_asset_row(session: AsyncSession, asset: MediaAsset) -> M
         true_peak_dbtp=asset.true_peak_dbtp,
         voice_rights_json=asset.voice_rights.model_dump(mode="json") if asset.voice_rights else None,
         copyright_json=asset.copyright.model_dump(mode="json") if asset.copyright else None,
-        embedding_model=asset.embedding_model,
+        embedding_model=asset.embedding_model or EMBEDDING_MODEL,
         created_at=asset.created_at,
     )
     session.add(row)
+    await session.flush()
+    await persist_asset_embedding(session, row)
     await session.commit()
     await session.refresh(row)
     return row
@@ -81,28 +86,66 @@ async def pull_audio_bytes(
     audio_b64: str | None = None,
     http_client: httpx.AsyncClient | None = None,
     timeout_s: float = 30.0,
+    allow_private_urls: bool = False,
+    allowed_hosts: Iterable[str] = (),
 ) -> bytes:
-    """Pull external audio from URL or decode inline base64 bytes."""
+    """Pull external audio from a validated URL or decode inline base64 bytes."""
     if audio_b64:
         return base64.b64decode(audio_b64)
     if audio_url:
+        # Enforce SSRF protection on real outbound HTTP requests (skip only when test MockTransport injected? No, validate scheme/host too!)
+        safe_url = validate_external_url(
+            audio_url,
+            allow_private=allow_private_urls,
+            allowed_hosts=allowed_hosts,
+        )
         if http_client is not None:
-            resp = await http_client.get(audio_url, follow_redirects=True, timeout=timeout_s)
+            resp = await http_client.get(safe_url, follow_redirects=True, timeout=timeout_s)
             resp.raise_for_status()
             return resp.content
         async with httpx.AsyncClient(timeout=timeout_s, follow_redirects=True) as client:
-            resp = await client.get(audio_url)
+            resp = await client.get(safe_url)
             resp.raise_for_status()
             return resp.content
     raise ValueError("Either audio_url or audio_b64 must be provided")
 
 
 class PluginPipelineService:
-    """Configurable plugin execution pipeline with URL pull-back, post-process hooks, polling & webhooks."""
+    """Configurable plugin execution pipeline with SSRF protection, URL pull-back, hooks, polling & webhooks."""
 
-    def __init__(self, registry: PluginRegistryService, storage: StorageBackend) -> None:
+    def __init__(
+        self,
+        registry: PluginRegistryService,
+        storage: StorageBackend,
+        *,
+        allow_private_urls: bool = False,
+        ssrf_allowed_hosts: Iterable[str] = (),
+    ) -> None:
         self.registry = registry
         self.storage = storage
+        self.allow_private_urls = allow_private_urls
+        self.ssrf_allowed_hosts = tuple(ssrf_allowed_hosts)
+
+    def _validate_url(self, url: str) -> str:
+        return validate_external_url(
+            url,
+            allow_private=self.allow_private_urls,
+            allowed_hosts=self.ssrf_allowed_hosts,
+        )
+
+    def _build_auth_headers(self, plugin_row: PluginConfigRow | None) -> dict[str, str]:
+        if not plugin_row or not plugin_row.api_key:
+            return {}
+        raw_key = self.registry.decrypt_api_key(plugin_row)
+        if not raw_key:
+            return {}
+        val = (
+            f"Bearer {raw_key}"
+            if plugin_row.auth_header.lower() == "authorization"
+            and not raw_key.lower().startswith("bearer ")
+            else raw_key
+        )
+        return {plugin_row.auth_header: val}
 
     async def synthesize_with_pipeline(
         self,
@@ -129,11 +172,12 @@ class PluginPipelineService:
             audio_url=tts_result.get("audio_url"),
             audio_b64=tts_result.get("audio_b64"),
             http_client=http_client,
+            allow_private_urls=self.allow_private_urls,
+            allowed_hosts=self.ssrf_allowed_hosts,
         )
         current_sr = int(tts_result.get("sample_rate", 48000))
         hooks_applied: list[str] = []
 
-        # Run configured post-process hooks (e.g., auto 48kHz super-resolution for low-SR TTS).
         hooks = (plugin_row.extra_config_json or {}).get("post_process_hooks", []) if plugin_row else []
         for hook in hooks:
             max_sr = hook.get("condition_max_sample_rate")
@@ -158,11 +202,16 @@ class PluginPipelineService:
                 audio_url=proc_res.get("output_audio_url"),
                 audio_b64=proc_res.get("output_audio_b64"),
                 http_client=http_client,
+                allow_private_urls=self.allow_private_urls,
+                allowed_hosts=self.ssrf_allowed_hosts,
             )
             current_sr = int(proc_res.get("sample_rate", target_sr))
             hooks_applied.append(f"{hook_pid}:{operation}")
 
         asset_id = f"asset-{uuid.uuid4().hex[:12]}"
+        audio_ext = str((tts_result.get("metadata") or {}).get("format") or "wav").lstrip(".").lower()
+        if audio_ext not in {"wav", "mp3", "flac", "ogg", "opus", "m4a", "pcm"}:
+            audio_ext = "wav"
         media_asset = await ingest_audio_asset(
             audio_bytes,
             self.storage,
@@ -170,7 +219,7 @@ class PluginPipelineService:
             name=asset_name,
             kind=AssetKind.DIALOGUE_TAKE,
             project_id=project_id,
-            input_ext=".wav",
+            input_ext=f".{audio_ext}",
         )
         await persist_media_asset_row(session, media_asset)
 
@@ -210,16 +259,11 @@ class PluginPipelineService:
         row = await self.registry.get_plugin_row(session, plugin_id)
         if not row.endpoint_url:
             raise ValueError(f"Plugin '{plugin_id}' has no endpoint_url")
+        safe_endpoint = self._validate_url(row.endpoint_url)
         headers: dict[str, str] = {"Content-Type": "application/json"}
-        if row.api_key:
-            val = (
-                f"Bearer {row.api_key}"
-                if row.auth_header.lower() == "authorization" and not row.api_key.lower().startswith("bearer ")
-                else row.api_key
-            )
-            headers[row.auth_header] = val
+        headers.update(self._build_auth_headers(row))
 
-        submit_url = f"{row.endpoint_url.rstrip('/')}/jobs"
+        submit_url = f"{safe_endpoint.rstrip('/')}/jobs"
         if http_client is not None:
             resp = await http_client.post(submit_url, json=payload, headers=headers, timeout=row.timeout_s)
         else:
@@ -227,6 +271,10 @@ class PluginPipelineService:
                 resp = await client.post(submit_url, json=payload, headers=headers)
         resp.raise_for_status()
         data = resp.json()
+
+        poll_url = data.get("poll_url")
+        if poll_url:
+            poll_url = self._validate_url(str(poll_url))
 
         now = _utc_now()
         job = PluginJobRow(
@@ -236,7 +284,7 @@ class PluginPipelineService:
             project_id=project_id,
             episode_id=episode_id,
             external_job_id=str(data.get("job_id") or ""),
-            poll_url=data.get("poll_url"),
+            poll_url=poll_url,
             status=str(data.get("status", "pending")),
             result_json=dict(data),
             created_at=now,
@@ -261,24 +309,17 @@ class PluginPipelineService:
             raise KeyError(f"Job '{job_id}' not found")
         if not job.poll_url:
             raise ValueError(f"Job '{job_id}' has no poll_url")
+        safe_poll_url = self._validate_url(job.poll_url)
 
         plugin_row = await session.get(PluginConfigRow, job.plugin_id)
-        headers: dict[str, str] = {}
-        if plugin_row and plugin_row.api_key:
-            val = (
-                f"Bearer {plugin_row.api_key}"
-                if plugin_row.auth_header.lower() == "authorization"
-                and not plugin_row.api_key.lower().startswith("bearer ")
-                else plugin_row.api_key
-            )
-            headers[plugin_row.auth_header] = val
+        headers = self._build_auth_headers(plugin_row)
 
         for attempt in range(max_attempts):
             if http_client is not None:
-                resp = await http_client.get(job.poll_url, headers=headers, timeout=30.0)
+                resp = await http_client.get(safe_poll_url, headers=headers, timeout=30.0)
             else:
                 async with httpx.AsyncClient(timeout=30.0) as client:
-                    resp = await client.get(job.poll_url, headers=headers)
+                    resp = await client.get(safe_poll_url, headers=headers)
             resp.raise_for_status()
             data = resp.json()
             status = str(data.get("status", "pending"))
@@ -292,6 +333,8 @@ class PluginPipelineService:
                         audio_url=data.get("audio_url"),
                         audio_b64=data.get("audio_b64"),
                         http_client=http_client,
+                        allow_private_urls=self.allow_private_urls,
+                        allowed_hosts=self.ssrf_allowed_hosts,
                     )
                     asset_id = f"asset-{uuid.uuid4().hex[:12]}"
                     media = await ingest_audio_asset(
@@ -356,6 +399,8 @@ class PluginPipelineService:
                 audio_url=envelope.payload.get("audio_url"),
                 audio_b64=envelope.payload.get("audio_b64"),
                 http_client=http_client,
+                allow_private_urls=self.allow_private_urls,
+                allowed_hosts=self.ssrf_allowed_hosts,
             )
             asset_id = f"asset-{uuid.uuid4().hex[:12]}"
             media = await ingest_audio_asset(

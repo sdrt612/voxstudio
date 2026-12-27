@@ -5,663 +5,154 @@ import "@xyflow/react/dist/style.css";
 import {
   Background,
   Controls,
-  Handle,
   MiniMap,
-  Position,
   ReactFlow,
+  ReactFlowProvider,
   addEdge,
-  useEdgesState,
-  useNodesState,
+  useReactFlow,
   type Connection,
   type Edge,
   type Node,
-  type NodeProps,
+  type OnConnectEnd,
+  type OnConnectStartParams,
+  type OnEdgesChange,
+  type OnNodesChange,
 } from "@xyflow/react";
 import type {
-  AssetKind,
   CanvasGraph,
   CanvasNodeType,
   LineTake,
   MediaAsset,
   PluginConfig,
   Project,
+  ReviewAnnotation,
+  ScriptIR,
   TrackType,
 } from "@voxstudio/contracts";
 import {
+  ArrowLeft,
   ArrowRight,
+  Bot,
+  ChevronDown,
   Eye,
   EyeOff,
-  FileText,
+  GitCompare,
+  Layers,
   LayoutGrid,
+  Loader2,
   Music,
+  PackagePlus,
   Play,
   Plus,
+  Redo2,
   Save,
   Sparkles,
+  Square,
   StickyNote,
+  Table2,
+  Undo2,
   Users,
-  Volume2,
-  Wand2,
+  Workflow,
   X,
 } from "lucide-react";
 import { useRouter, useSearchParams } from "next/navigation";
-import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import { api } from "@/lib/api";
+import { api, type AsyncJobDTO, type CanvasDiffSummary } from "@/lib/api";
 import { SCENE_PRESET_SPECS, webAudioEngine, type ScenePresetName } from "@/lib/audio-engine/WebAudioEngine";
+import {
+  readStoredActiveSelection,
+  resolveActiveProjectAndEpisode,
+  useVoxStore,
+} from "@/lib/store";
 
-const EMOTION_OPTIONS = ["neutral", "happy", "tense", "sad", "angry", "whisper", "excited"];
+import {
+  CANVAS_NODE_TYPES,
+  CanvasCtx,
+  generateDemoWav,
+  type CanvasActions,
+  type NodeMeta,
+} from "./CanvasNodes";
+import {
+  BUILTIN_SOUND_RECIPES,
+  buildPreviewTimelineFromCanvas,
+  loadCustomRecipes,
+  recipeFromSelection,
+  saveCustomRecipe,
+  type SoundRecipe,
+} from "./canvasPreview";
+import {
+  buildCharacterRegistry,
+  buildSceneSummaries,
+  projectOverviewFlow,
+  projectSceneDetailFlow,
+} from "./canvasProjection";
+import { NodeInspectorPanel } from "./NodeInspectorPanel";
+import { StoryboardTableView } from "./StoryboardTableView";
 
-function encodeBytesBase64(bytes: Uint8Array): string {
-  const chunkSize = 0x8000;
-  let binary = "";
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
-  }
-  return btoa(binary);
-}
-
-/** Generate a lightweight 48kHz PCM WAV sample locally for quick BGM / SFX / Room Tone binding. */
-function generateDemoWav(trackType: TrackType): {
-  audio_b64: string;
-  name: string;
-  kind: AssetKind;
-  duration_ms: number;
-} {
-  const sr = 48000;
-  const durationS = trackType === "bgm" ? 4.0 : trackType === "room_tone" ? 3.0 : 0.9;
-  const numSamples = Math.floor(sr * durationS);
-  const pcm = new Int16Array(numSamples);
-
-  if (trackType === "bgm") {
-    const freqs = [110, 164.81, 220, 261.63];
-    for (let i = 0; i < numSamples; i++) {
-      const t = i / sr;
-      const env = Math.min(1, t / 0.25) * Math.min(1, (durationS - t) / 0.4);
-      let s = 0;
-      for (const f of freqs) s += Math.sin(2 * Math.PI * f * t);
-      pcm[i] = Math.round((s / freqs.length) * 0.24 * env * 32767);
-    }
-  } else if (trackType === "room_tone") {
-    let last = 0;
-    let seed = 4242;
-    for (let i = 0; i < numSamples; i++) {
-      seed = (1664525 * seed + 1013904223) >>> 0;
-      const white = (seed / 0xffffffff) * 2 - 1;
-      last = (last + 0.03 * white) / 1.03;
-      const t = i / sr;
-      const env = Math.min(1, t / 0.1) * Math.min(1, (durationS - t) / 0.1);
-      pcm[i] = Math.round(Math.max(-1, Math.min(1, last * 1.4 * env)) * 0.22 * 32767);
-    }
-  } else {
-    for (let i = 0; i < numSamples; i++) {
-      const t = i / sr;
-      const env = Math.exp(-4.8 * t);
-      const s =
-        Math.sin(2 * Math.PI * 523.25 * t) * 0.55 +
-        Math.sin(2 * Math.PI * 783.99 * t) * 0.3 +
-        Math.sin(2 * Math.PI * 1046.5 * t) * 0.15;
-      pcm[i] = Math.round(s * env * 0.45 * 32767);
-    }
-  }
-
-  const dataLen = pcm.byteLength;
-  const wav = new ArrayBuffer(44 + dataLen);
-  const view = new DataView(wav);
-  const writeStr = (off: number, str: string) => {
-    for (let i = 0; i < str.length; i++) view.setUint8(off + i, str.charCodeAt(i));
-  };
-  writeStr(0, "RIFF");
-  view.setUint32(4, 36 + dataLen, true);
-  writeStr(8, "WAVE");
-  writeStr(12, "fmt ");
-  view.setUint32(16, 16, true);
-  view.setUint16(20, 1, true);
-  view.setUint16(22, 1, true);
-  view.setUint32(24, sr, true);
-  view.setUint32(28, sr * 2, true);
-  view.setUint16(32, 2, true);
-  view.setUint16(34, 16, true);
-  writeStr(36, "data");
-  view.setUint32(40, dataLen, true);
-  new Uint8Array(wav, 44).set(new Uint8Array(pcm.buffer));
-
-  const kind: AssetKind = trackType === "bgm" ? "bgm" : trackType === "room_tone" ? "room_tone" : "sfx";
-  const label = trackType === "bgm" ? "示例悬疑铺底BGM" : trackType === "room_tone" ? "示例室内底噪" : "示例提示音效";
-  return {
-    audio_b64: encodeBytesBase64(new Uint8Array(wav)),
-    name: `${label}_${Date.now().toString(36).slice(-4)}`,
-    kind,
-    duration_ms: Math.round(durationS * 1000),
-  };
-}
-
-interface CanvasActions {
-  blindMode: boolean;
-  ttsPlugins: PluginConfig[];
-  mediaLibrary: MediaAsset[];
-  episodeId: string;
-  edges: Edge[];
+interface CanvasSnapshot {
   nodes: Node[];
-  updateNodeData: (nodeId: string, patch: Record<string, unknown>) => void;
-  deleteNode: (nodeId: string) => void;
-  synthesizeNode: (nodeId: string, ttsPluginId: string) => Promise<void>;
-  auditionFxNode: (nodeId: string, preset: ScenePresetName) => Promise<void>;
-  auditionAsset: (assetId: string) => Promise<void>;
-  generateAndBindDemoAsset: (nodeId: string, trackType: TrackType) => Promise<void>;
+  edges: Edge[];
+  nodeMeta: Record<string, NodeMeta>;
 }
 
-const CanvasCtx = createContext<CanvasActions | null>(null);
+function graphToFlow(graph: CanvasGraph): {
+  nodes: Node[];
+  edges: Edge[];
+  nodeMeta: Record<string, NodeMeta>;
+} {
+  const groups = graph.nodes.filter((n) => n.type === "scene_group_node");
+  const others = graph.nodes.filter((n) => n.type !== "scene_group_node");
+  const ordered = [...groups, ...others];
+  const nodeMeta: Record<string, NodeMeta> = {};
 
-function useCanvasActions(): CanvasActions {
-  const ctx = useContext(CanvasCtx);
-  if (!ctx) throw new Error("CanvasCtx missing");
-  return ctx;
-}
-
-function NodeDeleteButton({ nodeId }: { nodeId: string }) {
-  const actions = useCanvasActions();
-  return (
-    <button
-      type="button"
-      onClick={(e) => {
-        e.stopPropagation();
-        actions.deleteNode(nodeId);
-      }}
-      className="nodrag rounded p-0.5 text-slate-500 transition hover:bg-rose-500/20 hover:text-rose-300"
-      title="删除节点"
-    >
-      <X className="h-3.5 w-3.5" />
-    </button>
-  );
-}
-
-function ScriptNodeView({ id, data }: NodeProps) {
-  return (
-    <div className="w-56 rounded-xl border border-sky-500/45 bg-studio-panel p-3 shadow-lg">
-      <div className="mb-1 flex items-center justify-between text-xs font-semibold text-sky-300">
-        <span className="inline-flex items-center gap-1.5">
-          <FileText className="h-3.5 w-3.5" />
-          剧本节点
-        </span>
-        <NodeDeleteButton nodeId={id} />
-      </div>
-      <div className="text-sm font-medium text-white">{String(data["title"] ?? "未命名剧集")}</div>
-      <div className="mt-1 text-[11px] text-slate-400">
-        场景 {String(data["scene_count"] ?? 0)} · 台词 {String(data["line_count"] ?? 0)} 句
-      </div>
-      <div className="mt-1 text-[10px] text-sky-400/80">可连线 FX 节点作为主轨全局效果</div>
-      <Handle type="source" position={Position.Right} className="!bg-sky-400" />
-    </div>
-  );
-}
-
-function CharacterVoiceNodeView({ id, data }: NodeProps) {
-  const actions = useCanvasActions();
-  const voiceAssetId = data["voice_asset_id"] ? String(data["voice_asset_id"]) : "";
-  const preferredTts = String(data["preferred_tts_plugin_id"] ?? "mock-tts");
-  return (
-    <div className="w-60 rounded-xl border border-amber-500/45 bg-studio-panel p-3 shadow-lg">
-      <Handle type="target" position={Position.Left} className="!bg-amber-400" />
-      <div className="mb-1.5 flex items-center justify-between text-xs font-semibold text-amber-300">
-        <span className="inline-flex items-center gap-1.5">
-          <Users className="h-3.5 w-3.5" />
-          角色音色
-        </span>
-        <NodeDeleteButton nodeId={id} />
-      </div>
-      <div className="nodrag space-y-1.5 text-[11px]">
-        <input
-          className="studio-input w-full py-1 text-xs font-medium text-white"
-          value={String(data["name"] ?? "")}
-          onChange={(e) => actions.updateNodeData(id, { name: e.target.value })}
-          placeholder="角色名"
-        />
-        <select
-          className="studio-input w-full py-1 text-[11px]"
-          value={preferredTts}
-          onChange={(e) => actions.updateNodeData(id, { preferred_tts_plugin_id: e.target.value })}
-        >
-          {actions.ttsPlugins.map((p) => (
-            <option key={p.plugin_id} value={p.plugin_id}>
-              TTS：{p.plugin_id}
-            </option>
-          ))}
-        </select>
-        <select
-          className="studio-input w-full py-1 text-[11px]"
-          value={voiceAssetId}
-          onChange={(e) => actions.updateNodeData(id, { voice_asset_id: e.target.value || null })}
-        >
-          <option value="">默认参考音色</option>
-          {actions.mediaLibrary.map((m) => (
-            <option key={m.media_asset_id} value={m.media_asset_id}>
-              [{m.kind}] {m.name}
-            </option>
-          ))}
-        </select>
-        {voiceAssetId && (
-          <button
-            type="button"
-            onClick={() => void actions.auditionAsset(voiceAssetId)}
-            className="inline-flex items-center gap-1 rounded bg-amber-500/20 px-2 py-0.5 text-[11px] text-amber-200 hover:bg-amber-500/35"
-          >
-            <Play className="h-3 w-3" /> 试听音色
-          </button>
-        )}
-      </div>
-      <Handle type="source" position={Position.Right} className="!bg-amber-400" />
-    </div>
-  );
-}
-
-function TakeCompareNodeView({ id, data }: NodeProps) {
-  const actions = useCanvasActions();
-  const [pickedTts, setPickedTts] = useState(actions.ttsPlugins[0]?.plugin_id ?? "mock-tts");
-  const [busy, setBusy] = useState(false);
-
-  const takes = Array.isArray(data["takes"]) ? (data["takes"] as LineTake[]) : [];
-  const activeTakeId = data["active_take_id"] ? String(data["active_take_id"]) : takes[takes.length - 1]?.take_id;
-  const trackTarget = String(data["track_target"] ?? "dialogue_main");
-  const emotionTag = String(data["emotion_tag"] ?? "neutral");
-  const textVal = String(data["text"] ?? "");
-
-  const handleDrawCard = async () => {
-    if (!textVal.trim()) return;
-    setBusy(true);
-    try {
-      await actions.synthesizeNode(id, pickedTts);
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <div className="w-76 rounded-xl border border-emerald-500/45 bg-studio-panel p-3 shadow-lg" style={{ width: 296 }}>
-      <Handle type="target" position={Position.Left} className="!bg-emerald-400" />
-      <div className="mb-1.5 flex items-center justify-between gap-1">
-        <span className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-300">
-          <Volume2 className="h-3.5 w-3.5" />
-          多 Take 盲听墙
-        </span>
-        <div className="nodrag flex items-center gap-1">
-          <select
-            className="rounded border border-studio-border bg-studio-bg px-1.5 py-0.5 text-[10px] text-slate-300"
-            value={trackTarget}
-            onChange={(e) => actions.updateNodeData(id, { track_target: e.target.value })}
-          >
-            <option value="dialogue_main">主对白</option>
-            <option value="dialogue_overlap">抢话叠声</option>
-          </select>
-          <NodeDeleteButton nodeId={id} />
-        </div>
-      </div>
-
-      <div className="nodrag mb-2 grid grid-cols-2 gap-1.5">
-        <input
-          className="rounded border border-studio-border bg-studio-bg px-1.5 py-0.5 text-[10px] text-slate-200"
-          value={String(data["character_name"] ?? "旁白")}
-          onChange={(e) => actions.updateNodeData(id, { character_name: e.target.value })}
-          placeholder="角色名"
-        />
-        <select
-          className="rounded border border-studio-border bg-studio-bg px-1.5 py-0.5 text-[10px] text-slate-300"
-          value={emotionTag}
-          onChange={(e) => actions.updateNodeData(id, { emotion_tag: e.target.value })}
-        >
-          {EMOTION_OPTIONS.map((em) => (
-            <option key={em} value={em}>
-              情绪：{em}
-            </option>
-          ))}
-        </select>
-      </div>
-
-      <textarea
-        rows={2}
-        className="nodrag mb-2 w-full rounded border border-studio-border bg-studio-bg p-1.5 text-xs text-slate-200 outline-none focus:border-emerald-400"
-        value={textVal}
-        onChange={(e) => actions.updateNodeData(id, { text: e.target.value })}
-        placeholder="输入台词内容..."
-      />
-
-      {takes.length === 0 ? (
-        <div className="mb-2 rounded border border-amber-500/35 bg-amber-500/10 px-2 py-1 text-[10px] text-amber-200">
-          待合成（点击下方抽卡，或编译时自动补全）
-        </div>
-      ) : (
-        <div className="space-y-1.5">
-          {takes.map((t, idx) => {
-            const isActive = t.take_id === activeTakeId;
-            const label = actions.blindMode
-              ? `盲听方案 ${String.fromCharCode(65 + idx)}`
-              : `Take ${idx + 1} · ${t.plugin_id}`;
-            return (
-              <div
-                key={t.take_id}
-                onClick={() => actions.updateNodeData(id, { active_take_id: t.take_id })}
-                className={`nodrag flex cursor-pointer items-center justify-between rounded border px-2 py-1 text-[11px] ${
-                  isActive
-                    ? "border-emerald-400 bg-emerald-500/15 text-emerald-200"
-                    : "border-studio-border bg-studio-bg/70 text-slate-300 hover:border-slate-500"
-                }`}
-              >
-                <span className="truncate">{label}</span>
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    void actions.auditionAsset(t.media_asset_id);
-                  }}
-                  className="ml-2 rounded bg-studio-surface p-1 text-studio-accent hover:bg-slate-700"
-                  title="试听 Opus 预览"
-                >
-                  <Play className="h-3 w-3" />
-                </button>
-              </div>
-            );
-          })}
-        </div>
-      )}
-
-      <div className="nodrag mt-2 flex items-center gap-1.5 border-t border-studio-border/60 pt-2">
-        <select
-          className="min-w-0 flex-1 rounded border border-studio-border bg-studio-bg px-1.5 py-1 text-[10px] text-slate-200"
-          value={pickedTts}
-          onChange={(e) => setPickedTts(e.target.value)}
-        >
-          {actions.ttsPlugins.map((p) => (
-            <option key={p.plugin_id} value={p.plugin_id}>
-              {p.plugin_id}
-            </option>
-          ))}
-        </select>
-        <button
-          type="button"
-          disabled={busy || !textVal.trim()}
-          onClick={() => void handleDrawCard()}
-          className="rounded bg-emerald-500/20 px-2 py-1 text-[10px] font-medium text-emerald-200 hover:bg-emerald-500/35 disabled:opacity-50"
-        >
-          {busy ? "合成中" : "+ 抽卡"}
-        </button>
-      </div>
-      <Handle type="source" position={Position.Right} className="!bg-emerald-400" />
-    </div>
-  );
-}
-
-function AudioFxNodeView({ id, data }: NodeProps) {
-  const actions = useCanvasActions();
-  const preset = String(data["preset"] ?? "hall") as ScenePresetName;
-  const params = (data["parameters"] as Record<string, unknown> | undefined) ?? {};
-  const wetMix = typeof params["wet_dry_mix"] === "number" ? params["wet_dry_mix"] : SCENE_PRESET_SPECS[preset]?.wet ?? 0.45;
-  const bypass = Boolean(data["bypass"] ?? false);
-
-  return (
-    <div className={`w-64 rounded-xl border bg-studio-panel p-3 shadow-lg ${bypass ? "border-slate-600 opacity-70" : "border-purple-500/45"}`}>
-      <Handle type="target" position={Position.Left} className="!bg-purple-400" />
-      <div className="mb-1.5 flex items-center justify-between text-xs font-semibold text-purple-300">
-        <span className="inline-flex items-center gap-1.5">
-          <Sparkles className="h-3.5 w-3.5" />
-          音效 / IR 节点
-        </span>
-        <NodeDeleteButton nodeId={id} />
-      </div>
-      <div className="nodrag space-y-2">
-        <select
-          className="studio-input w-full py-1 text-xs"
-          value={preset}
-          onChange={(e) => {
-            const nextPreset = e.target.value as ScenePresetName;
-            actions.updateNodeData(id, {
-              preset: nextPreset,
-              label: `${SCENE_PRESET_SPECS[nextPreset].label}预设`,
-              tier: "web_ir_preset",
-              plugin_id: "builtin-ir",
-              parameters: { ...params, wet_dry_mix: SCENE_PRESET_SPECS[nextPreset].wet },
-            });
-          }}
-        >
-          {(Object.keys(SCENE_PRESET_SPECS) as ScenePresetName[]).map((key) => (
-            <option key={key} value={key}>
-              {SCENE_PRESET_SPECS[key].label} ({key})
-            </option>
-          ))}
-        </select>
-        <label className="flex items-center gap-2 text-[10px] text-slate-300">
-          <span>干湿比</span>
-          <input
-            type="range"
-            min={0.05}
-            max={1}
-            step={0.05}
-            value={wetMix}
-            onChange={(e) =>
-              actions.updateNodeData(id, {
-                parameters: { ...params, wet_dry_mix: Number(e.target.value) },
-              })
-            }
-            className="flex-1 accent-purple-400"
-          />
-          <span className="w-8 text-right font-mono">{Math.round(wetMix * 100)}%</span>
-        </label>
-        <label className="flex items-center gap-1.5 text-[10px] text-slate-400">
-          <input
-            type="checkbox"
-            checked={bypass}
-            onChange={(e) => actions.updateNodeData(id, { bypass: e.target.checked })}
-          />
-          绕过此节点 (Bypass)
-        </label>
-        <button
-          type="button"
-          onClick={() => void actions.auditionFxNode(id, preset)}
-          className="inline-flex w-full items-center justify-center gap-1 rounded bg-purple-500/25 px-2 py-1 text-xs font-medium text-purple-200 hover:bg-purple-500/40"
-        >
-          <Play className="h-3 w-3" /> 连线 0ms 试听
-        </button>
-      </div>
-      <div className="mt-1.5 text-[10px] text-purple-300/70">支持串联多级 FX 或接入配乐节点</div>
-      <Handle type="source" position={Position.Right} className="!bg-purple-400" />
-    </div>
-  );
-}
-
-function MusicSfxNodeView({ id, data }: NodeProps) {
-  const actions = useCanvasActions();
-  const [genBusy, setGenBusy] = useState(false);
-  const mediaAssetId = data["media_asset_id"] ? String(data["media_asset_id"]) : "";
-  const trackType = String(data["track_type"] ?? "bgm") as TrackType;
-  const autoDucking = Boolean(data["auto_ducking"] ?? true);
-  const gainDb = typeof data["gain_db"] === "number" ? data["gain_db"] : 0;
-  const startMs = typeof data["start_ms"] === "number" ? data["start_ms"] : 0;
-
-  const isLinkedToTake = actions.edges.some((e) => {
-    const peerId = e.source === id ? e.target : e.target === id ? e.source : null;
-    if (!peerId) return false;
-    return actions.nodes.some((n) => n.id === peerId && n.type === "take_compare_node");
-  });
-
-  const handleGenDemo = async () => {
-    setGenBusy(true);
-    try {
-      await actions.generateAndBindDemoAsset(id, trackType);
-    } finally {
-      setGenBusy(false);
-    }
-  };
-
-  return (
-    <div className="w-72 rounded-xl border border-cyan-500/45 bg-studio-panel p-3 shadow-lg">
-      <Handle type="target" position={Position.Left} className="!bg-cyan-400" />
-      <div className="mb-1.5 flex items-center justify-between text-xs font-semibold text-cyan-300">
-        <span className="inline-flex items-center gap-1.5">
-          <Music className="h-3.5 w-3.5" />
-          配乐 / 音效 / 底噪
-        </span>
-        <NodeDeleteButton nodeId={id} />
-      </div>
-      <div className="nodrag space-y-2 text-xs">
-        <select
-          className="studio-input w-full py-1 text-[11px]"
-          value={trackType}
-          onChange={(e) => actions.updateNodeData(id, { track_type: e.target.value })}
-        >
-          <option value="bgm">背景配乐 (BGM)</option>
-          <option value="sfx_anchored">锚定音效 (SFX)</option>
-          <option value="room_tone">环境底噪 (Room Tone)</option>
-        </select>
-        <div className="flex items-center gap-1.5">
-          <select
-            className="studio-input min-w-0 flex-1 py-1 text-[11px]"
-            value={mediaAssetId}
-            onChange={(e) => {
-              const chosen = actions.mediaLibrary.find((m) => m.media_asset_id === e.target.value);
-              actions.updateNodeData(id, {
-                media_asset_id: e.target.value || null,
-                media_name: chosen?.name ?? "未选择",
-                duration_ms: chosen?.duration_ms ?? 5000,
-              });
-            }}
-          >
-            <option value="">选择本地媒资...</option>
-            {actions.mediaLibrary.map((m) => (
-              <option key={m.media_asset_id} value={m.media_asset_id}>
-                [{m.kind}] {m.name}
-              </option>
-            ))}
-          </select>
-          <button
-            type="button"
-            disabled={genBusy}
-            onClick={() => void handleGenDemo()}
-            className="shrink-0 rounded bg-cyan-500/20 px-2 py-1 text-[10px] font-medium text-cyan-200 hover:bg-cyan-500/35 disabled:opacity-50"
-            title="本地生成 48kHz 示例音频并入库 RustFS"
-          >
-            {genBusy ? "入库中" : "+ 生成示例"}
-          </button>
-        </div>
-
-        <label className="flex items-center gap-2 text-[10px] text-slate-300">
-          <span>电平</span>
-          <input
-            type="range"
-            min={-24}
-            max={6}
-            step={0.5}
-            value={gainDb}
-            onChange={(e) => actions.updateNodeData(id, { gain_db: Number(e.target.value) })}
-            className="flex-1 accent-cyan-400"
-          />
-          <span className="w-11 text-right font-mono">{gainDb >= 0 ? "+" : ""}{gainDb.toFixed(1)}dB</span>
-        </label>
-
-        {isLinkedToTake && trackType === "sfx_anchored" ? (
-          <div className="rounded bg-cyan-500/10 px-2 py-1 text-[10px] text-cyan-200">
-            已连线对白：编译时自动锚定其起点
-          </div>
-        ) : (
-          <label className="flex items-center gap-1.5 text-[10px] text-slate-400">
-            <span>起点 (ms)</span>
-            <input
-              type="number"
-              min={0}
-              step={100}
-              value={startMs}
-              onChange={(e) => actions.updateNodeData(id, { start_ms: Math.max(0, Number(e.target.value) || 0) })}
-              className="studio-input w-20 py-0.5 font-mono text-[10px]"
-            />
-          </label>
-        )}
-
-        {trackType === "bgm" && (
-          <label className="flex items-center gap-1.5 text-[11px] text-slate-300">
-            <input
-              type="checkbox"
-              checked={autoDucking}
-              onChange={(e) => actions.updateNodeData(id, { auto_ducking: e.target.checked })}
-            />
-            启用 Lookahead 自动闪避
-          </label>
-        )}
-        {mediaAssetId && (
-          <button
-            type="button"
-            onClick={() => void actions.auditionAsset(mediaAssetId)}
-            className="inline-flex items-center gap-1 rounded bg-cyan-500/20 px-2 py-0.5 text-[11px] text-cyan-200 hover:bg-cyan-500/35"
-          >
-            <Play className="h-3 w-3" /> 试听预览
-          </button>
-        )}
-      </div>
-      <Handle type="source" position={Position.Right} className="!bg-cyan-400" />
-    </div>
-  );
-}
-
-function ReviewStickyNodeView({ id, data }: NodeProps) {
-  const actions = useCanvasActions();
-  return (
-    <div className="w-60 rounded-xl border border-yellow-500/50 bg-yellow-950/55 p-3 shadow-lg">
-      <Handle type="target" position={Position.Left} className="!bg-yellow-400" />
-      <div className="mb-1 flex items-center justify-between text-xs font-semibold text-yellow-300">
-        <span className="inline-flex items-center gap-1.5">
-          <StickyNote className="h-3.5 w-3.5" />
-          导演便签
-        </span>
-        <NodeDeleteButton nodeId={id} />
-      </div>
-      <textarea
-        rows={3}
-        className="nodrag w-full rounded border border-yellow-500/30 bg-black/25 p-1.5 text-xs text-yellow-100 outline-none focus:border-yellow-400"
-        value={String(data["note"] ?? "")}
-        onChange={(e) => actions.updateNodeData(id, { note: e.target.value })}
-      />
-      <div className="mt-1 text-[10px] text-yellow-300/75">
-        连线至盲听墙可锚定到时间轴标尺黄标
-      </div>
-    </div>
-  );
-}
-
-const NODE_TYPES = {
-  script_node: ScriptNodeView,
-  character_voice_node: CharacterVoiceNodeView,
-  take_compare_node: TakeCompareNodeView,
-  audio_fx_node: AudioFxNodeView,
-  music_sfx_node: MusicSfxNodeView,
-  review_sticky_node: ReviewStickyNodeView,
-};
-
-function graphToFlow(graph: CanvasGraph): { nodes: Node[]; edges: Edge[] } {
-  return {
-    nodes: graph.nodes.map((n) => ({
+  const nodes: Node[] = ordered.map((n) => {
+    nodeMeta[n.id] = {
+      locked: Boolean(n.locked),
+      generatedBy: n.generated_by === "ai_agent" ? "ai_agent" : "human",
+    };
+    return {
       id: n.id,
       type: n.type,
       position: n.position,
       data: n.data,
-    })),
-    edges: graph.edges.map((e) => ({
-      id: e.id,
-      source: e.source,
-      target: e.target,
-      sourceHandle: e.source_handle ?? undefined,
-      targetHandle: e.target_handle ?? undefined,
-      label: e.label ?? undefined,
-      animated: e.animated,
-    })),
-  };
+      parentId: n.parent_id ?? undefined,
+      zIndex: n.type === "scene_group_node" ? -1 : 1,
+    };
+  });
+
+  const edges: Edge[] = graph.edges.map((e) => ({
+    id: e.id,
+    source: e.source,
+    target: e.target,
+    sourceHandle: e.source_handle ?? undefined,
+    targetHandle: e.target_handle ?? undefined,
+    label: e.label ?? undefined,
+    animated: e.animated,
+  }));
+
+  return { nodes, edges, nodeMeta };
 }
 
-function flowToGraph(episodeId: string, nodes: Node[], edges: Edge[]): CanvasGraph {
+function flowToGraph(
+  episodeId: string,
+  nodes: Node[],
+  edges: Edge[],
+  nodeMeta: Record<string, NodeMeta>,
+): CanvasGraph {
+  const groups = nodes.filter((n) => n.type === "scene_group_node");
+  const others = nodes.filter((n) => n.type !== "scene_group_node");
   return {
     episode_id: episodeId,
     viewport: { x: 0, y: 0, zoom: 1 },
-    nodes: nodes.map((n) => ({
+    nodes: [...groups, ...others].map((n) => ({
       id: n.id,
       type: (n.type ?? "review_sticky_node") as CanvasNodeType,
       position: { x: n.position.x, y: n.position.y },
       data: (n.data ?? {}) as Record<string, unknown>,
+      parent_id: n.parentId ?? null,
+      generated_by: nodeMeta[n.id]?.generatedBy ?? "human",
+      locked: Boolean(nodeMeta[n.id]?.locked),
     })),
     edges: edges.map((e) => ({
       id: e.id,
@@ -675,12 +166,45 @@ function flowToGraph(episodeId: string, nodes: Node[], edges: Edge[]): CanvasGra
   };
 }
 
-export function InfiniteCanvasWorkspace() {
+const MAX_CANVAS_HISTORY = 30;
+
+function legalDropTargetsForHandle(
+  handleId: string | null | undefined,
+  sourceType?: string,
+): Array<{ type: CanvasNodeType; label: string; targetHandle?: string }> {
+  if (handleId === "voice" || sourceType === "character_voice_node") {
+    return [{ type: "take_compare_node", label: "多 Take 盲听墙", targetHandle: "voice" }];
+  }
+  if (handleId === "audio") {
+    return [{ type: "audio_fx_node", label: "空间 / IR 效果", targetHandle: "fx" }];
+  }
+  if (handleId === "fx" || sourceType === "audio_fx_node") {
+    return [{ type: "audio_fx_node", label: "串联下一级 FX", targetHandle: "fx" }];
+  }
+  if (handleId === "anchor") {
+    return [
+      { type: "music_sfx_node", label: "锚定音效 (SFX)", targetHandle: "anchor" },
+      { type: "review_sticky_node", label: "导演便签", targetHandle: "anchor" },
+    ];
+  }
+  return [
+    { type: "take_compare_node", label: "多 Take 盲听墙", targetHandle: "seq" },
+    { type: "audio_fx_node", label: "空间 / IR 效果", targetHandle: "fx" },
+    { type: "music_sfx_node", label: "锚定音效 (SFX)", targetHandle: "anchor" },
+    { type: "review_sticky_node", label: "导演便签", targetHandle: "anchor" },
+  ];
+}
+
+function InfiniteCanvasInner() {
   const router = useRouter();
   const searchParams = useSearchParams();
+  const rf = useReactFlow();
+
   const [projects, setProjects] = useState<Project[]>([]);
   const [projectId, setProjectId] = useState("");
   const [episodeId, setEpisodeId] = useState("");
+  const [scriptIr, setScriptIr] = useState<ScriptIR | null>(null);
+  const [annotations, setAnnotations] = useState<ReviewAnnotation[]>([]);
   const [ttsPlugins, setTtsPlugins] = useState<PluginConfig[]>([]);
   const [mediaLibrary, setMediaLibrary] = useState<MediaAsset[]>([]);
   const [blindMode, setBlindMode] = useState(false);
@@ -689,81 +213,631 @@ export function InfiniteCanvasWorkspace() {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
-  const [nodes, setNodes, onNodesChange] = useNodesState<Node>([]);
-  const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([]);
+  // Canonical lossless graph state (single source of truth for Save/Compile/Materialize)
+  const [nodes, setNodes] = useState<Node[]>([]);
+  const [edges, setEdges] = useState<Edge[]>([]);
+  const [nodeMeta, setNodeMeta] = useState<Record<string, NodeMeta>>({});
+  const [nodeStatuses, setNodeStatuses] = useState<Record<string, string>>({});
+  const [materializeJob, setMaterializeJob] = useState<AsyncJobDTO | null>(null);
+  const [highlightedNodeId, setHighlightedNodeId] = useState<string | null>(null);
+  const [auditioning, setAuditioning] = useState(false);
+  const [aiGenMode, setAiGenMode] = useState<"per_line" | "seed_audio_omni" | "hybrid">("per_line");
+  const [applyPackaging, setApplyPackaging] = useState(true);
+  const [jimengVoices, setJimengVoices] = useState<
+    Array<{ voiceId: string; voiceName: string; previewAvailable?: boolean; tags?: Record<string, string> }>
+  >([]);
 
-  const flash = (msg: string) => {
+  // View projection state (never mutates canonical nodes/edges)
+  const [viewMode, setViewMode] = useState<"canvas" | "table">("canvas");
+  const [activeSceneGroupId, setActiveSceneGroupId] = useState<string | null>(null);
+  const [selectedSceneCardId, setSelectedSceneCardId] = useState<string | null>(null);
+  const [inspectorNodeId, setInspectorNodeId] = useState<string | null>(null);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [activeCharacterFilter, setActiveCharacterFilter] = useState<string | null>(null);
+  const [highlightFxId, setHighlightFxId] = useState<string | null>(null);
+  const [showStickyNodes, setShowStickyNodes] = useState(false);
+  const [l2ManualPositions, setL2ManualPositions] = useState<Record<string, { x: number; y: number }>>({});
+  const pendingFocusNodeRef = useRef<string | null>(null);
+  const skipNextAutoViewportRef = useRef(false);
+
+  // Menus & popovers
+  const [addMenuOpen, setAddMenuOpen] = useState(false);
+  const [recipesOpen, setRecipesOpen] = useState(false);
+  const [customRecipes, setCustomRecipes] = useState<SoundRecipe[]>([]);
+  const [newRecipeName, setNewRecipeName] = useState("");
+
+  // Undo / Redo stacks (canonical graph)
+  const [past, setPast] = useState<CanvasSnapshot[]>([]);
+  const [future, setFuture] = useState<CanvasSnapshot[]>([]);
+
+  // Drag-from-handle drop menu
+  const pendingConnectRef = useRef<{ nodeId: string; handleId: string | null; nodeType?: string } | null>(null);
+  const [dropMenu, setDropMenu] = useState<{
+    screenX: number;
+    screenY: number;
+    flowX: number;
+    flowY: number;
+    sourceId: string;
+    sourceHandle: string | null;
+    options: Array<{ type: CanvasNodeType; label: string; targetHandle?: string }>;
+  } | null>(null);
+
+  // Incremental diff sync modal
+  const [diffModal, setDiffModal] = useState<CanvasDiffSummary | null>(null);
+  const [rippleOnTakeChange, setRippleOnTakeChange] = useState(false);
+
+  const flash = useCallback((msg: string) => {
     setNotice(msg);
-    window.setTimeout(() => setNotice(null), 3500);
-  };
+    window.setTimeout(() => setNotice(null), 3800);
+  }, []);
 
+  const pushHistory = useCallback(() => {
+    setPast((prev) => [...prev, { nodes, edges, nodeMeta }].slice(-MAX_CANVAS_HISTORY));
+    setFuture([]);
+  }, [nodes, edges, nodeMeta]);
+
+  const undo = useCallback(() => {
+    if (past.length === 0) return;
+    const prevSnap = past[past.length - 1]!;
+    setFuture((f) => [{ nodes, edges, nodeMeta }, ...f].slice(0, MAX_CANVAS_HISTORY));
+    setPast((p) => p.slice(0, -1));
+    setNodes(prevSnap.nodes);
+    setEdges(prevSnap.edges);
+    setNodeMeta(prevSnap.nodeMeta);
+  }, [past, nodes, edges, nodeMeta]);
+
+  const redo = useCallback(() => {
+    if (future.length === 0) return;
+    const nextSnap = future[0]!;
+    setPast((p) => [...p, { nodes, edges, nodeMeta }].slice(-MAX_CANVAS_HISTORY));
+    setFuture((f) => f.slice(1));
+    setNodes(nextSnap.nodes);
+    setEdges(nextSnap.edges);
+    setNodeMeta(nextSnap.nodeMeta);
+  }, [future, nodes, edges, nodeMeta]);
+
+  // Initial load of projects, TTS plugins, and media assets
   useEffect(() => {
+    setCustomRecipes(loadCustomRecipes());
     Promise.all([api.listProjects(), api.listPlugins("tts"), api.listMedia()])
       .then(([projList, ttsList, mediaList]) => {
         setProjects(projList);
         setTtsPlugins(ttsList.filter((p) => p.enabled));
         setMediaLibrary(mediaList.filter((m) => m.kind !== "video"));
-        const qpProj = searchParams.get("projectId");
-        const qpEp = searchParams.get("episodeId");
-        const chosenProj = projList.find((p) => p.project_id === qpProj) ?? projList[0] ?? null;
-        if (chosenProj) {
-          setProjectId(chosenProj.project_id);
-          const chosenEp =
-            chosenProj.episodes.find((e) => e.episode_id === qpEp) ?? chosenProj.episodes[0] ?? null;
-          if (chosenEp) setEpisodeId(chosenEp.episode_id);
+        const stored = readStoredActiveSelection();
+        const {
+          activeProjectId: memProj,
+          activeEpisodeId: memEp,
+          setActiveSelection,
+        } = useVoxStore.getState();
+        const resolved = resolveActiveProjectAndEpisode(
+          projList,
+          searchParams.get("projectId"),
+          searchParams.get("episodeId"),
+          memProj ?? stored.projectId,
+          memEp ?? stored.episodeId,
+        );
+        if (resolved.projectId) {
+          setProjectId(resolved.projectId);
+          setEpisodeId(resolved.episodeId);
+          setActiveSelection(resolved.projectId, resolved.episodeId || null);
         }
       })
       .catch((err) => setError(err instanceof Error ? err.message : "初始化画布失败"));
+    api
+      .getJimengCatalog()
+      .then((res) => {
+        if (res.catalog?.voices && Array.isArray(res.catalog.voices)) {
+          setJimengVoices(res.catalog.voices);
+        }
+      })
+      .catch(() => undefined);
   }, [searchParams]);
 
+  // Load canonical canvas graph + ScriptIR + annotations when episode changes
   useEffect(() => {
     if (!episodeId) return;
-    api
-      .getCanvas(episodeId)
-      .then((g) => {
+    Promise.all([
+      api.getCanvas(episodeId),
+      api.getScript(episodeId).catch(() => null),
+      api.listAnnotations(episodeId).catch(() => [] as ReviewAnnotation[]),
+    ])
+      .then(([g, ir, anns]) => {
         const flow = graphToFlow(g);
         setNodes(flow.nodes);
         setEdges(flow.edges);
+        setNodeMeta(flow.nodeMeta);
+        setScriptIr(ir);
+        setAnnotations(anns);
+        const hasOmniScene = Boolean(
+          ir?.scenes.some((sc) => sc.production_mode === "seed_audio_omni"),
+        );
+        const hasPerLineScene = Boolean(
+          ir?.scenes.some((sc) => sc.production_mode !== "seed_audio_omni"),
+        );
+        const hasOmniNode = flow.nodes.some((n) => (n.data ?? {})["generation_mode"] === "omni_scene");
+        setAiGenMode(
+          hasOmniScene && hasPerLineScene
+            ? "hybrid"
+            : hasOmniNode || hasOmniScene
+              ? "seed_audio_omni"
+              : "per_line",
+        );
+        setPast([]);
+        setFuture([]);
+        setL2ManualPositions({});
+        setSelectedIds(new Set());
+        setActiveCharacterFilter(null);
+        setHighlightFxId(null);
+        setInspectorNodeId(null);
+        setSelectedSceneCardId(null);
+
+        const focusId = searchParams.get("focusNodeId");
+        if (focusId) {
+          const target = flow.nodes.find((n) => n.id === focusId);
+          if (target) {
+            setViewMode("canvas");
+            setActiveSceneGroupId(target.parentId ?? null);
+            setInspectorNodeId(focusId);
+            setHighlightedNodeId(focusId);
+            skipNextAutoViewportRef.current = true;
+            pendingFocusNodeRef.current = focusId;
+            window.setTimeout(() => setHighlightedNodeId(null), 5000);
+            return;
+          }
+        }
+        setActiveSceneGroupId(null);
       })
       .catch((err) => setError(err instanceof Error ? err.message : "加载画布失败"));
-  }, [episodeId, setNodes, setEdges]);
+  }, [episodeId, searchParams]);
+
+  // Pure View-Projection derivations
+  const charRegistry = useMemo(() => buildCharacterRegistry(nodes, edges, scriptIr), [nodes, edges, scriptIr]);
+  const { scenes: sceneSummaries, ungroupedCount } = useMemo(
+    () => buildSceneSummaries(nodes, edges, nodeStatuses, charRegistry, scriptIr, annotations),
+    [nodes, edges, nodeStatuses, charRegistry, scriptIr, annotations],
+  );
+
+  const isOverviewMode = activeSceneGroupId === null && sceneSummaries.length > 0;
+
+  const overviewFlow = useMemo(
+    () => projectOverviewFlow(sceneSummaries, activeCharacterFilter, selectedSceneCardId),
+    [sceneSummaries, activeCharacterFilter, selectedSceneCardId],
+  );
+
+  const detailFlow = useMemo(
+    () =>
+      projectSceneDetailFlow(nodes, edges, activeSceneGroupId, charRegistry, nodeStatuses, {
+        manualPositions: l2ManualPositions,
+        showStickyNodes,
+        activeCharacterName: activeCharacterFilter,
+        selectedIds,
+        inspectorNodeId,
+        highlightFxId,
+      }),
+    [
+      nodes,
+      edges,
+      activeSceneGroupId,
+      charRegistry,
+      nodeStatuses,
+      l2ManualPositions,
+      showStickyNodes,
+      activeCharacterFilter,
+      selectedIds,
+      inspectorNodeId,
+      highlightFxId,
+    ],
+  );
+
+  const displayNodes = isOverviewMode ? overviewFlow.displayNodes : detailFlow.displayNodes;
+  const displayEdges = isOverviewMode ? overviewFlow.displayEdges : detailFlow.displayEdges;
+
+  // Dedicated React Flow node state so 60fps dragging never re-triggers full projection or node re-mounts
+  const [rfNodes, setRfNodes] = useState<Node[]>([]);
+  const draggingIdsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    setRfNodes((prev) => {
+      const prevMap = new Map(prev.map((n) => [n.id, n]));
+      return displayNodes.map((pn) => {
+        const old = prevMap.get(pn.id);
+        if (!old) return pn;
+        return {
+          ...pn,
+          measured: old.measured,
+          dragging: draggingIdsRef.current.has(pn.id) ? old.dragging : undefined,
+          position: draggingIdsRef.current.has(pn.id) ? old.position : pn.position,
+        };
+      });
+    });
+  }, [displayNodes]);
+
+  const activeSceneSummary = useMemo(
+    () => sceneSummaries.find((s) => s.groupId === activeSceneGroupId) ?? null,
+    [sceneSummaries, activeSceneGroupId],
+  );
+
+  // Camera framing when entering L1, entering L2, or deep-linking a node
+  useEffect(() => {
+    if (viewMode !== "canvas") return;
+    const focusId = pendingFocusNodeRef.current;
+    if (focusId) {
+      const target = displayNodes.find((n) => n.id === focusId);
+      if (target) {
+        pendingFocusNodeRef.current = null;
+        window.setTimeout(() => {
+          void rf.setCenter(target.position.x + 140, target.position.y + 32, { zoom: 1.0, duration: 320 });
+        }, 120);
+        return;
+      }
+    }
+    if (skipNextAutoViewportRef.current) {
+      skipNextAutoViewportRef.current = false;
+      return;
+    }
+    if (displayNodes.length === 0) return;
+
+    const timer = window.setTimeout(() => {
+      if (isOverviewMode || displayNodes.length <= 8) {
+        void rf.fitView({ padding: 0.14, maxZoom: 1.05, duration: 220 });
+      } else {
+        // Long scene in L2: frame top lines at crisp Detail LOD (> 0.85) instead of shrinking to ants
+        void rf.setViewport({ x: 36, y: 20, zoom: 0.96 }, { duration: 220 });
+      }
+    }, 80);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeSceneGroupId, isOverviewMode, viewMode, sceneSummaries.length]);
+
+  const enterScene = useCallback((groupId: string) => {
+    setViewMode("canvas");
+    setActiveSceneGroupId(groupId);
+    setSelectedIds(new Set());
+    setHighlightFxId(null);
+    setInspectorNodeId(null);
+  }, []);
+
+  const backToOverview = useCallback(() => {
+    setActiveSceneGroupId(null);
+    setSelectedIds(new Set());
+    setHighlightFxId(null);
+    setInspectorNodeId(null);
+  }, []);
+
+  const selectNodeForInspector = useCallback((nodeId: string) => {
+    const target = nodes.find((n) => n.id === nodeId);
+    setInspectorNodeId(nodeId);
+    setHighlightFxId(target?.type === "audio_fx_node" ? nodeId : null);
+  }, [nodes]);
+
+  const toggleCharacterFilter = useCallback(
+    (charName: string) => {
+      setActiveCharacterFilter((prev) => {
+        if (prev === charName) return null;
+        const entry = charRegistry.byName[charName];
+        if (entry?.nodeId) setInspectorNodeId(entry.nodeId);
+        return charName;
+      });
+    },
+    [charRegistry],
+  );
+
+  // Canonical-safe React Flow change handlers
+  const onProjectedNodesChange = useCallback<OnNodesChange<Node>>(
+    (changeset) => {
+      const changes = changeset.toArray();
+      if (isOverviewMode) {
+        for (const ch of changes) {
+          if (ch.type === "select" && ch.selected) {
+            setSelectedSceneCardId(ch.id);
+          }
+        }
+        return;
+      }
+
+      // Apply position, dimensions, select, and remove directly on rfNodes at 60fps
+      // without triggering full view projection or node re-mounts during drag
+      setRfNodes((prev) => {
+        const next = prev.slice();
+        const remSet = new Set<string>();
+        const idxById = new Map<string, number>();
+        for (let i = 0; i < next.length; i++) idxById.set(next[i]!.id, i);
+        for (const ch of changes) {
+          if (ch.type === "remove") {
+            remSet.add(ch.id);
+            continue;
+          }
+          if (ch.type === "add") {
+            if (!idxById.has(ch.item.id)) {
+              idxById.set(ch.item.id, next.length);
+              next.push(ch.item);
+            }
+            continue;
+          }
+          const idx = idxById.get(ch.id);
+          if (idx === undefined) continue;
+          const cur = next[idx]!;
+          if (ch.type === "position") {
+            next[idx] = {
+              ...cur,
+              position: ch.position ?? cur.position,
+              dragging: ch.dragging ?? cur.dragging,
+            };
+          } else if (ch.type === "dimensions" && ch.dimensions) {
+            next[idx] = {
+              ...cur,
+              measured: {
+                width: ch.dimensions.width,
+                height: ch.dimensions.height,
+              },
+            };
+          } else if (ch.type === "select") {
+            next[idx] = { ...cur, selected: ch.selected };
+          } else if (ch.type === "replace") {
+            next[idx] = ch.item;
+          }
+        }
+        return remSet.size > 0 ? next.filter((n) => !remSet.has(n.id)) : next;
+      });
+
+      const finalPosUpdates: Record<string, { x: number; y: number }> = {};
+      let hasFinalPos = false;
+      const selectUpdates: Array<{ id: string; selected: boolean }> = [];
+      const removals: string[] = [];
+
+      for (const ch of changes) {
+        if (ch.type === "position") {
+          if (ch.dragging === true) {
+            draggingIdsRef.current.add(ch.id);
+          } else if (ch.dragging === false) {
+            draggingIdsRef.current.delete(ch.id);
+            if (ch.position) {
+              finalPosUpdates[ch.id] = { x: ch.position.x, y: ch.position.y };
+              hasFinalPos = true;
+            }
+          }
+        } else if (ch.type === "select") {
+          selectUpdates.push({ id: ch.id, selected: ch.selected });
+        } else if (ch.type === "remove") {
+          draggingIdsRef.current.delete(ch.id);
+          removals.push(ch.id);
+        }
+      }
+
+      if (hasFinalPos) {
+        setL2ManualPositions((prev) => ({ ...prev, ...finalPosUpdates }));
+      }
+      if (selectUpdates.length > 0) {
+        setSelectedIds((prev) => {
+          let changed = false;
+          const next = new Set(prev);
+          for (const u of selectUpdates) {
+            if (u.selected && !next.has(u.id)) {
+              next.add(u.id);
+              changed = true;
+            } else if (!u.selected && next.has(u.id)) {
+              next.delete(u.id);
+              changed = true;
+            }
+          }
+          return changed ? next : prev;
+        });
+      }
+      if (removals.length > 0) {
+        pushHistory();
+        const remSet = new Set(removals);
+        setNodes((prev) => prev.filter((n) => !remSet.has(n.id) && !(n.parentId && remSet.has(n.parentId))));
+        setEdges((prev) => prev.filter((e) => !remSet.has(e.source) && !remSet.has(e.target)));
+        setInspectorNodeId((cur) => (cur && remSet.has(cur) ? null : cur));
+      }
+    },
+    [isOverviewMode, pushHistory],
+  );
+
+  const onProjectedEdgesChange = useCallback<OnEdgesChange<Edge>>(
+    (changeset) => {
+      if (isOverviewMode) return;
+      const remIds = new Set<string>();
+      for (const ch of changeset.toArray()) {
+        if (ch.type === "remove") remIds.add(ch.id);
+      }
+      if (remIds.size > 0) {
+        pushHistory();
+        setEdges((prev) => prev.filter((e) => !remIds.has(e.id)));
+      }
+    },
+    [isOverviewMode, pushHistory],
+  );
+
+  const isValidConnection = useCallback(
+    (conn: Edge | Connection) => {
+      if (isOverviewMode) return false;
+      if (!conn.source || !conn.target || conn.source === conn.target) return false;
+      const src = nodes.find((n) => n.id === conn.source);
+      const dst = nodes.find((n) => n.id === conn.target);
+      if (!src || !dst) return false;
+      if (src.type === "scene_group_node" || dst.type === "scene_group_node") return false;
+      if (dst.type === "review_sticky_node") return true;
+      if (src.type === "character_voice_node") return dst.type === "take_compare_node";
+      if (dst.type === "audio_fx_node") {
+        return ["take_compare_node", "audio_fx_node", "music_sfx_node", "script_node"].includes(src.type ?? "");
+      }
+      if (dst.type === "music_sfx_node") return src.type === "take_compare_node";
+      return true;
+    },
+    [isOverviewMode, nodes],
+  );
 
   const onConnect = useCallback(
     (conn: Connection) => {
+      pushHistory();
       const srcNode = nodes.find((n) => n.id === conn.source);
       const dstNode = nodes.find((n) => n.id === conn.target);
-      let label: string | undefined;
-      if (dstNode?.type === "audio_fx_node") label = "FX";
-      else if (srcNode?.type === "character_voice_node") label = "音色";
-      else if (dstNode?.type === "music_sfx_node") label = "锚定";
-      else if (dstNode?.type === "review_sticky_node") label = "备注";
-      setEdges((eds) => addEdge({ ...conn, label, animated: true }, eds));
+      const label =
+        dstNode?.type === "audio_fx_node"
+          ? "FX"
+          : srcNode?.type === "character_voice_node"
+            ? "音色"
+            : dstNode?.type === "music_sfx_node"
+              ? "锚定"
+              : dstNode?.type === "review_sticky_node"
+                ? "备注"
+                : conn.sourceHandle === "seq"
+                  ? "播序"
+                  : undefined;
+      setEdges((eds) => addEdge({ ...conn, label, animated: label === "FX" || label === "锚定" }, eds));
     },
-    [setEdges, nodes],
+    [nodes, pushHistory],
   );
 
-  const updateNodeData = useCallback(
-    (nodeId: string, patch: Record<string, unknown>) => {
-      setNodes((prev) =>
-        prev.map((n) => (n.id === nodeId ? { ...n, data: { ...n.data, ...patch } } : n)),
-      );
+  const onConnectStart = useCallback(
+    (_: MouseEvent | TouchEvent, params: OnConnectStartParams) => {
+      if (isOverviewMode) return;
+      const node = nodes.find((n) => n.id === params.nodeId);
+      pendingConnectRef.current = {
+        nodeId: params.nodeId ?? "",
+        handleId: params.handleId ?? null,
+        nodeType: node?.type,
+      };
     },
-    [setNodes],
+    [isOverviewMode, nodes],
   );
+
+  const onConnectEnd: OnConnectEnd = useCallback(
+    (event, connectionState) => {
+      if (isOverviewMode || connectionState.isValid || !pendingConnectRef.current?.nodeId) {
+        pendingConnectRef.current = null;
+        return;
+      }
+      const target = event.target as HTMLElement | null;
+      if (!target?.classList.contains("react-flow__pane")) {
+        pendingConnectRef.current = null;
+        return;
+      }
+      const ev = "changedTouches" in event ? event.changedTouches[0]! : event;
+      const flowPos = rf.screenToFlowPosition({ x: ev.clientX, y: ev.clientY });
+      const pending = pendingConnectRef.current;
+      pendingConnectRef.current = null;
+      setDropMenu({
+        screenX: ev.clientX,
+        screenY: ev.clientY,
+        flowX: flowPos.x,
+        flowY: flowPos.y,
+        sourceId: pending.nodeId,
+        sourceHandle: pending.handleId,
+        options: legalDropTargetsForHandle(pending.handleId, pending.nodeType),
+      });
+    },
+    [isOverviewMode, rf],
+  );
+
+  const updateNodeData = useCallback((nodeId: string, patch: Record<string, unknown>) => {
+    setNodes((prev) => prev.map((n) => (n.id === nodeId ? { ...n, data: { ...n.data, ...patch } } : n)));
+  }, []);
 
   const deleteNode = useCallback(
     (nodeId: string) => {
-      setNodes((prev) => prev.filter((n) => n.id !== nodeId));
+      pushHistory();
+      setNodes((prev) => prev.filter((n) => n.id !== nodeId && n.parentId !== nodeId));
       setEdges((prev) => prev.filter((e) => e.source !== nodeId && e.target !== nodeId));
+      setInspectorNodeId((cur) => (cur === nodeId ? null : cur));
     },
-    [setNodes, setEdges],
+    [pushHistory],
   );
 
+  const toggleLock = useCallback(
+    (nodeId: string) => {
+      pushHistory();
+      setNodeMeta((prev) => {
+        const cur = prev[nodeId] ?? { locked: false, generatedBy: "human" };
+        return { ...prev, [nodeId]: { ...cur, locked: !cur.locked } };
+      });
+    },
+    [pushHistory],
+  );
+
+  const toggleSceneCollapse = useCallback((groupId: string) => {
+    setNodes((prev) =>
+      prev.map((n) =>
+        n.id === groupId ? { ...n, data: { ...n.data, collapsed: !Boolean(n.data["collapsed"]) } } : n,
+      ),
+    );
+  }, []);
+
+  const auditionSelection = useCallback(
+    async (explicitIds?: string[]) => {
+      if (auditioning) {
+        webAudioEngine.stop();
+        setAuditioning(false);
+        return;
+      }
+      const targetIds =
+        explicitIds && explicitIds.length > 0
+          ? explicitIds
+          : selectedIds.size > 0
+            ? [...selectedIds]
+            : activeSceneGroupId && activeSceneGroupId !== "__ungrouped__"
+              ? [activeSceneGroupId]
+              : [];
+      const previewTl = buildPreviewTimelineFromCanvas(episodeId || "preview", nodes, edges, targetIds);
+      if (!previewTl) {
+        setError("所选区域暂无已合成音频，请先抽卡或点击「一键物化」");
+        return;
+      }
+      setAuditioning(true);
+      flash(targetIds.length > 0 ? "正在画布内实时串听选中场次/节点（含 IR FX 与锚定音效）" : "正在画布内串听全部就绪节点");
+      try {
+        await webAudioEngine.play(
+          previewTl,
+          0,
+          () => undefined,
+          () => setAuditioning(false),
+        );
+      } catch (err) {
+        setAuditioning(false);
+        setError(err instanceof Error ? err.message : "画布串听失败");
+      }
+    },
+    [auditioning, selectedIds, activeSceneGroupId, nodes, edges, episodeId, flash],
+  );
+
+  // Keyboard shortcuts: Ctrl+Z / Ctrl+Shift+Z / Space (audition) / Escape (close menu or go back)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
+        e.preventDefault();
+        if (e.shiftKey) redo();
+        else undo();
+      } else if (e.code === "Space") {
+        e.preventDefault();
+        void auditionSelection();
+      } else if (e.key === "Escape") {
+        setDropMenu(null);
+        setAddMenuOpen(false);
+        setRecipesOpen(false);
+        if (inspectorNodeId) {
+          setInspectorNodeId(null);
+          setHighlightFxId(null);
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [undo, redo, auditionSelection, inspectorNodeId]);
+
   const synthesizeNode = useCallback(
-    async (nodeId: string, ttsPluginId: string) => {
+    async (
+      nodeId: string,
+      ttsPluginId: string,
+      opts?: { scenario?: string; model?: string; voiceId?: string; params?: Record<string, unknown> },
+    ) => {
       if (!episodeId) return;
       const node = nodes.find((n) => n.id === nodeId);
       if (!node) return;
+      setNodeStatuses((prev) => ({ ...prev, [nodeId]: "generating" }));
       try {
         const voiceEdge = edges.find((e) => {
           const peerId = e.source === nodeId ? e.target : e.target === nodeId ? e.source : null;
@@ -777,29 +851,71 @@ export function InfiniteCanvasWorkspace() {
           line_id: node.data["line_id"] ? String(node.data["line_id"]) : null,
           character_name: String(node.data["character_name"] ?? "旁白"),
           text: String(node.data["text"] ?? ""),
+          prompt_directive: node.data["prompt_directive"] ? String(node.data["prompt_directive"]) : null,
           emotion_tag: String(node.data["emotion_tag"] ?? "neutral"),
           tts_plugin_id: ttsPluginId,
-          voice_asset_id: voiceNode?.data["voice_asset_id"]
-            ? String(voiceNode.data["voice_asset_id"])
-            : null,
-          run_asr_qa: true,
+          voice_asset_id: voiceNode?.data["voice_asset_id"] ? String(voiceNode.data["voice_asset_id"]) : null,
+          voice_id: opts?.voiceId ?? (voiceNode?.data["voice_id"] ? String(voiceNode.data["voice_id"]) : null),
+          scenario: opts?.scenario ?? (node.data["scenario"] ? String(node.data["scenario"]) : null),
+          model: opts?.model ?? (node.data["model"] ? String(node.data["model"]) : null),
+          params: opts?.params ?? {},
+          run_asr_qa: node.data["generation_mode"] !== "omni_scene",
         });
-        updateNodeData(nodeId, {
-          line_id: res.line_id,
-          takes: res.takes,
-          active_take_id: res.active_take_id,
-        });
+        updateNodeData(nodeId, { line_id: res.line_id, takes: res.takes, active_take_id: res.active_take_id, status: "ready" });
+        setNodeStatuses((prev) => ({ ...prev, [nodeId]: "ready" }));
         setMediaLibrary((prev) =>
-          prev.some((m) => m.media_asset_id === res.media_asset.media_asset_id)
-            ? prev
-            : [res.media_asset, ...prev],
+          prev.some((m) => m.media_asset_id === res.media_asset.media_asset_id) ? prev : [res.media_asset, ...prev],
         );
         flash(`已通过 ${res.plugin_id} 合成并追加 Take`);
       } catch (err) {
+        setNodeStatuses((prev) => ({ ...prev, [nodeId]: "error" }));
         setError(err instanceof Error ? err.message : "节点抽卡合成失败");
       }
     },
-    [episodeId, nodes, edges, updateNodeData],
+    [episodeId, nodes, edges, updateNodeData, flash],
+  );
+
+  const generateMusicForNode = useCallback(
+    async (nodeId: string, prompt: string, durationS: number) => {
+      const node = nodes.find((n) => n.id === nodeId);
+      setNodeStatuses((prev) => ({ ...prev, [nodeId]: "generating" }));
+      try {
+        const asset = await api.generateMusicAsset({
+          prompt,
+          duration_s: durationS,
+          name: String(node?.data["label"] ?? `SeedMusic_${durationS}s`),
+          project_id: projectId || null,
+          episode_id: episodeId || null,
+        });
+        setMediaLibrary((prev) => [asset, ...prev]);
+        updateNodeData(nodeId, {
+          media_asset_id: asset.media_asset_id,
+          media_name: asset.name,
+          duration_ms: asset.duration_ms || durationS * 1000,
+          status: "ready",
+        });
+        setNodeStatuses((prev) => ({ ...prev, [nodeId]: "ready" }));
+        flash(`SeedMusic 1.0 已生成并绑定配乐：${asset.name}`);
+      } catch (err) {
+        setNodeStatuses((prev) => ({ ...prev, [nodeId]: "error" }));
+        setError(err instanceof Error ? err.message : "SeedMusic 配乐生成失败（请确认 /plugins 已启用即梦 Bridge）");
+      }
+    },
+    [nodes, projectId, episodeId, updateNodeData, flash],
+  );
+
+  const syncNodeToTimeline = useCallback(
+    async (nodeId: string) => {
+      if (!episodeId) return;
+      try {
+        await api.saveCanvas(episodeId, flowToGraph(episodeId, nodes, edges, nodeMeta));
+        const res = await api.syncCanvasNodeToTimeline(episodeId, nodeId, { preserve_trim: true });
+        flash(`已热更新时间轴片段 (${res.updated_clip_ids.join(", ")})，原有精剪已保留`);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "热更新失败（请先同步入轨）");
+      }
+    },
+    [episodeId, nodes, edges, nodeMeta, flash],
   );
 
   const generateAndBindDemoAsset = useCallback(
@@ -817,13 +933,15 @@ export function InfiniteCanvasWorkspace() {
           media_asset_id: asset.media_asset_id,
           media_name: asset.name,
           duration_ms: asset.duration_ms || demo.duration_ms,
+          status: "ready",
         });
+        setNodeStatuses((prev) => ({ ...prev, [nodeId]: "ready" }));
         flash(`已生成示例音频并入库 RustFS：${asset.name}`);
       } catch (err) {
         setError(err instanceof Error ? err.message : "生成示例音频失败");
       }
     },
-    [projectId, updateNodeData],
+    [projectId, updateNodeData, flash],
   );
 
   const auditionAsset = useCallback(async (assetId: string) => {
@@ -834,13 +952,11 @@ export function InfiniteCanvasWorkspace() {
     }
   }, []);
 
-  // Traverse upstream edges to support multi-hop FX chains (take -> fx1 -> fx2 or music -> fx1)
   const auditionFxNode = useCallback(
     async (fxNodeId: string, preset: ScenePresetName) => {
       const visited = new Set<string>([fxNodeId]);
       const queue: string[] = [fxNodeId];
       let assetId: string | undefined;
-
       while (queue.length > 0 && !assetId) {
         const cur = queue.shift()!;
         for (const e of edges) {
@@ -865,10 +981,9 @@ export function InfiniteCanvasWorkspace() {
           }
         }
       }
-
       if (!assetId) assetId = mediaLibrary[0]?.media_asset_id;
       if (!assetId) {
-        setError("请先将「多 Take 盲听墙」或「BGM/SFX」连接到此音效节点");
+        setError("请先将「对白盲听墙」或「BGM/SFX」连接到此音效节点");
         return;
       }
       try {
@@ -878,7 +993,7 @@ export function InfiniteCanvasWorkspace() {
         setError(err instanceof Error ? err.message : "实时试听失败");
       }
     },
-    [edges, nodes, mediaLibrary],
+    [edges, nodes, mediaLibrary, flash],
   );
 
   const actions = useMemo<CanvasActions>(
@@ -889,12 +1004,26 @@ export function InfiniteCanvasWorkspace() {
       episodeId,
       edges,
       nodes,
+      nodeMeta,
+      nodeStatuses,
+      highlightedNodeId,
+      activeCharacterFilter,
+      inspectorNodeId,
+      charRegistry,
+      jimengVoices,
+      enterScene,
+      selectNodeForInspector,
       updateNodeData,
       deleteNode,
+      toggleLock,
+      toggleSceneCollapse,
+      auditionSelection,
       synthesizeNode,
+      syncNodeToTimeline,
       auditionFxNode,
       auditionAsset,
       generateAndBindDemoAsset,
+      generateMusicForNode,
     }),
     [
       blindMode,
@@ -903,62 +1032,87 @@ export function InfiniteCanvasWorkspace() {
       episodeId,
       edges,
       nodes,
+      nodeMeta,
+      nodeStatuses,
+      highlightedNodeId,
+      activeCharacterFilter,
+      inspectorNodeId,
+      charRegistry,
+      jimengVoices,
+      enterScene,
+      selectNodeForInspector,
       updateNodeData,
       deleteNode,
+      toggleLock,
+      toggleSceneCollapse,
+      auditionSelection,
       synthesizeNode,
+      syncNodeToTimeline,
       auditionFxNode,
       auditionAsset,
       generateAndBindDemoAsset,
+      generateMusicForNode,
     ],
   );
 
-  const autoLayoutNodes = () => {
-    const colX: Record<string, number> = {
-      script_node: 40,
-      character_voice_node: 40,
-      take_compare_node: 360,
-      audio_fx_node: 740,
-      music_sfx_node: 740,
-      review_sticky_node: 1080,
-    };
-    const rowY: Record<string, number> = {
-      col0: 40,
-      col1: 40,
-      col2: 40,
-      col3: 40,
-    };
-    setNodes((prev) =>
-      prev.map((n) => {
-        const type = n.type ?? "review_sticky_node";
-        const bucket =
-          type === "script_node" || type === "character_voice_node"
-            ? "col0"
-            : type === "take_compare_node"
-              ? "col1"
-              : type === "audio_fx_node" || type === "music_sfx_node"
-                ? "col2"
-                : "col3";
-        const y = rowY[bucket]!;
-        const step = type === "take_compare_node" ? 290 : type === "music_sfx_node" ? 270 : 210;
-        rowY[bucket] = y + step;
-        return { ...n, position: { x: colX[type] ?? 1080, y } };
-      }),
-    );
-    flash("已自动整理画布节点布局");
+  const handleAiGenerate = async () => {
+    if (!episodeId) return;
+    setBusy(true);
+    setError(null);
+    pushHistory();
+    try {
+      await api.saveCanvas(episodeId, flowToGraph(episodeId, nodes, edges, nodeMeta));
+      const res = await api.aiGenerateCanvas(episodeId, {
+        preserve_locked: true,
+        auto_bind_assets: true,
+        generation_mode: aiGenMode,
+      });
+      const flow = graphToFlow(res.canvas);
+      setNodes(flow.nodes);
+      setEdges(flow.edges);
+      setNodeMeta(flow.nodeMeta);
+      setNodeStatuses({});
+      setL2ManualPositions({});
+      setActiveSceneGroupId(null);
+      setInspectorNodeId(null);
+      flash(
+        `AI 声音导演已生成 ${res.stats.scenes} 场 · ${res.stats.takes} 句对白 · ${res.stats.fx_nodes} 处空间 FX · ${res.stats.sfx_nodes} 处锚定 SFX${res.stats.preserved_locked > 0 ? `（已保留 ${res.stats.preserved_locked} 个锁定节点）` : ""}`,
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "AI 声音导演生成失败");
+    } finally {
+      setBusy(false);
+    }
   };
 
-  const handleSeedFromScript = async () => {
+  const handleMaterialize = async () => {
     if (!episodeId) return;
     setBusy(true);
     setError(null);
     try {
-      const g = await api.seedCanvasFromScript(episodeId);
-      const flow = graphToFlow(g);
-      setNodes(flow.nodes);
-      setEdges(flow.edges);
-      flash("已从剧本生成 6 类导演画布节点");
+      await api.saveCanvas(episodeId, flowToGraph(episodeId, nodes, edges, nodeMeta));
+      const job = await api.submitCanvasMaterializeJob(episodeId, {
+        auto_generate_music_fallback: true,
+        concurrency: 4,
+      });
+      setMaterializeJob(job);
+      const done = await api.waitForJob(job.job_id, (updated) => {
+        setMaterializeJob(updated);
+        const statuses = updated.result["node_statuses"] as Record<string, string> | undefined;
+        if (statuses) setNodeStatuses(statuses);
+      });
+      const updatedCanvas = done.result["canvas"] as CanvasGraph | undefined;
+      if (updatedCanvas) {
+        const flow = graphToFlow(updatedCanvas);
+        setNodes(flow.nodes);
+        setEdges(flow.edges);
+        setNodeMeta(flow.nodeMeta);
+      }
+      const mediaList = await api.listMedia();
+      setMediaLibrary(mediaList.filter((m) => m.kind !== "video"));
+      flash(done.message);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "生成画布失败");
+      setError(err instanceof Error ? err.message : "批量物化失败");
     } finally {
       setBusy(false);
     }
@@ -969,7 +1123,7 @@ export function InfiniteCanvasWorkspace() {
     setBusy(true);
     setError(null);
     try {
-      await api.saveCanvas(episodeId, flowToGraph(episodeId, nodes, edges));
+      await api.saveCanvas(episodeId, flowToGraph(episodeId, nodes, edges, nodeMeta));
       flash("画布已保存");
     } catch (err) {
       setError(err instanceof Error ? err.message : "保存失败");
@@ -978,131 +1132,399 @@ export function InfiniteCanvasWorkspace() {
     }
   };
 
-  const handleCompile = async () => {
+  const handleOpenDiffModal = async () => {
     if (!episodeId) return;
     setBusy(true);
     setError(null);
     try {
-      await api.saveCanvas(episodeId, flowToGraph(episodeId, nodes, edges));
+      await api.saveCanvas(episodeId, flowToGraph(episodeId, nodes, edges, nodeMeta));
+      const diff = await api.diffCanvasToTimeline(episodeId, {
+        auto_synthesize_missing: false,
+        ripple_on_take_change: rippleOnTakeChange,
+      });
+      setDiffModal(diff);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "计算增量 Diff 失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleConfirmCompile = async (mode: "incremental" | "replace") => {
+    if (!episodeId) return;
+    setDiffModal(null);
+    setBusy(true);
+    setError(null);
+    try {
+      await api.saveCanvas(episodeId, flowToGraph(episodeId, nodes, edges, nodeMeta));
       await api.compileCanvasToTimeline(episodeId, {
         auto_synthesize_missing: autoSynthMissing,
         sync_review_notes: true,
+        mode,
+        ripple_on_take_change: rippleOnTakeChange,
+        apply_broadcast_packaging: applyPackaging,
       });
       router.push(
         `/timeline?projectId=${encodeURIComponent(projectId)}&episodeId=${encodeURIComponent(episodeId)}&compiled=1`,
       );
     } catch (err) {
-      setError(err instanceof Error ? err.message : "编译推送入轨失败");
+      setError(err instanceof Error ? err.message : "推送入轨失败");
       setBusy(false);
     }
   };
 
-  const addCustomNode = (type: CanvasNodeType) => {
-    const id = `node-${type}-${Date.now().toString(36)}`;
+  const addCustomNode = (type: CanvasNodeType, pos?: { x: number; y: number }): string => {
+    pushHistory();
+    const id = `node-${type}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
     const defaults: Record<CanvasNodeType, Record<string, unknown>> = {
-      script_node: { title: "新剧本片段", scene_count: 1, line_count: 0 },
-      character_voice_node: { name: "新角色", preferred_tts_plugin_id: ttsPlugins[0]?.plugin_id ?? "mock-tts" },
-      take_compare_node: { character_name: "旁白", text: "在此输入台词，编译时可自动合成", emotion_tag: "neutral", takes: [], track_target: "dialogue_main" },
-      audio_fx_node: { label: "电话预设", preset: "phone", tier: "web_ir_preset", plugin_id: "builtin-ir", parameters: { wet_dry_mix: 0.55 }, bypass: false },
-      music_sfx_node: { label: "新配乐/音效", track_type: "sfx_anchored", media_asset_id: null, auto_ducking: false, gain_db: 0, start_ms: 0 },
-      review_sticky_node: { note: "审片/导演备注..." },
-    };
-    setNodes((prev) => [
-      ...prev,
-      {
-        id,
-        type,
-        position: { x: 180 + (prev.length % 5) * 32, y: 110 + (prev.length % 4) * 55 },
-        data: defaults[type],
+      script_node: { title: "新剧本片段", scene_count: 1, line_count: 0, status: "ready" },
+      scene_group_node: {
+        title: `新场次 ${sceneSummaries.length + 1}`,
+        summary: "0 句对白",
+        collapsed: false,
+        width: 1080,
+        height: 520,
+        status: "pending",
       },
+      character_voice_node: { name: "新角色", preferred_tts_plugin_id: ttsPlugins[0]?.plugin_id ?? "mock-tts" },
+      take_compare_node: {
+        character_name: activeCharacterFilter ?? "旁白",
+        text: "在此输入台词",
+        emotion_tag: "neutral",
+        takes: [],
+        track_target: "dialogue_main",
+        pan: 0,
+        status: "pending",
+      },
+      audio_fx_node: {
+        label: "电话预设",
+        preset: "phone",
+        tier: "web_ir_preset",
+        plugin_id: "builtin-ir",
+        parameters: { wet_dry_mix: 0.55 },
+        bypass: false,
+        status: "ready",
+      },
+      music_sfx_node: {
+        label: "新配乐/音效",
+        track_type: "sfx_anchored",
+        media_asset_id: null,
+        auto_ducking: false,
+        gain_db: -2,
+        start_ms: 0,
+        status: "pending",
+      },
+      review_sticky_node: { note: "审片/导演备注...", status: "ready" },
+    };
+
+    const inRealScene = Boolean(
+      activeSceneGroupId && activeSceneGroupId !== "__ungrouped__" && type !== "scene_group_node" && type !== "character_voice_node" && type !== "script_node",
+    );
+    const parentId = inRealScene ? activeSceneGroupId! : undefined;
+    const maxGroupX = sceneSummaries.reduce((m, s) => Math.max(m, nodes.find((n) => n.id === s.groupId)?.position.x ?? 0), 0);
+    const canonicalPos =
+      type === "scene_group_node"
+        ? { x: maxGroupX + 1360, y: 40 }
+        : pos ?? { x: 40 + (nodes.length % 4) * 32, y: 60 + (nodes.length % 5) * 60 };
+
+    setNodes((prev) => [
+      ...(type === "scene_group_node"
+        ? [{ id, type, position: canonicalPos, data: defaults[type], zIndex: -1 }]
+        : []),
+      ...prev,
+      ...(type !== "scene_group_node"
+        ? [{ id, type, position: canonicalPos, parentId, data: defaults[type], zIndex: 1 }]
+        : []),
     ]);
+
+    if (pos && type !== "scene_group_node" && type !== "character_voice_node") {
+      setL2ManualPositions((prev) => ({ ...prev, [id]: pos }));
+    }
+    setAddMenuOpen(false);
+    if (type !== "scene_group_node") {
+      setInspectorNodeId(id);
+    }
+    return id;
   };
 
-  // Live readiness summary for complete canvas -> multitrack import
+  const insertRecipe = (recipe: SoundRecipe) => {
+    pushHistory();
+    const base = { x: 380, y: 120 + (nodes.length % 4) * 60 };
+    const inRealScene = Boolean(activeSceneGroupId && activeSceneGroupId !== "__ungrouped__");
+    const parentId = inRealScene ? activeSceneGroupId! : undefined;
+    const idMap = new Map<string, string>();
+    const newPositions: Record<string, { x: number; y: number }> = {};
+
+    const newNodes: Node[] = recipe.nodes.map((rn) => {
+      const nid = `node-${rn.type}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
+      idMap.set(rn.tempKey, nid);
+      const pos = { x: base.x + rn.dx, y: base.y + rn.dy };
+      if (inRealScene) newPositions[nid] = pos;
+      return {
+        id: nid,
+        type: rn.type,
+        position: pos,
+        parentId,
+        data: { ...rn.data },
+        zIndex: 1,
+      };
+    });
+    const newEdges: Edge[] = recipe.edges.map((re) => ({
+      id: `e-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+      source: idMap.get(re.sourceKey)!,
+      target: idMap.get(re.targetKey)!,
+      sourceHandle: re.sourceHandle,
+      targetHandle: re.targetHandle,
+      label: re.label,
+      animated: re.label === "FX" || re.label === "锚定",
+    }));
+    setNodes((prev) => [...prev, ...newNodes]);
+    setEdges((prev) => [...prev, ...newEdges]);
+    if (inRealScene) {
+      setL2ManualPositions((prev) => ({ ...prev, ...newPositions }));
+    }
+    setRecipesOpen(false);
+    flash(`已插入声音配方「${recipe.name}」`);
+  };
+
+  const handleSaveSelectionRecipe = () => {
+    const selected = nodes.filter((n) => selectedIds.has(n.id));
+    const rec = recipeFromSelection(newRecipeName, selected, edges);
+    if (!rec) {
+      setError("请先框选至少 1 个非分组节点再保存为配方");
+      return;
+    }
+    setCustomRecipes(saveCustomRecipe(rec));
+    setNewRecipeName("");
+    flash(`已保存自定义配方「${rec.name}」`);
+  };
+
+  const resetL2Layout = () => {
+    setL2ManualPositions({});
+    flash("已重置当前场次正交紧凑布局");
+    window.setTimeout(() => void rf.setViewport({ x: 36, y: 20, zoom: 0.96 }, { duration: 220 }), 60);
+  };
+
   const summary = useMemo(() => {
     const takes = nodes.filter((n) => n.type === "take_compare_node");
-    const missingSynth = takes.filter((n) => {
-      const list = Array.isArray(n.data["takes"]) ? (n.data["takes"] as LineTake[]) : [];
-      return list.length === 0;
-    }).length;
+    const readyTakes = takes.filter((n) => Array.isArray(n.data["takes"]) && n.data["takes"].length > 0).length;
     const musicTotal = nodes.filter((n) => n.type === "music_sfx_node");
     const musicBound = musicTotal.filter((n) => Boolean(n.data["media_asset_id"])).length;
-    const fxCount = nodes.filter((n) => n.type === "audio_fx_node").length;
-    const notesCount = nodes.filter(
-      (n) => n.type === "review_sticky_node" && String(n.data["note"] ?? "").trim().length > 0,
-    ).length;
-    return { takes: takes.length, missingSynth, musicTotal: musicTotal.length, musicBound, fxCount, notesCount };
+    const totalMat = takes.length + musicTotal.length;
+    const readyMat = readyTakes + musicBound;
+    const pct = totalMat > 0 ? Math.round((readyMat / totalMat) * 100) : 100;
+    return {
+      takes: takes.length,
+      readyTakes,
+      missingSynth: takes.length - readyTakes,
+      musicTotal: musicTotal.length,
+      musicBound,
+      totalMat,
+      readyMat,
+      pct,
+      allGreen: totalMat > 0 && readyMat === totalMat,
+    };
   }, [nodes]);
 
+  const totalVoiceEdgeCount = useMemo(
+    () =>
+      edges.filter(
+        (e) =>
+          e.sourceHandle === "voice" ||
+          e.targetHandle === "voice" ||
+          nodes.some(
+            (n) =>
+              n.type === "character_voice_node" && (n.id === e.source || n.id === e.target),
+          ),
+      ).length,
+    [edges, nodes],
+  );
+
   const currentProject = projects.find((p) => p.project_id === projectId) ?? null;
+  const hasAtmosphere =
+    viewMode === "canvas" &&
+    !isOverviewMode &&
+    (detailFlow.atmosphere.bgm.length > 0 ||
+      detailFlow.atmosphere.roomTone.length > 0 ||
+      detailFlow.atmosphere.sceneFx.length > 0);
 
   return (
-    <div className="flex h-[calc(100vh-7.5rem)] flex-col gap-3">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-xl font-semibold text-white">无限画布 · 导演板</h1>
-          <p className="text-xs text-slate-400">
-            6 类专用节点 · 多级 FX 链 · 锚定音效 · 导演便签同步标尺 · 一键完整编译推送入轨
-          </p>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
+    <div className="flex h-screen flex-col overflow-hidden bg-[#0e0f12] text-zinc-100">
+      {/* 1) 48px Studio Primary Bar */}
+      <header className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-[#252934] bg-[#14161b] px-3">
+        {/* Left: Project / Episode + Canvas/Table Toggle */}
+        <div className="flex min-w-0 items-center gap-2">
           <select
-            className="studio-input py-1.5 text-xs"
+            className="h-7 max-w-[140px] rounded-md border border-[#2a2f3b] bg-[#1b1e25] px-2 text-xs text-zinc-100 outline-none focus:border-sky-500"
             value={projectId}
             onChange={(e) => {
-              const p = projects.find((item) => item.project_id === e.target.value);
+              const p = projects.find((i) => i.project_id === e.target.value);
+              const nextEpId = p?.episodes[0]?.episode_id ?? "";
               setProjectId(e.target.value);
-              setEpisodeId(p?.episodes[0]?.episode_id ?? "");
+              setEpisodeId(nextEpId);
+              useVoxStore.getState().setActiveSelection(e.target.value, nextEpId || null);
             }}
           >
             {projects.map((p) => (
-              <option key={p.project_id} value={p.project_id}>
-                {p.title}
-              </option>
+              <option key={p.project_id} value={p.project_id}>{p.title}</option>
             ))}
           </select>
           <select
-            className="studio-input py-1.5 text-xs"
+            className="h-7 max-w-[160px] rounded-md border border-[#2a2f3b] bg-[#1b1e25] px-2 text-xs text-zinc-100 outline-none focus:border-sky-500"
             value={episodeId}
-            onChange={(e) => setEpisodeId(e.target.value)}
+            onChange={(e) => {
+              setEpisodeId(e.target.value);
+              useVoxStore.getState().setActiveSelection(projectId || null, e.target.value || null);
+            }}
           >
             {(currentProject?.episodes ?? []).map((ep) => (
-              <option key={ep.episode_id} value={ep.episode_id}>
-                EP{ep.episode_number} · {ep.title}
-              </option>
+              <option key={ep.episode_id} value={ep.episode_id}>EP{ep.episode_number} · {ep.title}</option>
             ))}
           </select>
+
+          <div className="ml-1 flex items-center rounded-md border border-[#2a2f3b] bg-[#0e0f12] p-0.5 text-[11px]">
+            <button
+              type="button"
+              onClick={() => setViewMode("canvas")}
+              className={`inline-flex h-6 items-center gap-1 rounded px-2.5 font-medium transition ${
+                viewMode === "canvas"
+                  ? "bg-[#242936] text-white shadow"
+                  : "text-zinc-400 hover:text-zinc-200"
+              }`}
+            >
+              <Workflow className="h-3.5 w-3.5 text-sky-400" />
+              画布视图
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode("table")}
+              className={`inline-flex h-6 items-center gap-1 rounded px-2.5 font-medium transition ${
+                viewMode === "table"
+                  ? "bg-[#242936] text-white shadow"
+                  : "text-zinc-400 hover:text-zinc-200"
+              }`}
+            >
+              <Table2 className="h-3.5 w-3.5 text-emerald-400" />
+              分镜表视图
+            </button>
+          </div>
+        </div>
+
+        {/* Center: AI Director / Materialize / Transport / Undo-Redo / Blind */}
+        <div className="flex items-center gap-1.5">
+          <select
+            className="h-7 rounded-md border border-violet-500/35 bg-[#181b21] px-1.5 text-[10px] text-violet-200 outline-none focus:border-violet-400"
+            value={aiGenMode}
+            onChange={(e) => setAiGenMode(e.target.value as "per_line" | "seed_audio_omni" | "hybrid")}
+            title="切换 AI 声音导演编排模式：逐句精配 / 整场直出 / 混合 (按各场次设定)"
+          >
+            <option value="per_line">逐句 (MiniMax)</option>
+            <option value="seed_audio_omni">SeedAudio 1.5 场次直出</option>
+            <option value="hybrid">混合 (按场次)</option>
+          </select>
+          {Boolean(
+            currentProject?.broadcast_packaging?.intro_jingle_asset_id ||
+              currentProject?.broadcast_packaging?.bed_music_asset_id ||
+              currentProject?.broadcast_packaging?.stinger_asset_id ||
+              currentProject?.broadcast_packaging?.outro_jingle_asset_id,
+          ) && (
+            <label
+              className="hidden items-center gap-1 rounded-md border border-amber-500/30 bg-amber-500/10 px-1.5 py-1 text-[10px] text-amber-200 xl:inline-flex"
+              title="同步入轨时自动铺设默认片头/片尾 Jingle、转场片花与垫乐"
+            >
+              <input
+                type="checkbox"
+                checked={applyPackaging}
+                onChange={(e) => setApplyPackaging(e.target.checked)}
+              />
+              包装
+            </label>
+          )}
           <button
             type="button"
-            onClick={() => setBlindMode((v) => !v)}
-            className={`studio-btn-secondary py-1.5 text-xs ${blindMode ? "border-emerald-400 text-emerald-300" : ""}`}
+            disabled={busy || !episodeId}
+            onClick={() => void handleAiGenerate()}
+            className="inline-flex h-7 items-center gap-1 rounded-md border border-violet-500/45 bg-violet-500/10 px-2.5 text-[11px] font-medium text-violet-200 transition hover:bg-violet-500/20 disabled:opacity-50"
+            title="调用 LLM + 曲库语义检索生成场次分组画布"
           >
-            {blindMode ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
-            {blindMode ? "盲听中" : "盲听模式"}
-          </button>
-          <button
-            type="button"
-            onClick={autoLayoutNodes}
-            className="studio-btn-secondary py-1.5 text-xs"
-          >
-            <LayoutGrid className="h-3.5 w-3.5" />
-            整理布局
+            {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Bot className="h-3.5 w-3.5" />}
+            AI 导演
           </button>
           <button
             type="button"
             disabled={busy || !episodeId}
-            onClick={() => void handleSeedFromScript()}
-            className="studio-btn-secondary py-1.5 text-xs"
+            onClick={() => void handleMaterialize()}
+            className="inline-flex h-7 items-center gap-1 rounded-md border border-sky-500/45 bg-sky-500/10 px-2.5 text-[11px] font-medium text-sky-200 transition hover:bg-sky-500/20 disabled:opacity-50"
           >
-            <Wand2 className="h-3.5 w-3.5 text-studio-amber" />
-            从剧本生成
+            <Sparkles className="h-3.5 w-3.5" />
+            一键物化
           </button>
+          <button
+            type="button"
+            onClick={() => void auditionSelection()}
+            className={`inline-flex h-7 items-center gap-1 rounded-md border px-2.5 text-[11px] font-medium transition ${
+              auditioning
+                ? "border-rose-500/60 bg-rose-500/20 text-rose-200"
+                : "border-[#2a2f3b] bg-[#1b1e25] text-emerald-300 hover:border-emerald-500/50"
+            }`}
+            title="实时串听当前场次或选中节点 (Space)"
+          >
+            {auditioning ? <Square className="h-3 w-3" /> : <Play className="h-3 w-3" />}
+            {auditioning ? "停止" : "串听"}
+          </button>
+          <div className="mx-0.5 flex items-center rounded-md border border-[#2a2f3b] bg-[#1b1e25]">
+            <button
+              type="button"
+              disabled={past.length === 0}
+              onClick={undo}
+              className="inline-flex h-7 w-7 items-center justify-center text-zinc-300 hover:text-white disabled:opacity-35"
+              title="撤销 (Ctrl+Z)"
+            >
+              <Undo2 className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              disabled={future.length === 0}
+              onClick={redo}
+              className="inline-flex h-7 w-7 items-center justify-center border-l border-[#2a2f3b] text-zinc-300 hover:text-white disabled:opacity-35"
+              title="重做 (Ctrl+Shift+Z)"
+            >
+              <Redo2 className="h-3.5 w-3.5" />
+            </button>
+          </div>
+          <button
+            type="button"
+            onClick={() => setBlindMode((v) => !v)}
+            className={`inline-flex h-7 items-center gap-1 rounded-md border px-2 text-[11px] transition ${
+              blindMode
+                ? "border-emerald-400/70 bg-emerald-500/15 text-emerald-300"
+                : "border-[#2a2f3b] bg-[#1b1e25] text-zinc-300 hover:text-white"
+            }`}
+            title="隐藏 Take 插件名做盲听对比"
+          >
+            {blindMode ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+            盲听
+          </button>
+        </div>
+
+        {/* Right: Readiness pill + Save + Primary Compile CTA */}
+        <div className="flex items-center gap-2">
+          <div className="hidden items-center gap-1.5 rounded-md border border-[#252934] bg-[#0e0f12] px-2 py-1 lg:flex">
+            <div className="h-1.5 w-14 overflow-hidden rounded-full bg-[#252934]">
+              <div
+                className={`h-full transition-all ${summary.allGreen ? "bg-emerald-400" : "bg-sky-400"}`}
+                style={{ width: `${summary.pct}%` }}
+              />
+            </div>
+            <span className="font-mono text-[10px] text-emerald-300">
+              {summary.readyMat}/{summary.totalMat}
+            </span>
+          </div>
           <button
             type="button"
             disabled={busy || !episodeId}
             onClick={() => void handleSave()}
-            className="studio-btn-secondary py-1.5 text-xs"
+            className="inline-flex h-7 items-center gap-1 rounded-md border border-[#2a2f3b] bg-[#1b1e25] px-2.5 text-[11px] text-zinc-200 hover:border-zinc-500 hover:text-white disabled:opacity-50"
           >
             <Save className="h-3.5 w-3.5" />
             保存
@@ -1110,100 +1532,618 @@ export function InfiniteCanvasWorkspace() {
           <button
             type="button"
             disabled={busy || !episodeId}
-            onClick={() => void handleCompile()}
-            className="studio-btn-primary py-1.5 text-xs"
+            onClick={() => void handleOpenDiffModal()}
+            className={`inline-flex h-7 items-center gap-1.5 rounded-md px-3 text-[11px] font-semibold transition disabled:opacity-50 ${
+              summary.allGreen
+                ? "bg-emerald-500 text-slate-950 shadow-[0_0_12px_rgba(16,185,129,0.45)] hover:bg-emerald-400"
+                : "bg-sky-500 text-slate-950 hover:bg-sky-400"
+            }`}
           >
-            <span>{busy ? "编译导入中..." : "一键编译 · 推送入轨"}</span>
+            <GitCompare className="h-3.5 w-3.5" />
+            <span>{summary.allGreen ? "增量入轨" : "同步入轨"}</span>
             <ArrowRight className="h-3.5 w-3.5" />
           </button>
         </div>
-      </div>
+      </header>
 
-      {/* Add-node strip + live compile readiness summary */}
-      <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-        <span className="mr-1 text-slate-400">添加节点：</span>
-        {(
-          [
-            ["script_node", "剧本"],
-            ["character_voice_node", "角色音色"],
-            ["take_compare_node", "盲听墙"],
-            ["audio_fx_node", "音效/IR"],
-            ["music_sfx_node", "BGM/SFX"],
-            ["review_sticky_node", "便签"],
-          ] as const
-        ).map(([type, label]) => (
-          <button
-            key={type}
-            type="button"
-            onClick={() => addCustomNode(type)}
-            className="inline-flex items-center gap-1 rounded border border-studio-border bg-studio-panel px-2 py-1 text-slate-300 hover:border-studio-accent hover:text-white"
-          >
-            <Plus className="h-3 w-3" />
-            {label}
-          </button>
-        ))}
+      {/* 2) 36px Sub-Bar: L1/L2 Breadcrumb + Global Wireless Character Voice Ribbon */}
+      <div className="relative flex h-9 shrink-0 items-center justify-between gap-3 border-b border-[#1e2128] bg-[#111317] px-3 text-[11px]">
+        {/* Left: Breadcrumb & scoped actions */}
+        <div className="flex shrink-0 items-center gap-1.5">
+          {viewMode === "canvas" && isOverviewMode ? (
+            <>
+              <span className="inline-flex items-center gap-1.5 rounded bg-sky-500/15 px-2 py-0.5 font-medium text-sky-300">
+                <Layers className="h-3 w-3" />
+                全剧总览 ({sceneSummaries.length}场)
+              </span>
+              {ungroupedCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => enterScene("__ungrouped__")}
+                  className="rounded border border-[#2a2f3b] bg-[#181b21] px-2 py-0.5 text-[10px] text-zinc-300 hover:border-sky-400"
+                >
+                  未分组 ({ungroupedCount})
+                </button>
+              )}
+              <span className="hidden text-[10px] text-zinc-500 xl:inline">双击场次卡下钻</span>
+              <button
+                type="button"
+                onClick={() => addCustomNode("scene_group_node")}
+                className="inline-flex items-center gap-1 rounded border border-[#2a2f3b] bg-[#181b21] px-2 py-0.5 text-[10px] text-zinc-300 hover:border-sky-400 hover:text-white"
+              >
+                <Plus className="h-3 w-3" /> 场次框
+              </button>
+              <button
+                type="button"
+                onClick={() => setRecipesOpen((v) => !v)}
+                className="inline-flex items-center gap-1 rounded border border-amber-500/35 bg-amber-500/10 px-2 py-0.5 text-[10px] text-amber-200 hover:bg-amber-500/20"
+              >
+                <PackagePlus className="h-3 w-3" /> 配方库
+              </button>
+            </>
+          ) : viewMode === "canvas" ? (
+            <>
+              {sceneSummaries.length > 0 && (
+                <button
+                  type="button"
+                  onClick={backToOverview}
+                  className="inline-flex items-center gap-1 rounded border border-[#2a2f3b] bg-[#181b21] px-2 py-0.5 text-[10px] font-medium text-zinc-200 hover:border-sky-400 hover:text-white"
+                >
+                  <ArrowLeft className="h-3 w-3" /> 全剧总览
+                </button>
+              )}
+              {sceneSummaries.length > 0 && (
+                <>
+                  <span className="text-zinc-600">/</span>
+                  <select
+                    className="h-6 rounded border border-[#2a2f3b] bg-[#181b21] px-1.5 text-[11px] font-medium text-sky-200 outline-none focus:border-sky-400"
+                    value={activeSceneGroupId ?? ""}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      if (val) enterScene(val);
+                    }}
+                  >
+                    {sceneSummaries.map((sc) => (
+                      <option key={sc.groupId} value={sc.groupId}>
+                        S{sc.index} · {sc.title} ({sc.dialogueCount}句)
+                      </option>
+                    ))}
+                    {ungroupedCount > 0 && (
+                      <option value="__ungrouped__">未分组节点 ({ungroupedCount})</option>
+                    )}
+                  </select>
+                </>
+              )}
+              {activeSceneSummary && (
+                <button
+                  type="button"
+                  onClick={() => void auditionSelection([activeSceneSummary.groupId])}
+                  className="inline-flex items-center gap-1 rounded bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-300 hover:bg-emerald-500/30"
+                >
+                  <Play className="h-2.5 w-2.5" /> 试听本场
+                </button>
+              )}
 
-        <div className="ml-auto flex flex-wrap items-center gap-3">
-          <span className="rounded border border-studio-border bg-studio-panel/80 px-2.5 py-1 text-[11px] text-slate-300">
-            待入轨：对白 <strong className="text-emerald-300">{summary.takes}</strong>
-            {summary.missingSynth > 0 && (
-              <span className="text-amber-300">（{summary.missingSynth} 句待自动合成）</span>
-            )}
-            {" · "}配乐/音效 <strong className="text-cyan-300">{summary.musicBound}/{summary.musicTotal}</strong>
-            {" · "}FX <strong className="text-purple-300">{summary.fxCount}</strong>
-            {" · "}便签 <strong className="text-yellow-300">{summary.notesCount}</strong>
-          </span>
-          <label className="inline-flex cursor-pointer items-center gap-1 text-[11px] text-slate-300">
-            <input
-              type="checkbox"
-              checked={autoSynthMissing}
-              onChange={(e) => setAutoSynthMissing(e.target.checked)}
-            />
-            自动合成空白节点
-          </label>
+              {/* Compact + 添加 dropdown */}
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => setAddMenuOpen((v) => !v)}
+                  className="inline-flex items-center gap-1 rounded border border-[#2a2f3b] bg-[#181b21] px-2 py-0.5 text-[10px] text-zinc-200 hover:border-sky-400"
+                >
+                  <Plus className="h-3 w-3" /> 添加 <ChevronDown className="h-2.5 w-2.5" />
+                </button>
+                {addMenuOpen && (
+                  <div className="absolute left-0 top-7 z-40 w-36 rounded-lg border border-[#2a2f3b] bg-[#181b21] p-1 shadow-2xl">
+                    {([
+                      ["take_compare_node", "对白盲听墙"],
+                      ["audio_fx_node", "空间 / IR FX"],
+                      ["music_sfx_node", "BGM / SFX"],
+                      ["review_sticky_node", "导演便签"],
+                    ] as const).map(([t, lbl]) => (
+                      <button
+                        key={t}
+                        type="button"
+                        onClick={() => addCustomNode(t)}
+                        className="w-full rounded px-2 py-1.5 text-left text-[11px] text-zinc-200 hover:bg-[#252a36] hover:text-white"
+                      >
+                        + {lbl}
+                      </button>
+                    ))}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAddMenuOpen(false);
+                        setRecipesOpen(true);
+                      }}
+                      className="mt-0.5 w-full rounded border-t border-[#252934] px-2 py-1.5 text-left text-[11px] text-amber-300 hover:bg-[#252a36]"
+                    >
+                      <PackagePlus className="mr-1 inline h-3 w-3" /> 声音配方库
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {detailFlow.stickyCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setShowStickyNodes((v) => !v)}
+                  className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[10px] transition ${
+                    showStickyNodes
+                      ? "border-yellow-400/60 bg-yellow-500/20 text-yellow-200"
+                      : "border-[#2a2f3b] bg-[#181b21] text-zinc-400 hover:text-yellow-200"
+                  }`}
+                  title="切换是否直接在 L2 画布上展开导演便签节点"
+                >
+                  <StickyNote className="h-2.5 w-2.5" />
+                  便签 {detailFlow.stickyCount}
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={resetL2Layout}
+                className="inline-flex items-center gap-1 rounded border border-[#2a2f3b] bg-[#181b21] px-2 py-0.5 text-[10px] text-zinc-400 hover:text-white"
+                title="一键重置当前场次正交紧凑排版"
+              >
+                <LayoutGrid className="h-2.5 w-2.5" />
+                整理
+              </button>
+            </>
+          ) : (
+            <span className="inline-flex items-center gap-1.5 rounded bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
+              <Table2 className="h-3 w-3" />
+              全剧分镜表 ({sceneSummaries.length}场 · {summary.takes}句)
+            </span>
+          )}
         </div>
+
+        {/* Right: Global Wireless Character Voice Ribbon */}
+        <div className="flex min-w-0 items-center gap-1.5 overflow-x-auto py-0.5">
+          <span className="inline-flex shrink-0 items-center gap-1 text-[10px] text-zinc-500">
+            <Users className="h-3 w-3" />
+            角色音色:
+          </span>
+          {charRegistry.list.map((ch) => {
+            const active = activeCharacterFilter === ch.name;
+            return (
+              <button
+                key={ch.key}
+                type="button"
+                onClick={() => toggleCharacterFilter(ch.name)}
+                style={{
+                  borderColor: active ? ch.color.hex : ch.color.border,
+                  backgroundColor: active ? ch.color.bg : "rgba(24,27,33,0.9)",
+                  color: active ? "#ffffff" : ch.color.text,
+                }}
+                className={`inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium transition ${
+                  active ? "ring-1 ring-white/40" : "hover:brightness-125"
+                }`}
+                title={`${ch.name} · ${ch.preferredTtsPluginId}${ch.voiceId ? ` · ${ch.voiceId}` : ""}（点击高亮全剧台词并编辑音色）`}
+              >
+                <span className="h-1.5 w-1.5 rounded-full" style={{ backgroundColor: ch.color.hex }} />
+                <span>{ch.name}</span>
+                <span className="font-mono text-[9px] opacity-70">{ch.lineCount}</span>
+              </button>
+            );
+          })}
+          <button
+            type="button"
+            onClick={() => addCustomNode("character_voice_node")}
+            className="inline-flex shrink-0 items-center gap-0.5 rounded-full border border-[#2a2f3b] bg-[#181b21] px-2 py-0.5 text-[10px] text-zinc-400 hover:border-amber-400/60 hover:text-amber-200"
+            title="新增角色音色"
+          >
+            <Plus className="h-2.5 w-2.5" /> 音色
+          </button>
+        </div>
+
+        {/* Recipes Popover */}
+        {recipesOpen && (
+          <div className="absolute left-3 top-9 z-40 w-80 space-y-2 rounded-xl border border-[#2a2f3b] bg-[#181b21] p-3 shadow-2xl">
+            <div className="flex items-center justify-between text-xs font-semibold text-white">
+              <span>声音配方（子图模板）</span>
+              <button type="button" onClick={() => setRecipesOpen(false)} className="text-zinc-400 hover:text-white">
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+            <div className="max-h-56 space-y-1.5 overflow-y-auto">
+              {[...BUILTIN_SOUND_RECIPES, ...customRecipes].map((r) => (
+                <button
+                  key={r.id}
+                  type="button"
+                  onClick={() => insertRecipe(r)}
+                  className="w-full rounded-lg border border-[#2a2f3b] bg-[#111317] p-2 text-left transition hover:border-amber-400"
+                >
+                  <div className="text-xs font-medium text-amber-200">{r.name}</div>
+                  <div className="text-[10px] text-zinc-400">{r.description}</div>
+                </button>
+              ))}
+            </div>
+            <div className="flex gap-1.5 border-t border-[#252934] pt-2">
+              <input
+                className="studio-input flex-1 py-1 text-[11px]"
+                placeholder="框选节点保存为新配方名..."
+                value={newRecipeName}
+                onChange={(e) => setNewRecipeName(e.target.value)}
+              />
+              <button type="button" onClick={handleSaveSelectionRecipe} className="studio-btn-secondary py-1 text-[10px]">
+                保存
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
-      {(notice || error) && (
-        <div
-          className={`rounded-lg border px-3 py-1 text-xs ${
-            error
-              ? "border-rose-500/40 bg-rose-500/10 text-rose-200"
-              : "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
-          }`}
-        >
-          {error ?? notice}
+      {/* 3) L2 Scene Atmosphere Header Strip (promoted BGM / Room Tone / Scene-wide FX) */}
+      {hasAtmosphere && (
+        <div className="flex h-8 shrink-0 items-center gap-2 overflow-x-auto border-b border-[#1e2128] bg-[#14161b]/90 px-3 text-[10px]">
+          <span className="shrink-0 text-zinc-500">本场默认声场:</span>
+          {detailFlow.atmosphere.bgm.map((bgm) => {
+            const d = (bgm.data ?? {}) as Record<string, unknown>;
+            const assetId = d["media_asset_id"] ? String(d["media_asset_id"]) : null;
+            const active = inspectorNodeId === bgm.id;
+            return (
+              <span
+                key={bgm.id}
+                className={`inline-flex shrink-0 items-center gap-1 rounded-md border px-2 py-0.5 transition ${
+                  active
+                    ? "border-cyan-400 bg-cyan-500/20 text-white"
+                    : "border-cyan-500/35 bg-cyan-500/10 text-cyan-200 hover:border-cyan-400"
+                }`}
+              >
+                <button
+                  type="button"
+                  onClick={() => selectNodeForInspector(bgm.id)}
+                  className="inline-flex items-center gap-1"
+                >
+                  <Music className="h-2.5 w-2.5" />
+                  {String(d["label"] ?? "配乐")}
+                </button>
+                {assetId && (
+                  <button
+                    type="button"
+                    onClick={() => void auditionAsset(assetId)}
+                    className="ml-0.5 text-cyan-300 hover:text-white"
+                    title="试听本场 BGM"
+                  >
+                    <Play className="h-2.5 w-2.5" />
+                  </button>
+                )}
+              </span>
+            );
+          })}
+          {detailFlow.atmosphere.roomTone.map((rt) => {
+            const d = (rt.data ?? {}) as Record<string, unknown>;
+            const assetId = d["media_asset_id"] ? String(d["media_asset_id"]) : null;
+            const active = inspectorNodeId === rt.id;
+            return (
+              <span
+                key={rt.id}
+                className={`inline-flex shrink-0 items-center gap-1 rounded-md border px-2 py-0.5 transition ${
+                  active
+                    ? "border-zinc-300 bg-zinc-700/60 text-white"
+                    : "border-zinc-600/50 bg-zinc-800/70 text-zinc-300 hover:border-zinc-400"
+                }`}
+              >
+                <button type="button" onClick={() => selectNodeForInspector(rt.id)}>
+                  {String(d["label"] ?? "环境底噪")}
+                </button>
+                {assetId && (
+                  <button
+                    type="button"
+                    onClick={() => void auditionAsset(assetId)}
+                    className="ml-0.5 text-zinc-300 hover:text-white"
+                    title="试听环境底噪"
+                  >
+                    <Play className="h-2.5 w-2.5" />
+                  </button>
+                )}
+              </span>
+            );
+          })}
+          {detailFlow.atmosphere.sceneFx.map((fx) => {
+            const active = highlightFxId === fx.nodeId || inspectorNodeId === fx.nodeId;
+            return (
+              <span
+                key={fx.nodeId}
+                className={`inline-flex shrink-0 items-center gap-1 rounded-md border px-2 py-0.5 transition ${
+                  active
+                    ? "border-purple-400 bg-purple-500/25 text-white"
+                    : "border-purple-500/40 bg-purple-500/12 text-purple-200 hover:border-purple-400"
+                }`}
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    setInspectorNodeId(fx.nodeId);
+                    setHighlightFxId((prev) => (prev === fx.nodeId ? null : fx.nodeId));
+                  }}
+                  className="inline-flex items-center gap-1"
+                  title="点击高亮所有挂载此空间 FX 的台词并在右侧编辑"
+                >
+                  <Sparkles className="h-2.5 w-2.5" />
+                  {fx.label}
+                  <span className="font-mono text-[9px] opacity-75">· {fx.mountedTakeIds.length}句</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void auditionFxNode(fx.nodeId, fx.preset as ScenePresetName)}
+                  className="ml-0.5 text-purple-300 hover:text-white"
+                  title="0ms 实时试听此空间预设"
+                >
+                  <Play className="h-2.5 w-2.5" />
+                </button>
+              </span>
+            );
+          })}
         </div>
       )}
 
-      <div className="min-h-0 flex-1 overflow-hidden rounded-xl border border-studio-border bg-[#0b1019]">
-        <CanvasCtx.Provider value={actions}>
-          <ReactFlow
-            nodes={nodes}
-            edges={edges}
-            nodeTypes={NODE_TYPES}
-            onNodesChange={onNodesChange}
-            onEdgesChange={onEdgesChange}
-            onConnect={onConnect}
-            deleteKeyCode={["Delete", "Backspace"]}
-            fitView
+      {/* Materialize progress bar / Toast notice / error */}
+      {materializeJob && materializeJob.status !== "succeeded" && (
+        <div className="shrink-0 border-b border-sky-500/35 bg-sky-950/30 px-3 py-1.5 text-[11px]">
+          <div className="flex items-center justify-between text-sky-200">
+            <span>{materializeJob.message}</span>
+            <span className="font-mono">{materializeJob.progress_pct}%</span>
+          </div>
+          <div className="mt-1 h-1 overflow-hidden rounded-full bg-[#252934]">
+            <div className="h-full bg-sky-400 transition-all" style={{ width: `${materializeJob.progress_pct}%` }} />
+          </div>
+        </div>
+      )}
+      {(notice || error) && (
+        <div
+          className={`flex shrink-0 items-center justify-between border-b px-3 py-1 text-[11px] ${
+            error
+              ? "border-rose-500/40 bg-rose-950/40 text-rose-200"
+              : "border-emerald-500/35 bg-emerald-950/35 text-emerald-300"
+          }`}
+        >
+          <span>{error ?? notice}</span>
+          <button
+            type="button"
+            onClick={() => {
+              setError(null);
+              setNotice(null);
+            }}
+            className="text-current opacity-70 hover:opacity-100"
           >
-            <Background color="#1e293b" gap={20} />
-            <Controls />
-            <MiniMap
-              nodeColor={(n) => {
-                if (n.type === "take_compare_node") return "#10b981";
-                if (n.type === "audio_fx_node") return "#a855f7";
-                if (n.type === "music_sfx_node") return "#06b6d4";
-                if (n.type === "character_voice_node") return "#f59e0b";
-                if (n.type === "review_sticky_node") return "#eab308";
-                return "#38bdf8";
+            <X className="h-3 w-3" />
+          </button>
+        </div>
+      )}
+
+      {/* 4) Main Stage + Collapsible Right Node Inspector */}
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        <CanvasCtx.Provider value={actions}>
+          {viewMode === "table" ? (
+            <StoryboardTableView
+              nodes={nodes}
+              edges={edges}
+              nodeStatuses={nodeStatuses}
+              nodeMeta={nodeMeta}
+              charRegistry={charRegistry}
+              actions={actions}
+              activeCharacterFilter={activeCharacterFilter}
+              inspectorNodeId={inspectorNodeId}
+              onClearCharacterFilter={() => setActiveCharacterFilter(null)}
+              onToggleCharacterFilter={toggleCharacterFilter}
+              onSelectNode={(id) => selectNodeForInspector(id)}
+              onOpenSceneInCanvas={(groupId) => enterScene(groupId)}
+              onJumpToCanvasNode={(groupId, nodeId) => {
+                setViewMode("canvas");
+                setActiveSceneGroupId(groupId);
+                setInspectorNodeId(nodeId);
+                setHighlightedNodeId(nodeId);
+                skipNextAutoViewportRef.current = true;
+                pendingFocusNodeRef.current = nodeId;
+                window.setTimeout(() => setHighlightedNodeId(null), 4000);
               }}
-              maskColor="rgba(9, 13, 20, 0.72)"
             />
-          </ReactFlow>
+          ) : (
+            <div className="relative min-w-0 flex-1 bg-[#0e0f12]">
+              <ReactFlow
+                nodes={rfNodes}
+                edges={displayEdges}
+                nodeTypes={CANVAS_NODE_TYPES}
+                onNodesChange={onProjectedNodesChange}
+                onEdgesChange={onProjectedEdgesChange}
+                onNodeDragStart={(_, node) => {
+                  if (!isOverviewMode) draggingIdsRef.current.add(node.id);
+                }}
+                onNodeDragStop={(_, node) => {
+                  if (isOverviewMode) return;
+                  draggingIdsRef.current.delete(node.id);
+                  setL2ManualPositions((prev) => ({
+                    ...prev,
+                    [node.id]: { x: node.position.x, y: node.position.y },
+                  }));
+                }}
+                onConnect={onConnect}
+                onConnectStart={onConnectStart}
+                onConnectEnd={onConnectEnd}
+                isValidConnection={isValidConnection}
+                onNodeClick={(_, node) => {
+                  if (isOverviewMode) {
+                    setSelectedSceneCardId(node.id);
+                    return;
+                  }
+                  selectNodeForInspector(node.id);
+                }}
+                onNodeDoubleClick={(_, node) => {
+                  if (isOverviewMode) {
+                    enterScene(node.id);
+                  }
+                }}
+                onPaneClick={() => {
+                  setDropMenu(null);
+                  setAddMenuOpen(false);
+                  setRecipesOpen(false);
+                  setHighlightFxId(null);
+                  if (isOverviewMode) setSelectedSceneCardId(null);
+                }}
+                minZoom={0.25}
+                maxZoom={1.75}
+                deleteKeyCode={isOverviewMode ? [] : ["Delete", "Backspace"]}
+              >
+                <Background color="#20242f" gap={22} size={1} />
+                <Controls showInteractive={false} />
+                <MiniMap
+                  pannable
+                  zoomable
+                  nodeColor={(n) => {
+                    if (n.type === "scene_director_card") return "#38bdf8";
+                    if (n.type === "take_compare_node") return "#34d399";
+                    if (n.type === "audio_fx_node") return "#c084fc";
+                    if (n.type === "music_sfx_node") return "#22d3ee";
+                    if (n.type === "review_sticky_node") return "#fbbf24";
+                    return "#71717a";
+                  }}
+                  style={{ backgroundColor: "#14161b", border: "1px solid #252934" }}
+                  maskColor="rgba(14, 15, 18, 0.72)"
+                />
+              </ReactFlow>
+
+              {/* Drop-on-pane quick-add legal node menu */}
+              {dropMenu && (
+                <div
+                  style={{ position: "fixed", left: dropMenu.screenX, top: dropMenu.screenY }}
+                  className="z-50 w-44 rounded-xl border border-[#2a2f3b] bg-[#181b21] p-1.5 shadow-2xl"
+                >
+                  <div className="mb-1 flex items-center justify-between px-2 text-[10px] font-medium text-zinc-400">
+                    <span>创建并连接合法节点</span>
+                    <button type="button" onClick={() => setDropMenu(null)}>
+                      <X className="h-3 w-3" />
+                    </button>
+                  </div>
+                  {dropMenu.options.map((opt) => (
+                    <button
+                      key={`${opt.type}-${opt.targetHandle ?? ""}`}
+                      type="button"
+                      onClick={() => {
+                        const newId = addCustomNode(opt.type, { x: dropMenu.flowX, y: dropMenu.flowY });
+                        setEdges((eds) =>
+                          addEdge(
+                            {
+                              id: `e-drop-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+                              source: dropMenu.sourceId,
+                              sourceHandle: dropMenu.sourceHandle ?? undefined,
+                              target: newId,
+                              targetHandle: opt.targetHandle,
+                              label:
+                                opt.type === "audio_fx_node"
+                                  ? "FX"
+                                  : opt.type === "music_sfx_node"
+                                    ? "锚定"
+                                    : opt.type === "review_sticky_node"
+                                      ? "备注"
+                                      : "播序",
+                              animated: opt.type === "audio_fx_node" || opt.type === "music_sfx_node",
+                            },
+                            eds,
+                          ),
+                        );
+                        setDropMenu(null);
+                      }}
+                      className="w-full rounded-lg px-2 py-1.5 text-left text-xs text-zinc-200 hover:bg-[#242936] hover:text-white"
+                    >
+                      + {opt.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {inspectorNodeId && (
+            <NodeInspectorPanel
+              nodeId={inspectorNodeId}
+              nodes={nodes}
+              edges={edges}
+              actions={actions}
+              onSelectNode={(id) => selectNodeForInspector(id)}
+              onToggleCharacterFilter={toggleCharacterFilter}
+              onClose={() => {
+                setInspectorNodeId(null);
+                setHighlightFxId(null);
+              }}
+            />
+          )}
         </CanvasCtx.Provider>
       </div>
+
+      {/* 5) 24px Dynamic Studio Status Bar */}
+      <footer className="flex h-6 shrink-0 items-center justify-between border-t border-[#1e2128] bg-[#111317] px-3 text-[10px] text-zinc-500">
+        <div className="truncate">
+          {viewMode === "table"
+            ? `分镜表视图 · ${sceneSummaries.length} 场次 · ${summary.takes} 句对白 · 点击任意行打开右侧检查器`
+            : isOverviewMode
+              ? `L1 总览 · ${sceneSummaries.length} 场次 · 已隐藏 ${totalVoiceEdgeCount} 条角色音色斜线（上方角色条无线管理）`
+              : `L2 精调 · ${activeSceneSummary ? `S${activeSceneSummary.index} ${activeSceneSummary.title} · ` : ""}${detailFlow.displayNodes.length} 个可见节点 · 已隐藏 ${detailFlow.hiddenVoiceEdgeCount} 条音色斜线 · Space 串听 · 滚轮缩放切换 LOD`}
+        </div>
+        <div className="shrink-0 font-mono text-zinc-600">
+          {nodes.length} 节点 / {edges.length} 连线（无损保存）
+        </div>
+      </footer>
+
+      {/* Incremental Diff Confirmation Modal */}
+      {diffModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4">
+          <div className="w-full max-w-md space-y-4 rounded-2xl border border-[#2a2f3b] bg-[#181b21] p-5 shadow-2xl">
+            <div className="flex items-center justify-between">
+              <h2 className="flex items-center gap-2 text-base font-semibold text-white">
+                <GitCompare className="h-4 w-4 text-emerald-400" />
+                画布 → 时间轴 增量同步确认
+              </h2>
+              <button type="button" onClick={() => setDiffModal(null)} className="text-zinc-400 hover:text-white">
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="space-y-1.5 rounded-xl border border-[#252934] bg-[#0e0f12] p-3 text-xs text-zinc-200">
+              {diffModal.summary_lines.map((line, i) => (
+                <div key={i} className="flex items-center gap-2">
+                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                  <span>{line}</span>
+                </div>
+              ))}
+            </div>
+            <div className="space-y-2">
+              <label className="flex cursor-pointer items-center gap-2 text-xs text-zinc-300">
+                <input
+                  type="checkbox"
+                  checked={autoSynthMissing}
+                  onChange={(e) => setAutoSynthMissing(e.target.checked)}
+                />
+                同步时自动补全空白对白素材
+              </label>
+              <label className="flex cursor-pointer items-center gap-2 text-xs text-zinc-300">
+                <input
+                  type="checkbox"
+                  checked={rippleOnTakeChange}
+                  onChange={(e) => setRippleOnTakeChange(e.target.checked)}
+                />
+                换 Take 时按新素材长度波纹顺延后续对白与锚定 SFX
+              </label>
+            </div>
+            <div className="flex items-center justify-end gap-2">
+              <button type="button" onClick={() => void handleConfirmCompile("replace")} className="studio-btn-secondary py-1.5 text-xs text-amber-200">
+                全量覆盖
+              </button>
+              <button type="button" onClick={() => void handleConfirmCompile("incremental")} className="studio-btn-primary py-1.5 text-xs">
+                增量同步（保留精剪）
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
+  );
+}
+
+export function InfiniteCanvasWorkspace() {
+  return (
+    <ReactFlowProvider>
+      <InfiniteCanvasInner />
+    </ReactFlowProvider>
   );
 }

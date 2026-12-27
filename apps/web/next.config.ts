@@ -5,6 +5,9 @@ const apiInternalUrl = process.env.API_INTERNAL_URL || "http://localhost:8000";
 const nextConfig: NextConfig = {
   transpilePackages: ["@voxstudio/contracts"],
   reactStrictMode: true,
+  experimental: {
+    proxyTimeout: 180_000,
+  },
   async rewrites() {
     return [
       {

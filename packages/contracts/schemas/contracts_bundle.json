@@ -4,6 +4,7 @@
     "ProjectMode": [
       "audiobook",
       "radio_drama",
+      "radio_program",
       "video_dubbing"
     ],
     "ReviewStage": [
@@ -60,6 +61,7 @@
     ],
     "CanvasNodeType": [
       "script_node",
+      "scene_group_node",
       "character_voice_node",
       "take_compare_node",
       "audio_fx_node",
@@ -80,8 +82,140 @@
     ]
   },
   "models": {
+    "BroadcastPackaging": {
+      "properties": {
+        "intro_jingle_asset_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Intro Jingle Asset Id"
+        },
+        "outro_jingle_asset_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Outro Jingle Asset Id"
+        },
+        "stinger_asset_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Stinger Asset Id"
+        },
+        "bed_music_asset_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Bed Music Asset Id"
+        },
+        "bed_music_gain_db": {
+          "default": -8.0,
+          "maximum": 12.0,
+          "minimum": -36.0,
+          "title": "Bed Music Gain Db",
+          "type": "number"
+        },
+        "bed_music_auto_ducking": {
+          "default": true,
+          "title": "Bed Music Auto Ducking",
+          "type": "boolean"
+        }
+      },
+      "title": "BroadcastPackaging",
+      "type": "object"
+    },
     "Project": {
       "$defs": {
+        "BroadcastPackaging": {
+          "properties": {
+            "intro_jingle_asset_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Intro Jingle Asset Id"
+            },
+            "outro_jingle_asset_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Outro Jingle Asset Id"
+            },
+            "stinger_asset_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Stinger Asset Id"
+            },
+            "bed_music_asset_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Bed Music Asset Id"
+            },
+            "bed_music_gain_db": {
+              "default": -8.0,
+              "maximum": 12.0,
+              "minimum": -36.0,
+              "title": "Bed Music Gain Db",
+              "type": "number"
+            },
+            "bed_music_auto_ducking": {
+              "default": true,
+              "title": "Bed Music Auto Ducking",
+              "type": "boolean"
+            }
+          },
+          "title": "BroadcastPackaging",
+          "type": "object"
+        },
         "Episode": {
           "properties": {
             "episode_id": {
@@ -151,6 +285,39 @@
               },
               "title": "Snapshots",
               "type": "array"
+            },
+            "duration_ms": {
+              "default": 0,
+              "minimum": 0,
+              "title": "Duration Ms",
+              "type": "integer"
+            },
+            "latest_master_asset_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Latest Master Asset Id"
+            },
+            "has_script": {
+              "default": false,
+              "title": "Has Script",
+              "type": "boolean"
+            },
+            "has_canvas": {
+              "default": false,
+              "title": "Has Canvas",
+              "type": "boolean"
+            },
+            "has_timeline": {
+              "default": false,
+              "title": "Has Timeline",
+              "type": "boolean"
             },
             "created_at": {
               "format": "date-time",
@@ -244,6 +411,7 @@
           "enum": [
             "audiobook",
             "radio_drama",
+            "radio_program",
             "video_dubbing"
           ],
           "title": "ProjectMode",
@@ -333,6 +501,97 @@
           "title": "Description",
           "type": "string"
         },
+        "cover_s3_key": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cover S3 Key"
+        },
+        "cover_preset": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cover Preset"
+        },
+        "cover_url": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cover Url"
+        },
+        "program_format": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Program Format"
+        },
+        "default_skill_ids": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Default Skill Ids",
+          "type": "array"
+        },
+        "target_duration_s": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Target Duration S"
+        },
+        "template_episode_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Template Episode Id"
+        },
+        "broadcast_packaging": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BroadcastPackaging"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "members": {
           "items": {
             "$ref": "#/$defs/ProjectMember"
@@ -353,6 +612,28 @@
           },
           "title": "Plugin Usage",
           "type": "array"
+        },
+        "episode_count": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Episode Count",
+          "type": "integer"
+        },
+        "total_duration_ms": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Total Duration Ms",
+          "type": "integer"
+        },
+        "character_count": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Character Count",
+          "type": "integer"
+        },
+        "latest_stage": {
+          "$ref": "#/$defs/ReviewStage",
+          "default": "draft"
         },
         "created_at": {
           "format": "date-time",
@@ -500,6 +781,39 @@
           "title": "Snapshots",
           "type": "array"
         },
+        "duration_ms": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Duration Ms",
+          "type": "integer"
+        },
+        "latest_master_asset_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Latest Master Asset Id"
+        },
+        "has_script": {
+          "default": false,
+          "title": "Has Script",
+          "type": "boolean"
+        },
+        "has_canvas": {
+          "default": false,
+          "title": "Has Canvas",
+          "type": "boolean"
+        },
+        "has_timeline": {
+          "default": false,
+          "title": "Has Timeline",
+          "type": "boolean"
+        },
         "created_at": {
           "format": "date-time",
           "title": "Created At",
@@ -517,6 +831,182 @@
         "title"
       ],
       "title": "Episode",
+      "type": "object"
+    },
+    "SystemPromptTemplate": {
+      "properties": {
+        "prompt_key": {
+          "title": "Prompt Key",
+          "type": "string"
+        },
+        "title": {
+          "title": "Title",
+          "type": "string"
+        },
+        "category": {
+          "enum": [
+            "script_segment",
+            "director_prompt",
+            "canvas_director",
+            "radio_rewrite",
+            "music_qa"
+          ],
+          "title": "Category",
+          "type": "string"
+        },
+        "description": {
+          "default": "",
+          "title": "Description",
+          "type": "string"
+        },
+        "content": {
+          "title": "Content",
+          "type": "string"
+        },
+        "default_content": {
+          "title": "Default Content",
+          "type": "string"
+        },
+        "variables": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Variables",
+          "type": "array"
+        },
+        "is_customized": {
+          "default": false,
+          "title": "Is Customized",
+          "type": "boolean"
+        },
+        "updated_at": {
+          "format": "date-time",
+          "title": "Updated At",
+          "type": "string"
+        }
+      },
+      "required": [
+        "prompt_key",
+        "title",
+        "category",
+        "content",
+        "default_content"
+      ],
+      "title": "SystemPromptTemplate",
+      "type": "object"
+    },
+    "CreationSkill": {
+      "properties": {
+        "skill_id": {
+          "title": "Skill Id",
+          "type": "string"
+        },
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "slug": {
+          "title": "Slug",
+          "type": "string"
+        },
+        "category": {
+          "default": "seed_audio",
+          "enum": [
+            "seed_audio",
+            "radio_program",
+            "script",
+            "music",
+            "general"
+          ],
+          "title": "Category",
+          "type": "string"
+        },
+        "program_formats": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Program Formats",
+          "type": "array"
+        },
+        "description": {
+          "default": "",
+          "title": "Description",
+          "type": "string"
+        },
+        "content_md": {
+          "title": "Content Md",
+          "type": "string"
+        },
+        "tags": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Tags",
+          "type": "array"
+        },
+        "is_builtin": {
+          "default": false,
+          "title": "Is Builtin",
+          "type": "boolean"
+        },
+        "updated_at": {
+          "format": "date-time",
+          "title": "Updated At",
+          "type": "string"
+        }
+      },
+      "required": [
+        "skill_id",
+        "name",
+        "slug",
+        "content_md"
+      ],
+      "title": "CreationSkill",
+      "type": "object"
+    },
+    "QuickPromptTemplate": {
+      "properties": {
+        "template_id": {
+          "title": "Template Id",
+          "type": "string"
+        },
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "category": {
+          "title": "Category",
+          "type": "string"
+        },
+        "description": {
+          "default": "",
+          "title": "Description",
+          "type": "string"
+        },
+        "template_text": {
+          "title": "Template Text",
+          "type": "string"
+        },
+        "variables": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Variables",
+          "type": "array"
+        },
+        "is_builtin": {
+          "default": true,
+          "title": "Is Builtin",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "template_id",
+        "name",
+        "category",
+        "template_text"
+      ],
+      "title": "QuickPromptTemplate",
       "type": "object"
     },
     "MediaAsset": {
@@ -1072,6 +1562,11 @@
               "title": "Text",
               "type": "string"
             },
+            "prompt_directive": {
+              "default": "",
+              "title": "Prompt Directive",
+              "type": "string"
+            },
             "pinyin_overrides": {
               "items": {
                 "$ref": "#/$defs/PinyinOverride"
@@ -1176,6 +1671,154 @@
               "default": "",
               "title": "Description",
               "type": "string"
+            },
+            "production_mode": {
+              "default": "per_line",
+              "enum": [
+                "per_line",
+                "seed_audio_omni"
+              ],
+              "title": "Production Mode",
+              "type": "string"
+            },
+            "scene_kind": {
+              "default": "dialogue",
+              "enum": [
+                "dialogue",
+                "audio_slot"
+              ],
+              "title": "Scene Kind",
+              "type": "string"
+            },
+            "slot_role": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "song",
+                    "jingle",
+                    "field_recording",
+                    "hotline_clip",
+                    "bed_music"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Slot Role"
+            },
+            "slot_media_asset_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Slot Media Asset Id"
+            },
+            "slot_media_name": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Slot Media Name"
+            },
+            "slot_duration_ms": {
+              "anyOf": [
+                {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Slot Duration Ms"
+            },
+            "slot_track_type": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "bgm",
+                    "sfx_anchored",
+                    "dialogue_main"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Slot Track Type"
+            },
+            "slot_gain_db": {
+              "default": 0.0,
+              "title": "Slot Gain Db",
+              "type": "number"
+            },
+            "slot_auto_ducking": {
+              "default": false,
+              "title": "Slot Auto Ducking",
+              "type": "boolean"
+            },
+            "director_prompt": {
+              "default": "",
+              "title": "Director Prompt",
+              "type": "string"
+            },
+            "is_dirty": {
+              "default": false,
+              "title": "Is Dirty",
+              "type": "boolean"
+            },
+            "attached_skill_ids": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Attached Skill Ids",
+              "type": "array"
+            },
+            "omni_params": {
+              "additionalProperties": true,
+              "title": "Omni Params",
+              "type": "object"
+            },
+            "target_duration_s": {
+              "anyOf": [
+                {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Target Duration S"
+            },
+            "segment_type": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Segment Type"
             },
             "room_tone_asset_id": {
               "anyOf": [
@@ -1354,6 +1997,32 @@
               "additionalProperties": true,
               "title": "Data",
               "type": "object"
+            },
+            "parent_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Parent Id"
+            },
+            "generated_by": {
+              "default": "human",
+              "enum": [
+                "ai_agent",
+                "human"
+              ],
+              "title": "Generated By",
+              "type": "string"
+            },
+            "locked": {
+              "default": false,
+              "title": "Locked",
+              "type": "boolean"
             }
           },
           "required": [
@@ -1367,6 +2036,7 @@
         "CanvasNodeType": {
           "enum": [
             "script_node",
+            "scene_group_node",
             "character_voice_node",
             "take_compare_node",
             "audio_fx_node",
@@ -1458,6 +2128,18 @@
               "title": "Media Asset Id",
               "type": "string"
             },
+            "display_label": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Display Label"
+            },
             "linked_line_id": {
               "anyOf": [
                 {
@@ -1491,6 +2173,20 @@
               "title": "Gain Db",
               "type": "number"
             },
+            "pan": {
+              "default": 0.0,
+              "maximum": 1.0,
+              "minimum": -1.0,
+              "title": "Pan",
+              "type": "number"
+            },
+            "playback_rate": {
+              "default": 1.0,
+              "maximum": 2.0,
+              "minimum": 0.5,
+              "title": "Playback Rate",
+              "type": "number"
+            },
             "fade_in_ms": {
               "default": 10,
               "minimum": 0,
@@ -1503,11 +2199,38 @@
               "title": "Fade Out Ms",
               "type": "integer"
             },
+            "fade_in_curve": {
+              "default": "s_curve",
+              "enum": [
+                "linear",
+                "s_curve",
+                "exponential"
+              ],
+              "title": "Fade In Curve",
+              "type": "string"
+            },
+            "fade_out_curve": {
+              "default": "s_curve",
+              "enum": [
+                "linear",
+                "s_curve",
+                "exponential"
+              ],
+              "title": "Fade Out Curve",
+              "type": "string"
+            },
             "volume_envelope": {
               "items": {
                 "$ref": "#/$defs/VolumeEnvelopePoint"
               },
               "title": "Volume Envelope",
+              "type": "array"
+            },
+            "pan_envelope": {
+              "items": {
+                "$ref": "#/$defs/PanEnvelopePoint"
+              },
+              "title": "Pan Envelope",
               "type": "array"
             },
             "effect_chain": {
@@ -1516,6 +2239,42 @@
               },
               "title": "Effect Chain",
               "type": "array"
+            },
+            "anchor_clip_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Anchor Clip Id"
+            },
+            "source_node_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Source Node Id"
+            },
+            "group_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Group Id"
             }
           },
           "required": [
@@ -1656,6 +2415,27 @@
           "title": "LoudnessPreset",
           "type": "string"
         },
+        "PanEnvelopePoint": {
+          "properties": {
+            "offset_ms": {
+              "minimum": 0,
+              "title": "Offset Ms",
+              "type": "integer"
+            },
+            "pan": {
+              "maximum": 1.0,
+              "minimum": -1.0,
+              "title": "Pan",
+              "type": "number"
+            }
+          },
+          "required": [
+            "offset_ms",
+            "pan"
+          ],
+          "title": "PanEnvelopePoint",
+          "type": "object"
+        },
         "TimelineTrack": {
           "properties": {
             "track_id": {
@@ -1683,6 +2463,18 @@
               "default": 0.0,
               "title": "Gain Db",
               "type": "number"
+            },
+            "pan": {
+              "default": 0.0,
+              "maximum": 1.0,
+              "minimum": -1.0,
+              "title": "Pan",
+              "type": "number"
+            },
+            "collapsed": {
+              "default": false,
+              "title": "Collapsed",
+              "type": "boolean"
             },
             "auto_ducking": {
               "anyOf": [

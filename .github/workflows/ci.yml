@@ -1,0 +1,46 @@
+name: VoxStudio CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  backend-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ffmpeg & libsndfile
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg libsndfile1
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+      - name: Sync Python workspace
+        run: uv sync --all-packages --frozen
+      - name: Run pytest suite
+        run: .venv/bin/pytest -v
+
+  frontend-and-contracts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - name: Install JS workspace deps
+        run: npm ci --no-audit --no-fund
+      - name: Check contracts TypeScript types
+        run: ./node_modules/.bin/tsc -p packages/contracts/ts/tsconfig.json --noEmit
+      - name: Run contract sync tests
+        run: npm run test:contracts
+      - name: Check web TypeScript types
+        run: ./node_modules/.bin/tsc -p apps/web/tsconfig.json --noEmit
+      - name: Run Vitest unit tests
+        working-directory: apps/web
+        run: ../../node_modules/.bin/vitest run
+      - name: Build Next.js production bundle
+        working-directory: apps/web
+        run: ../../node_modules/.bin/next build

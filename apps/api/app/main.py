@@ -4,24 +4,33 @@ import asyncio
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy import select
 
 from .core.config import Settings, get_settings
 from .core.database import build_async_engine, build_session_factory, init_db
+from .core.security import get_optional_user, hash_password
+from .models.tables import UserRow
 from .plugins.limiter import BaseConcurrencyLimiter, InMemoryConcurrencyLimiter, ValkeyConcurrencyLimiter
 from .plugins.pipeline import PluginPipelineService
 from .plugins.registry import PluginRegistryService
 from .routers.agents import router as agents_router
+from .routers.auth import router as auth_router
 from .routers.health import router as health_router
+from .routers.jobs import router as jobs_router
 from .routers.media import router as media_router
 from .routers.plugins import router as plugins_router
 from .routers.projects import router as projects_router
+from .routers.prompts import router as prompts_router
 from .routers.render import router as render_router
 from .routers.review import router as review_router
 from .routers.script import router as script_router
 from .routers.workspace import router as workspace_router
+from .services.jobs import AsyncJobService
+from .services.prompt_registry import seed_builtin_prompts_and_skills
 from .services.storage import InMemoryStorageService, RustFSStorageService, StorageBackend
 
 logger = logging.getLogger(__name__)
@@ -38,6 +47,28 @@ async def _ensure_bucket_with_retry(store: StorageBackend, attempts: int = 10, d
             if attempt < attempts:
                 await asyncio.sleep(delay_s)
     logger.warning("Failed to ensure storage bucket after %d attempts: %s", attempts, last_exc)
+
+
+async def _seed_default_admin(session_factory, settings: Settings) -> None:
+    async with session_factory() as session:
+        existing = (
+            await session.execute(
+                select(UserRow).where(UserRow.username == settings.default_admin_username.lower())
+            )
+        ).scalars().first()
+        if existing is None:
+            session.add(
+                UserRow(
+                    user_id="usr-admin-seed",
+                    username=settings.default_admin_username.lower(),
+                    display_name="系统管理员",
+                    role="admin",
+                    password_hash=hash_password(settings.default_admin_password),
+                    is_active=True,
+                    created_at=datetime.now(UTC),
+                )
+            )
+            await session.commit()
 
 
 def _create_storage(settings: Settings) -> StorageBackend:
@@ -71,8 +102,18 @@ def create_app(
         session_factory = build_session_factory(engine)
         store = storage or _create_storage(cfg)
         lim = limiter or _create_limiter(cfg)
-        registry = PluginRegistryService(limiter=lim)
-        pipeline = PluginPipelineService(registry=registry, storage=store)
+        registry = PluginRegistryService(
+            limiter=lim,
+            secret_key=cfg.plugin_secret_key,
+            allow_private_urls=cfg.allow_private_plugin_urls,
+            ssrf_allowed_hosts=cfg.ssrf_allowlist(),
+        )
+        pipeline = PluginPipelineService(
+            registry=registry,
+            storage=store,
+            allow_private_urls=cfg.allow_private_plugin_urls,
+            ssrf_allowed_hosts=cfg.ssrf_allowlist(),
+        )
 
         app.state.settings = cfg
         app.state.engine = engine
@@ -82,12 +123,17 @@ def create_app(
         app.state.plugin_registry = registry
         app.state.pipeline = pipeline
         app.state.plugin_pipeline = pipeline
+        app.state.job_service = AsyncJobService(app.state)
 
         await init_db(engine)
         await _ensure_bucket_with_retry(store)
+        await _seed_default_admin(session_factory, cfg)
         if cfg.enable_builtin_mocks:
             async with session_factory() as session:
                 await registry.seed_builtin_mocks(session)
+        async with session_factory() as session:
+            await registry.seed_builtin_presets(session)
+            await seed_builtin_prompts_and_skills(session)
         try:
             yield
         finally:
@@ -96,7 +142,7 @@ def create_app(
 
     app = FastAPI(
         title="VoxStudio API",
-        version="0.1.0",
+        version="1.0.0",
         description="Plugin-first broadcast audio creation platform core API",
         lifespan=lifespan,
     )
@@ -108,15 +154,19 @@ def create_app(
         allow_methods=["*"],
         allow_headers=["*"],
     )
+    auth_deps = [Depends(get_optional_user)]
     app.include_router(health_router)
-    app.include_router(plugins_router)
-    app.include_router(projects_router)
-    app.include_router(script_router)
-    app.include_router(media_router)
-    app.include_router(render_router)
-    app.include_router(workspace_router)
-    app.include_router(review_router)
-    app.include_router(agents_router)
+    app.include_router(auth_router)
+    app.include_router(jobs_router, dependencies=auth_deps)
+    app.include_router(plugins_router, dependencies=auth_deps)
+    app.include_router(prompts_router, dependencies=auth_deps)
+    app.include_router(projects_router, dependencies=auth_deps)
+    app.include_router(script_router, dependencies=auth_deps)
+    app.include_router(media_router, dependencies=auth_deps)
+    app.include_router(render_router, dependencies=auth_deps)
+    app.include_router(workspace_router, dependencies=auth_deps)
+    app.include_router(review_router, dependencies=auth_deps)
+    app.include_router(agents_router, dependencies=auth_deps)
     return app
 
 

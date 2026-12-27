@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -57,6 +57,7 @@ class ScriptLine(BaseModel):
     line_id: str
     character_id: str
     text: str
+    prompt_directive: str = ""
     pinyin_overrides: list[PinyinOverride] = Field(default_factory=list)
     emotion_tag: str = "neutral"
     speed_factor: float = Field(default=1.0, gt=0.0, le=3.0)
@@ -72,6 +73,21 @@ class ScriptScene(BaseModel):
     scene_id: str
     title: str
     description: str = ""
+    production_mode: Literal["per_line", "seed_audio_omni"] = "per_line"
+    scene_kind: Literal["dialogue", "audio_slot"] = "dialogue"
+    slot_role: Literal["song", "jingle", "field_recording", "hotline_clip", "bed_music"] | None = None
+    slot_media_asset_id: str | None = None
+    slot_media_name: str | None = None
+    slot_duration_ms: int | None = Field(default=None, ge=0)
+    slot_track_type: Literal["bgm", "sfx_anchored", "dialogue_main"] | None = None
+    slot_gain_db: float = 0.0
+    slot_auto_ducking: bool = False
+    director_prompt: str = ""
+    is_dirty: bool = False
+    attached_skill_ids: list[str] = Field(default_factory=list)
+    omni_params: dict[str, Any] = Field(default_factory=dict)
+    target_duration_s: int | None = Field(default=None, ge=0)
+    segment_type: str | None = None
     room_tone_asset_id: str | None = None
     lines: list[ScriptLine] = Field(default_factory=list)
 

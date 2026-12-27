@@ -8,6 +8,7 @@ CONTRACT_VERSION = "0.1.0"
 class ProjectMode(StrEnum):
     AUDIOBOOK = "audiobook"
     RADIO_DRAMA = "radio_drama"
+    RADIO_PROGRAM = "radio_program"
     VIDEO_DUBBING = "video_dubbing"
 
 
@@ -81,6 +82,7 @@ class TrackType(StrEnum):
 
 class CanvasNodeType(StrEnum):
     SCRIPT_NODE = "script_node"
+    SCENE_GROUP_NODE = "scene_group_node"
     CHARACTER_VOICE_NODE = "character_voice_node"
     TAKE_COMPARE_NODE = "take_compare_node"
     AUDIO_FX_NODE = "audio_fx_node"

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -23,6 +23,9 @@ class CanvasNode(BaseModel):
     type: CanvasNodeType
     position: XYPosition
     data: dict[str, Any] = Field(default_factory=dict)
+    parent_id: str | None = None
+    generated_by: Literal["ai_agent", "human"] = "human"
+    locked: bool = False
 
 
 class CanvasEdge(BaseModel):

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import random
 import time
+from collections.abc import Iterable
 from datetime import UTC, datetime
 from typing import Any
 
@@ -22,6 +23,11 @@ from vox_contracts import (
     TTSRequest,
 )
 from vox_plugin_sdk import (
+    MINIMAX_LLM_DEFAULT_ENDPOINT,
+    MINIMAX_LLM_DEFAULT_MODEL,
+    MINIMAX_TTS_DEFAULT_ENDPOINT,
+    MINIMAX_TTS_DEFAULT_MODEL,
+    MINIMAX_TTS_DEFAULT_VOICE,
     ASRQAPlugin,
     AudioFXPlugin,
     AudioProcessPlugin,
@@ -34,6 +40,8 @@ from vox_plugin_sdk import (
     HttpTTSPlugin,
     LLMPlugin,
     MediaSearchPlugin,
+    MiniMaxLLMPlugin,
+    MiniMaxTTSPlugin,
     MockASRQAPlugin,
     MockAudioFXPlugin,
     MockAudioProcessPlugin,
@@ -43,6 +51,7 @@ from vox_plugin_sdk import (
     TTSPlugin,
 )
 
+from ..core.security import decrypt_secret, encrypt_secret, validate_external_url
 from ..models.tables import PluginConfigRow, PluginUsageLogRow
 from .limiter import BaseConcurrencyLimiter
 
@@ -59,13 +68,95 @@ class PluginCapabilityMismatchError(ValueError):
     pass
 
 
-_MOCK_CATALOG: list[tuple[str, str, PluginCapability]] = [
-    ("mock-tts", "Built-in Mock TTS", PluginCapability.TTS),
-    ("mock-audio-process", "Built-in Mock Audio Process", PluginCapability.AUDIO_PROCESS),
-    ("mock-asr-qa", "Built-in Mock ASR QA", PluginCapability.ASR_QA),
-    ("mock-llm", "Built-in Mock LLM", PluginCapability.LLM),
-    ("mock-media-search", "Built-in Mock Media Search", PluginCapability.MEDIA_SEARCH),
-    ("mock-audio-fx", "Built-in Mock AudioFX", PluginCapability.AUDIO_FX),
+_MOCK_CATALOG: list[tuple[str, str, PluginCapability, dict[str, float]]] = [
+    ("mock-tts", "Built-in Mock TTS", PluginCapability.TTS, {"per_1k_chars_usd": 0.002, "per_audio_second_usd": 0.0005}),
+    ("mock-audio-process", "Built-in Mock Audio Process", PluginCapability.AUDIO_PROCESS, {"per_call_usd": 0.0005}),
+    ("mock-asr-qa", "Built-in Mock ASR QA", PluginCapability.ASR_QA, {"per_call_usd": 0.0003}),
+    ("mock-llm", "Built-in Mock LLM", PluginCapability.LLM, {"per_1k_chars_usd": 0.001, "per_call_usd": 0.0001}),
+    ("mock-media-search", "Built-in Mock Media Search", PluginCapability.MEDIA_SEARCH, {"per_call_usd": 0.0001}),
+    ("mock-audio-fx", "Built-in Mock AudioFX", PluginCapability.AUDIO_FX, {"per_audio_second_usd": 0.0004}),
+]
+
+_BUILTIN_PROVIDER_PRESETS: list[dict[str, Any]] = [
+    {
+        "plugin_id": "minimax-llm",
+        "name": "MiniMax M Plan LLM",
+        "capability": PluginCapability.LLM,
+        "endpoint_url": MINIMAX_LLM_DEFAULT_ENDPOINT,
+        "max_concurrency": 4,
+        "routing_weight": 200,
+        "timeout_s": 90.0,
+        "extra_config": {
+            "builtin_preset": True,
+            "provider_group": "minimax",
+            "adapter": "minimax_llm",
+            "model": MINIMAX_LLM_DEFAULT_MODEL,
+            "reasoning_effort": "low",
+            "pricing": {"per_1k_chars_usd": 0.0003, "per_call_usd": 0.0},
+        },
+    },
+    {
+        "plugin_id": "minimax-tts",
+        "name": "MiniMax M Plan TTS",
+        "capability": PluginCapability.TTS,
+        "endpoint_url": MINIMAX_TTS_DEFAULT_ENDPOINT,
+        "max_concurrency": 4,
+        "routing_weight": 200,
+        "timeout_s": 90.0,
+        "extra_config": {
+            "builtin_preset": True,
+            "provider_group": "minimax",
+            "adapter": "minimax_tts",
+            "model": MINIMAX_TTS_DEFAULT_MODEL,
+            "default_voice_id": MINIMAX_TTS_DEFAULT_VOICE,
+            "audio_format": "wav",
+            "sample_rate": 44100,
+            "language_boost": "Chinese",
+            "default_vol": 1.0,
+            "default_pitch": 0,
+            "pricing": {"per_1k_chars_usd": 0.035, "per_call_usd": 0.0},
+        },
+    },
+    {
+        "plugin_id": "jimeng-seed-audio",
+        "name": "即梦 Seed Audio 1.5",
+        "capability": PluginCapability.TTS,
+        "endpoint_url": "http://host.docker.internal:9105",
+        "max_concurrency": 2,
+        "routing_weight": 220,
+        "timeout_s": 360.0,
+        "extra_config": {
+            "builtin_preset": True,
+            "provider_group": "jimeng",
+            "adapter": "jimeng_cli",
+            "model": "seed_audio_v1_5",
+            "default_scenario": "omni-dubbing",
+            "supports_omni_scene": True,
+            "max_ref_audios": 6,
+            "supports_video_ref": True,
+            "max_credits_tts": 50,
+            "pricing": {"per_call_usd": 0.0},
+        },
+    },
+    {
+        "plugin_id": "jimeng-seed-music",
+        "name": "即梦 SeedMusic 1.0 Preview",
+        "capability": PluginCapability.MEDIA_SEARCH,
+        "endpoint_url": "http://host.docker.internal:9105",
+        "max_concurrency": 2,
+        "routing_weight": 180,
+        "timeout_s": 360.0,
+        "extra_config": {
+            "builtin_preset": True,
+            "provider_group": "jimeng",
+            "adapter": "jimeng_cli",
+            "model": "seed_music_1.0",
+            "duration_min_s": 30,
+            "duration_max_s": 360,
+            "max_credits_music": 100,
+            "pricing": {"per_call_usd": 0.0},
+        },
+    },
 ]
 
 _MOCK_FACTORIES: dict[PluginCapability, type[BasePlugin]] = {
@@ -85,6 +176,37 @@ _HTTP_FACTORIES: dict[PluginCapability, type[BasePlugin]] = {
     PluginCapability.MEDIA_SEARCH: HttpMediaSearchPlugin,
     PluginCapability.AUDIO_FX: HttpAudioFXPlugin,
 }
+
+
+def _count_request_chars(capability: PluginCapability, payload: dict[str, Any]) -> int:
+    if capability == PluginCapability.TTS:
+        return len(str(payload.get("text") or ""))
+    if capability == PluginCapability.LLM:
+        msgs = payload.get("messages") or []
+        return sum(len(str(m.get("content") or "")) for m in msgs if isinstance(m, dict))
+    if capability == PluginCapability.ASR_QA:
+        return len(str(payload.get("expected_text") or ""))
+    return 0
+
+
+def estimate_call_cost_usd(
+    row: PluginConfigRow,
+    capability: PluginCapability,
+    payload: dict[str, Any],
+    audio_duration_ms: int,
+) -> float:
+    extra = row.extra_config_json or {}
+    pricing = extra.get("pricing")
+    if not isinstance(pricing, dict):
+        return 0.0
+    cost = float(pricing.get("per_call_usd", 0.0) or 0.0)
+    per_1k = float(pricing.get("per_1k_chars_usd", 0.0) or 0.0)
+    if per_1k > 0:
+        cost += (_count_request_chars(capability, payload) / 1000.0) * per_1k
+    per_sec = float(pricing.get("per_audio_second_usd", 0.0) or 0.0)
+    if per_sec > 0 and audio_duration_ms > 0:
+        cost += (audio_duration_ms / 1000.0) * per_sec
+    return round(max(0.0, cost), 6)
 
 
 def row_to_dto(row: PluginConfigRow) -> PluginConfig:
@@ -107,13 +229,32 @@ def row_to_dto(row: PluginConfigRow) -> PluginConfig:
 
 
 class PluginRegistryService:
-    def __init__(self, limiter: BaseConcurrencyLimiter) -> None:
+    def __init__(
+        self,
+        limiter: BaseConcurrencyLimiter,
+        *,
+        secret_key: str = "dev-change-me-in-production",
+        allow_private_urls: bool = False,
+        ssrf_allowed_hosts: Iterable[str] = (),
+    ) -> None:
         self.limiter = limiter
+        self.secret_key = secret_key
+        self.allow_private_urls = allow_private_urls
+        self.ssrf_allowed_hosts = tuple(ssrf_allowed_hosts)
+
+    def _validate_endpoint(self, url: str | None) -> str | None:
+        if not url:
+            return url
+        return validate_external_url(
+            url,
+            allow_private=self.allow_private_urls,
+            allowed_hosts=self.ssrf_allowed_hosts,
+        )
 
     async def seed_builtin_mocks(self, session: AsyncSession) -> None:
         now = datetime.now(UTC)
         changed = False
-        for plugin_id, name, capability in _MOCK_CATALOG:
+        for plugin_id, name, capability, default_pricing in _MOCK_CATALOG:
             existing = await session.get(PluginConfigRow, plugin_id)
             if existing is None:
                 session.add(
@@ -129,7 +270,42 @@ class PluginRegistryService:
                         routing_weight=100,
                         timeout_s=30.0,
                         enabled=True,
-                        extra_config_json={"builtin": True},
+                        extra_config_json={"builtin": True, "pricing": default_pricing},
+                        created_at=now,
+                        updated_at=now,
+                    )
+                )
+                changed = True
+            elif "pricing" not in (existing.extra_config_json or {}):
+                extra = dict(existing.extra_config_json or {})
+                extra["pricing"] = default_pricing
+                existing.extra_config_json = extra
+                session.add(existing)
+                changed = True
+        if changed:
+            await session.commit()
+
+    async def seed_builtin_presets(self, session: AsyncSession) -> None:
+        """Seed preconfigured external provider presets (disabled until user supplies API key)."""
+        now = datetime.now(UTC)
+        changed = False
+        for spec in _BUILTIN_PROVIDER_PRESETS:
+            existing = await session.get(PluginConfigRow, spec["plugin_id"])
+            if existing is None:
+                session.add(
+                    PluginConfigRow(
+                        plugin_id=spec["plugin_id"],
+                        name=spec["name"],
+                        capability=spec["capability"].value,
+                        provider_type=PluginProviderType.HTTP.value,
+                        endpoint_url=spec["endpoint_url"],
+                        api_key=None,
+                        auth_header="Authorization",
+                        max_concurrency=int(spec["max_concurrency"]),
+                        routing_weight=int(spec["routing_weight"]),
+                        timeout_s=float(spec["timeout_s"]),
+                        enabled=False,
+                        extra_config_json=dict(spec["extra_config"]),
                         created_at=now,
                         updated_at=now,
                     )
@@ -168,14 +344,19 @@ class PluginRegistryService:
             raise PluginConflictError(f"Plugin '{payload.plugin_id}' already exists")
         if payload.provider_type == PluginProviderType.HTTP and not payload.endpoint_url:
             raise ValueError("HTTP plugin requires endpoint_url")
+        safe_endpoint = (
+            self._validate_endpoint(payload.endpoint_url)
+            if payload.provider_type == PluginProviderType.HTTP
+            else payload.endpoint_url
+        )
         now = datetime.now(UTC)
         row = PluginConfigRow(
             plugin_id=payload.plugin_id,
             name=payload.name,
             capability=payload.capability.value,
             provider_type=payload.provider_type.value,
-            endpoint_url=payload.endpoint_url,
-            api_key=payload.api_key,
+            endpoint_url=safe_endpoint,
+            api_key=encrypt_secret(payload.api_key, self.secret_key),
             auth_header=payload.auth_header,
             max_concurrency=payload.max_concurrency,
             routing_weight=payload.routing_weight,
@@ -200,6 +381,10 @@ class PluginRegistryService:
         updates = payload.model_dump(exclude_unset=True)
         if "extra_config" in updates and updates["extra_config"] is not None:
             row.extra_config_json = dict(updates.pop("extra_config"))
+        if "endpoint_url" in updates and updates["endpoint_url"] is not None:
+            updates["endpoint_url"] = self._validate_endpoint(updates["endpoint_url"])
+        if "api_key" in updates:
+            updates["api_key"] = encrypt_secret(updates["api_key"], self.secret_key)
         for field_name, value in updates.items():
             setattr(row, field_name, value)
         row.updated_at = datetime.now(UTC)
@@ -212,6 +397,9 @@ class PluginRegistryService:
         row = await self.get_plugin_row(session, plugin_id)
         await session.delete(row)
         await session.commit()
+
+    def decrypt_api_key(self, row: PluginConfigRow) -> str | None:
+        return decrypt_secret(row.api_key, self.secret_key)
 
     async def resolve_plugin_row(
         self,
@@ -249,16 +437,37 @@ class PluginRegistryService:
         if provider == PluginProviderType.HTTP:
             if not row.endpoint_url:
                 raise ValueError(f"HTTP plugin '{row.plugin_id}' missing endpoint_url")
+            safe_url = self._validate_endpoint(row.endpoint_url)
+            extra = dict(row.extra_config_json or {})
+            adapter = str(extra.get("adapter") or "").strip().lower()
+            if cap == PluginCapability.LLM and adapter == "minimax_llm":
+                return MiniMaxLLMPlugin(
+                    plugin_id=row.plugin_id,
+                    endpoint_url=safe_url or row.endpoint_url,
+                    api_key=self.decrypt_api_key(row),
+                    auth_header=row.auth_header,
+                    timeout_s=row.timeout_s,
+                    config=extra,
+                )
+            if cap == PluginCapability.TTS and adapter == "minimax_tts":
+                return MiniMaxTTSPlugin(
+                    plugin_id=row.plugin_id,
+                    endpoint_url=safe_url or row.endpoint_url,
+                    api_key=self.decrypt_api_key(row),
+                    auth_header=row.auth_header,
+                    timeout_s=row.timeout_s,
+                    config=extra,
+                )
             http_cls = _HTTP_FACTORIES[cap]
             return http_cls(
                 plugin_id=row.plugin_id,
-                endpoint_url=row.endpoint_url,
-                api_key=row.api_key,
+                endpoint_url=safe_url or row.endpoint_url,
+                api_key=self.decrypt_api_key(row),
                 auth_header=row.auth_header,
                 timeout_s=row.timeout_s,
-                config=dict(row.extra_config_json or {}),
+                config=extra,
             )
-        raise ValueError(f"Unsupported provider_type '{provider.value}' in Phase 0")
+        raise ValueError(f"Unsupported provider_type '{provider.value}'")
 
     async def check_plugin_health(self, session: AsyncSession, plugin_id: str) -> dict[str, Any]:
         row = await self.get_plugin_row(session, plugin_id)
@@ -331,6 +540,7 @@ class PluginRegistryService:
         finally:
             await plugin.close()
             latency_ms = int(round((time.perf_counter() - started) * 1000))
+            cost_usd = estimate_call_cost_usd(row, capability, payload, audio_duration_ms)
             session.add(
                 PluginUsageLogRow(
                     plugin_id=row.plugin_id,
@@ -339,7 +549,7 @@ class PluginRegistryService:
                     status=status,
                     latency_ms=latency_ms,
                     audio_duration_ms=audio_duration_ms,
-                    estimated_cost_usd=0.0,
+                    estimated_cost_usd=cost_usd,
                     error_message=error_message,
                     created_at=datetime.now(UTC),
                 )

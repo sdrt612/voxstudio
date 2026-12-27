@@ -4,11 +4,13 @@ import functools
 import io
 import math
 import multiprocessing
+import subprocess
 import tempfile
 from pathlib import Path
 
 import numpy as np
 import soundfile as sf
+from scipy import signal
 from pedalboard import (
     Chorus,
     Compressor,
@@ -28,6 +30,7 @@ from vox_contracts import (
     EffectChainNode,
     EffectTier,
     LoudnessPreset,
+    PanEnvelopePoint,
     VolumeEnvelopePoint,
 )
 
@@ -55,6 +58,16 @@ def _snap_zero_crossing_end(mono: np.ndarray, window: int) -> int:
     return n - 1
 
 
+def _fade_ramp(span: int, curve: str, is_out: bool) -> np.ndarray:
+    t = np.linspace(0.0, 1.0, max(2, span), dtype=np.float32)
+    if curve == "linear":
+        return (1.0 - t) if is_out else t
+    if curve == "exponential":
+        return ((1.0 - t) ** 2.2) if is_out else (t ** 2.2)
+    # Default raised-cosine S-curve
+    return (0.5 * (1.0 + np.cos(np.pi * t))) if is_out else (0.5 * (1.0 - np.cos(np.pi * t)))
+
+
 def apply_zero_crossing_fades(
     audio: np.ndarray,
     sample_rate: int,
@@ -62,8 +75,10 @@ def apply_zero_crossing_fades(
     fade_out_ms: int = 10,
     min_splice_ms: int = 5,
     enforce_min: bool = True,
+    fade_in_curve: str = "s_curve",
+    fade_out_curve: str = "s_curve",
 ) -> np.ndarray:
-    """Apply zero-crossing-aligned raised-cosine micro fade-in and fade-out to prevent splice clicks."""
+    """Apply zero-crossing-aligned micro fade-in and fade-out with selectable curve shapes."""
     out = np.array(audio, dtype=np.float32, copy=True)
     if out.ndim == 1:
         out = out[:, None]
@@ -85,7 +100,7 @@ def apply_zero_crossing_fades(
                 out[:zc_start, :] = 0.0
             fade_end = min(n, zc_start + in_len)
             span = max(2, fade_end - zc_start)
-            ramp = 0.5 * (1.0 - np.cos(np.pi * np.linspace(0.0, 1.0, span, dtype=np.float32)))
+            ramp = _fade_ramp(span, fade_in_curve, is_out=False)
             out[zc_start:fade_end, :] *= ramp[:, None]
             out[0, :] = 0.0
 
@@ -97,7 +112,7 @@ def apply_zero_crossing_fades(
                 out[zc_end + 1 :, :] = 0.0
             fade_start = max(0, zc_end - out_len + 1)
             span = max(2, zc_end - fade_start + 1)
-            ramp = 0.5 * (1.0 + np.cos(np.pi * np.linspace(0.0, 1.0, span, dtype=np.float32)))
+            ramp = _fade_ramp(span, fade_out_curve, is_out=True)
             out[fade_start : zc_end + 1, :] *= ramp[:, None]
             out[-1, :] = 0.0
 
@@ -126,6 +141,120 @@ def apply_volume_envelope(
     gain_lin = np.power(10.0, gain_db / 20.0).astype(np.float32)
     out *= gain_lin[:, None]
     return out
+
+
+def apply_stereo_pan(
+    audio: np.ndarray,
+    sample_rate: int,
+    pan: float = 0.0,
+    pan_envelope: list[PanEnvelopePoint] | None = None,
+) -> np.ndarray:
+    """Apply W3C Web Audio equal-power stereo panning with optional automation envelope."""
+    arr = np.asarray(audio, dtype=np.float32)
+    if arr.ndim == 1:
+        arr = np.repeat(arr[:, None], 2, axis=1)
+    elif arr.shape[1] == 1:
+        arr = np.repeat(arr, 2, axis=1)
+    n = arr.shape[0]
+    if n == 0 or (abs(pan) < 1e-5 and not pan_envelope):
+        return arr
+
+    if pan_envelope:
+        sorted_pts = sorted(pan_envelope, key=lambda p: p.offset_ms)
+        xs = np.array([int(round(p.offset_ms * sample_rate / 1000.0)) for p in sorted_pts], dtype=np.float32)
+        ys = np.array([float(p.pan) for p in sorted_pts], dtype=np.float32)
+        sample_idx = np.arange(n, dtype=np.float32)
+        p = np.clip(float(pan) + np.interp(sample_idx, xs, ys), -1.0, 1.0).astype(np.float32)
+    else:
+        p = np.full(n, float(max(-1.0, min(1.0, pan))), dtype=np.float32)
+
+    left = arr[:, 0]
+    right = arr[:, 1]
+    out = np.empty_like(arr, dtype=np.float32)
+
+    neg = p <= 0.0
+    if np.any(neg):
+        x_neg = (p[neg] + 1.0) * (np.pi / 2.0)
+        g_l = np.cos(x_neg)
+        g_r = np.sin(x_neg)
+        out[neg, 0] = left[neg] + right[neg] * g_l
+        out[neg, 1] = right[neg] * g_r
+
+    pos = ~neg
+    if np.any(pos):
+        x_pos = p[pos] * (np.pi / 2.0)
+        g_l = np.cos(x_pos)
+        g_r = np.sin(x_pos)
+        out[pos, 0] = left[pos] * g_l
+        out[pos, 1] = right[pos] + left[pos] * g_r
+
+    return np.ascontiguousarray(out, dtype=np.float32)
+
+
+def _build_atempo_chain(rate: float) -> str:
+    r = max(0.25, min(4.0, float(rate)))
+    stages: list[float] = []
+    while r > 2.0:
+        stages.append(2.0)
+        r /= 2.0
+    while r < 0.5:
+        stages.append(0.5)
+        r /= 0.5
+    stages.append(r)
+    return ",".join(f"atempo={s:.6f}" for s in stages)
+
+
+def apply_rate_stretch(
+    audio: np.ndarray,
+    sample_rate: int,
+    playback_rate: float,
+) -> np.ndarray:
+    """Pitch-preserving time stretch via FFmpeg `atempo` (falls back to polyphase resample)."""
+    rate = float(max(0.5, min(2.0, playback_rate)))
+    arr = np.asarray(audio, dtype=np.float32)
+    if arr.shape[0] == 0 or abs(rate - 1.0) <= 1e-3:
+        return arr
+
+    if arr.ndim == 1:
+        arr = arr[:, None]
+    channels = arr.shape[1]
+    atempo_filter = _build_atempo_chain(rate)
+
+    try:
+        in_buf = io.BytesIO()
+        sf.write(in_buf, arr, sample_rate, format="WAV", subtype="FLOAT")
+        proc = subprocess.run(
+            [
+                "ffmpeg",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+                "pipe:0",
+                "-filter:a",
+                atempo_filter,
+                "-f",
+                "wav",
+                "-acodec",
+                "pcm_f32le",
+                "pipe:1",
+            ],
+            input=in_buf.getvalue(),
+            capture_output=True,
+            timeout=60,
+            check=True,
+        )
+        stretched, _ = sf.read(io.BytesIO(proc.stdout), dtype="float32", always_2d=True)
+        if stretched.shape[0] > 0:
+            if stretched.shape[1] != channels:
+                stretched = np.repeat(stretched[:, :1], channels, axis=1)
+            return np.ascontiguousarray(stretched, dtype=np.float32)
+    except Exception:
+        pass
+
+    target_len = max(1, int(round(arr.shape[0] / rate)))
+    resampled = signal.resample_poly(arr, up=target_len, down=max(1, arr.shape[0]), axis=0)
+    return np.ascontiguousarray(resampled, dtype=np.float32)
 
 
 _SCENE_IR_SPECS: dict[str, dict[str, float]] = {

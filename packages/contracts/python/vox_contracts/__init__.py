@@ -37,7 +37,21 @@ from .plugin import (
     TTSResponse,
     WebhookEnvelope,
 )
-from .project import Episode, PluginUsageRecord, Project, ProjectMember, VersionSnapshot
+from .project import (
+    BroadcastPackaging,
+    Episode,
+    PluginUsageRecord,
+    Project,
+    ProjectMember,
+    VersionSnapshot,
+)
+from .prompt import (
+    CreationSkill,
+    PromptCategory,
+    QuickPromptTemplate,
+    SkillCategory,
+    SystemPromptTemplate,
+)
 from .review import ReviewAnnotation
 from .script import (
     CharacterBible,
@@ -54,6 +68,8 @@ from .timeline import (
     AutoDuckingConfig,
     EffectChainNode,
     EffectParameterSpec,
+    FadeCurve,
+    PanEnvelopePoint,
     TimelineJSON,
     TimelineTrack,
     VolumeEnvelopePoint,
@@ -74,11 +90,17 @@ __all__ = [
     "CanvasNodeType",
     "ProjectRole",
     "AudioProcessOperation",
+    "BroadcastPackaging",
     "ProjectMember",
     "PluginUsageRecord",
     "VersionSnapshot",
     "Episode",
     "Project",
+    "PromptCategory",
+    "SkillCategory",
+    "SystemPromptTemplate",
+    "CreationSkill",
+    "QuickPromptTemplate",
     "VoiceRightsMetadata",
     "CopyrightMetadata",
     "PeaksData",
@@ -99,8 +121,10 @@ __all__ = [
     "EffectParameterSpec",
     "EffectChainNode",
     "VolumeEnvelopePoint",
+    "PanEnvelopePoint",
     "AutoDuckingConfig",
     "AudioClip",
+    "FadeCurve",
     "TimelineTrack",
     "TimelineJSON",
     "ReviewAnnotation",

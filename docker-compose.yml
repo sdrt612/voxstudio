@@ -55,15 +55,23 @@ services:
     container_name: voxstudio-api
     restart: unless-stopped
     env_file:
-      - .env.example
+      - path: .env
+        required: false
     environment:
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-voxstudio}:${POSTGRES_PASSWORD:-voxstudio_dev}@postgres:5432/${POSTGRES_DB:-voxstudio}
       VALKEY_URL: redis://valkey:6379/0
+      CELERY_BROKER_ENABLED: ${CELERY_BROKER_ENABLED:-true}
       RUSTFS_ENDPOINT_URL: http://rustfs:9000
       RUSTFS_ACCESS_KEY: ${RUSTFS_ACCESS_KEY:-rustfsadmin}
       RUSTFS_SECRET_KEY: ${RUSTFS_SECRET_KEY:-rustfsadmin}
       RUSTFS_BUCKET: ${RUSTFS_BUCKET:-voxstudio-media}
+      PLUGIN_SECRET_KEY: ${PLUGIN_SECRET_KEY:-dev-change-me-in-production}
+      REQUIRE_AUTH: ${REQUIRE_AUTH:-false}
+      ALLOW_PRIVATE_PLUGIN_URLS: ${ALLOW_PRIVATE_PLUGIN_URLS:-false}
+      SSRF_ALLOWED_HOSTS: ${SSRF_ALLOWED_HOSTS:-host.docker.internal}
       ENABLE_BUILTIN_MOCKS: ${ENABLE_BUILTIN_MOCKS:-true}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     ports:
       - "${API_PORT:-8000}:8000"
     depends_on:
@@ -87,13 +95,17 @@ services:
     container_name: voxstudio-media-worker
     restart: unless-stopped
     env_file:
-      - .env.example
+      - path: .env
+        required: false
     environment:
       VALKEY_URL: redis://valkey:6379/0
       RUSTFS_ENDPOINT_URL: http://rustfs:9000
       RUSTFS_ACCESS_KEY: ${RUSTFS_ACCESS_KEY:-rustfsadmin}
       RUSTFS_SECRET_KEY: ${RUSTFS_SECRET_KEY:-rustfsadmin}
       RUSTFS_BUCKET: ${RUSTFS_BUCKET:-voxstudio-media}
+      PLUGIN_SECRET_KEY: ${PLUGIN_SECRET_KEY:-dev-change-me-in-production}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     depends_on:
       valkey:
         condition: service_healthy

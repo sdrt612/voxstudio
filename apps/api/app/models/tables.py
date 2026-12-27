@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import Column, DateTime, ForeignKey, Index, Integer, String, Text
+from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Index, Integer, String, Text
 from sqlmodel import Field, SQLModel
 
 from ..core.database import JSONBType
@@ -20,6 +20,12 @@ class ProjectRow(SQLModel, table=True):
     title: str = Field(max_length=255)
     mode: str = Field(max_length=32, index=True)
     description: str = Field(default="", sa_column=Column(Text, nullable=False, server_default=""))
+    cover_s3_key: str | None = Field(default=None, max_length=512)
+    cover_preset: str | None = Field(default=None, max_length=64)
+    radio_config_json: dict[str, Any] | None = Field(
+        default=None,
+        sa_column=Column(JSONBType, nullable=True),
+    )
     members_json: list[dict[str, Any]] = Field(
         default_factory=list,
         sa_column=Column(JSONBType, nullable=False),
@@ -32,8 +38,6 @@ class ProjectRow(SQLModel, table=True):
         default_factory=_utc_now,
         sa_column=Column(DateTime(timezone=True), nullable=False),
     )
-
-
 class EpisodeRow(SQLModel, table=True):
     __tablename__ = "episodes"
     __table_args__ = (Index("ix_episodes_project_id", "project_id"),)
@@ -69,8 +73,6 @@ class EpisodeRow(SQLModel, table=True):
         default_factory=_utc_now,
         sa_column=Column(DateTime(timezone=True), nullable=False),
     )
-
-
 class EpisodeSnapshotRow(SQLModel, table=True):
     __tablename__ = "episode_snapshots"
     __table_args__ = (Index("ix_episode_snapshots_episode_id", "episode_id"),)
@@ -158,6 +160,10 @@ class MediaAssetRow(SQLModel, table=True):
         sa_column=Column(JSONBType, nullable=True),
     )
     embedding_model: str | None = Field(default=None, max_length=128)
+    embedding_json: list[float] | None = Field(
+        default=None,
+        sa_column=Column(JSONBType, nullable=True),
+    )
     created_at: datetime = Field(
         default_factory=_utc_now,
         sa_column=Column(DateTime(timezone=True), nullable=False),
@@ -191,8 +197,6 @@ class PluginConfigRow(SQLModel, table=True):
         default_factory=_utc_now,
         sa_column=Column(DateTime(timezone=True), nullable=False),
     )
-
-
 class EffectPresetRow(SQLModel, table=True):
     __tablename__ = "effect_presets"
 
@@ -293,8 +297,6 @@ class PluginJobRow(SQLModel, table=True):
         default_factory=_utc_now,
         sa_column=Column(DateTime(timezone=True), nullable=False),
     )
-
-
 class RenderJobRow(SQLModel, table=True):
     __tablename__ = "render_jobs"
     __table_args__ = (Index("ix_render_jobs_episode_id", "episode_id"),)
@@ -313,6 +315,146 @@ class RenderJobRow(SQLModel, table=True):
     created_at: datetime = Field(
         default_factory=_utc_now,
         sa_column=Column(DateTime(timezone=True), nullable=False),
+    )
+    updated_at: datetime = Field(
+        default_factory=_utc_now,
+        sa_column=Column(DateTime(timezone=True), nullable=False),
+    )
+class UserRow(SQLModel, table=True):
+    __tablename__ = "users"
+    __table_args__ = (Index("ix_users_username", "username", unique=True),)
+
+    user_id: str = Field(primary_key=True, max_length=128)
+    username: str = Field(max_length=64)
+    display_name: str = Field(max_length=128)
+    role: str = Field(default="writer", max_length=32, index=True)
+    password_hash: str = Field(sa_column=Column(Text, nullable=False))
+    is_active: bool = Field(
+        default=True,
+        sa_column=Column(Boolean, nullable=False, server_default="true"),
+    )
+    created_at: datetime = Field(
+        default_factory=_utc_now,
+        sa_column=Column(DateTime(timezone=True), nullable=False),
+    )
+
+
+class AuditLogRow(SQLModel, table=True):
+    __tablename__ = "audit_logs"
+    __table_args__ = (Index("ix_audit_logs_resource", "resource_type", "resource_id"),)
+
+    id: int | None = Field(
+        default=None,
+        sa_column=Column(Integer, primary_key=True, autoincrement=True),
+    )
+    user_id: str = Field(max_length=128)
+    username: str = Field(max_length=64)
+    role: str = Field(max_length=32)
+    action: str = Field(max_length=64, index=True)
+    resource_type: str = Field(max_length=64)
+    resource_id: str = Field(max_length=128)
+    detail_json: dict[str, Any] = Field(
+        default_factory=dict,
+        sa_column=Column(JSONBType, nullable=False),
+    )
+    created_at: datetime = Field(
+        default_factory=_utc_now,
+        sa_column=Column(DateTime(timezone=True), nullable=False),
+    )
+
+
+class AsyncJobRow(SQLModel, table=True):
+    __tablename__ = "async_jobs"
+    __table_args__ = (
+        Index("ix_async_jobs_episode_id", "episode_id"),
+        Index("ix_async_jobs_status", "status"),
+    )
+
+    job_id: str = Field(primary_key=True, max_length=128)
+    job_type: str = Field(max_length=32, index=True)
+    celery_task_id: str | None = Field(default=None, max_length=128)
+    project_id: str | None = Field(default=None, max_length=128)
+    episode_id: str | None = Field(default=None, max_length=128)
+    status: str = Field(default="queued", max_length=32)
+    progress_pct: int = Field(default=0, ge=0, le=100)
+    message: str = Field(default="", max_length=512)
+    result_json: dict[str, Any] = Field(
+        default_factory=dict,
+        sa_column=Column(JSONBType, nullable=False),
+    )
+    error_message: str | None = Field(default=None, sa_column=Column(Text, nullable=True))
+    created_by: str | None = Field(default=None, max_length=128)
+    created_at: datetime = Field(
+        default_factory=_utc_now,
+        sa_column=Column(DateTime(timezone=True), nullable=False),
+    )
+    updated_at: datetime = Field(
+        default_factory=_utc_now,
+        sa_column=Column(DateTime(timezone=True), nullable=False),
+    )
+
+
+class SystemPromptRow(SQLModel, table=True):
+    __tablename__ = "system_prompts"
+
+    prompt_key: str = Field(primary_key=True, max_length=128)
+    title: str = Field(max_length=255)
+    category: str = Field(max_length=64, index=True)
+    description: str = Field(default="", sa_column=Column(Text, nullable=False, server_default=""))
+    content: str = Field(sa_column=Column(Text, nullable=False))
+    variables_json: list[str] = Field(
+        default_factory=list,
+        sa_column=Column(JSONBType, nullable=False),
+    )
+    updated_at: datetime = Field(
+        default_factory=_utc_now,
+        sa_column=Column(DateTime(timezone=True), nullable=False),
+    )
+
+
+class CreationSkillRow(SQLModel, table=True):
+    __tablename__ = "creation_skills"
+    __table_args__ = (Index("ix_creation_skills_slug", "slug"),)
+
+    skill_id: str = Field(primary_key=True, max_length=128)
+    name: str = Field(max_length=255)
+    slug: str = Field(max_length=128)
+    category: str = Field(default="seed_audio", max_length=64, index=True)
+    program_formats_json: list[str] = Field(
+        default_factory=list,
+        sa_column=Column(JSONBType, nullable=False),
+    )
+    description: str = Field(default="", sa_column=Column(Text, nullable=False, server_default=""))
+    content_md: str = Field(sa_column=Column(Text, nullable=False))
+    tags_json: list[str] = Field(
+        default_factory=list,
+        sa_column=Column(JSONBType, nullable=False),
+    )
+    is_builtin: bool = Field(
+        default=False,
+        sa_column=Column(Boolean, nullable=False, server_default="false"),
+    )
+    updated_at: datetime = Field(
+        default_factory=_utc_now,
+        sa_column=Column(DateTime(timezone=True), nullable=False),
+    )
+
+
+class QuickPromptTemplateRow(SQLModel, table=True):
+    __tablename__ = "quick_prompt_templates"
+
+    template_id: str = Field(primary_key=True, max_length=128)
+    name: str = Field(max_length=255)
+    category: str = Field(default="seed_audio", max_length=64, index=True)
+    description: str = Field(default="", sa_column=Column(Text, nullable=False, server_default=""))
+    template_text: str = Field(sa_column=Column(Text, nullable=False))
+    variables_json: list[str] = Field(
+        default_factory=list,
+        sa_column=Column(JSONBType, nullable=False),
+    )
+    is_builtin: bool = Field(
+        default=False,
+        sa_column=Column(Boolean, nullable=False, server_default="false"),
     )
     updated_at: datetime = Field(
         default_factory=_utc_now,

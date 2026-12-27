@@ -45,6 +45,7 @@ export interface ScriptLine {
   line_id: string;
   character_id: string;
   text: string;
+  prompt_directive?: string;
   pinyin_overrides: PinyinOverride[];
   emotion_tag: string;
   speed_factor: number;
@@ -60,6 +61,21 @@ export interface ScriptScene {
   scene_id: string;
   title: string;
   description: string;
+  production_mode?: "per_line" | "seed_audio_omni";
+  scene_kind?: "dialogue" | "audio_slot";
+  slot_role?: "song" | "jingle" | "field_recording" | "hotline_clip" | "bed_music" | null;
+  slot_media_asset_id?: string | null;
+  slot_media_name?: string | null;
+  slot_duration_ms?: number | null;
+  slot_track_type?: "bgm" | "sfx_anchored" | "dialogue_main" | null;
+  slot_gain_db?: number;
+  slot_auto_ducking?: boolean;
+  director_prompt?: string;
+  is_dirty?: boolean;
+  attached_skill_ids?: string[];
+  omni_params?: Record<string, unknown>;
+  target_duration_s?: number | null;
+  segment_type?: string | null;
   room_tone_asset_id: string | null;
   lines: ScriptLine[];
 }

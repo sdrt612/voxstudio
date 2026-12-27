@@ -4,9 +4,11 @@ import json
 import uuid
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -15,6 +17,7 @@ from vox_contracts import (
     CharacterBible,
     LineTake,
     PluginCapability,
+    ProjectMode,
     QAReport,
     ScriptIR,
     ScriptLine,
@@ -23,13 +26,22 @@ from vox_contracts import (
 )
 
 from ..core.database import yield_session
-from ..models.tables import CharacterBibleRow, EpisodeRow
+from ..core.security import AuthenticatedUser, get_optional_user
+from ..models.tables import CharacterBibleRow, EpisodeRow, MediaAssetRow, ProjectRow
+from ..services.jobs import AsyncJobService
+from ..services.storage import StorageBackend
 from ..plugins.limiter import ConcurrencyLimitExceeded
 from ..plugins.pipeline import PluginPipelineService
 from ..plugins.registry import (
     PluginCapabilityMismatchError,
     PluginNotFoundError,
     PluginRegistryService,
+)
+from ..services.prompt_registry import (
+    format_skills_context,
+    get_skills_by_ids,
+    get_system_prompt,
+    seed_builtin_prompts_and_skills,
 )
 
 router = APIRouter(prefix="/api/v1/episodes/{episode_id}/script", tags=["script"])
@@ -56,6 +68,16 @@ class SegmentScriptRequest(BaseModel):
     raw_text: str
     llm_plugin_id: str | None = None
     auto_create_characters: bool = True
+    production_mode: Literal["per_line", "seed_audio_omni"] = "per_line"
+    skill_ids: list[str] | None = None
+
+
+class SynthesizeSceneOmniRequest(BaseModel):
+    tts_plugin_id: str | None = "jimeng-seed-audio"
+    prompt_override: str | None = None
+    credit_ceiling: int | None = None
+    reference_video_url: str | None = None
+    omni_params: dict[str, Any] | None = None
 
 
 class SynthesizeLineRequest(BaseModel):
@@ -71,6 +93,7 @@ class SynthesizeAllRequest(BaseModel):
     tts_plugin_id: str | None = None
     run_asr_qa: bool = True
     asr_plugin_id: str | None = None
+    async_mode: bool = False
 
 
 async def _load_project_characters(
@@ -157,19 +180,58 @@ async def segment_script(
     if not payload.raw_text.strip():
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="raw_text cannot be empty")
 
+    await seed_builtin_prompts_and_skills(session)
+    proj = await session.get(ProjectRow, ep.project_id)
+    proj_mode = proj.mode if proj is not None else ProjectMode.RADIO_DRAMA.value
+    is_radio_program = proj_mode == ProjectMode.RADIO_PROGRAM.value
+    rcfg = dict((proj.radio_config_json if proj is not None else None) or {})
+    db_chars_init = await _load_project_characters(session, ep.project_id)
+    char_names_str = "、".join(c.name for c in db_chars_init) or "待自动识别"
+    mode_note = (
+        "本节目/剧集采用【Seed Audio 1.5 多角色场次直出】模式，可将同一场次/环节内 ≤6 位说话人的接话保持在同一 scene 中。"
+        if payload.production_mode == "seed_audio_omni"
+        else "本节目/剧集采用【逐句精控】模式，每条台词独立拆分以便精细调整字音与气口。"
+    )
+    prompt_key = (
+        "script_segment_radio_program"
+        if is_radio_program
+        else (
+            "script_segment_radio_drama"
+            if proj_mode == ProjectMode.RADIO_DRAMA.value
+            else "script_segment_audiobook"
+        )
+    )
+    system_prompt = await get_system_prompt(
+        session,
+        prompt_key,
+        {
+            "program_type": str(rcfg.get("program_format") or proj_mode),
+            "characters": char_names_str,
+            "production_mode_note": mode_note,
+        },
+    )
+    active_skill_ids = (
+        list(payload.skill_ids)
+        if payload.skill_ids is not None
+        else list(rcfg.get("default_skill_ids") or [])
+    )
+    if active_skill_ids:
+        skills = await get_skills_by_ids(session, active_skill_ids)
+        if skills:
+            system_prompt += "\n\n【已挂载创作规范（Skills）】\n" + format_skills_context(skills)
+
     try:
         llm_plugin_id, llm_res = await registry.invoke(
             session=session,
             capability=PluginCapability.LLM,
             payload={
                 "messages": [
-                    {
-                        "role": "system",
-                        "content": "你是广播剧/有声书剧本拆解助手，请将文本拆解为 scenes[].lines[]（JSON 格式）。",
-                    },
+                    {"role": "system", "content": system_prompt},
                     {"role": "user", "content": payload.raw_text},
                 ],
-                "temperature": 0.2,
+                "temperature": 0.1,
+                "response_schema": {"type": "object"},
+                "params": {"max_tokens": 8192},
             },
             plugin_id=payload.llm_plugin_id,
             project_id=ep.project_id,
@@ -180,6 +242,8 @@ async def segment_script(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except (PluginCapabilityMismatchError, ValueError) as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except (RuntimeError, httpx.HTTPError) as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
 
     parsed = llm_res.get("parsed_json")
     if parsed is None:
@@ -260,6 +324,7 @@ async def segment_script(
                 scene_id=str(s_raw.get("scene_id") or f"scene-{s_idx}"),
                 title=str(s_raw.get("title") or f"场景 {s_idx}"),
                 description=str(s_raw.get("description") or ""),
+                production_mode=payload.production_mode,
                 lines=lines_out,
             )
         )
@@ -297,10 +362,18 @@ async def _synthesize_single_line(
     asr_plugin_id: str | None = None,
     simulate_asr_error: bool = False,
 ) -> dict[str, Any]:
-    char_map = {c.character_id: c for c in ir.characters}
+    db_chars = await _load_project_characters(session, ep.project_id)
+    char_map: dict[str, CharacterBible] = {c.character_id: c for c in ir.characters}
+    for row in db_chars:
+        char_map[row.character_id] = _char_row_to_dto(row)
     char = char_map.get(line.character_id)
     chosen_plugin = tts_plugin_id or (char.preferred_tts_plugin_id if char else None)
-    chosen_voice = voice_asset_id or (char.voice_asset_id if char else None)
+    default_voice_param = (
+        str(char.default_params.get("voice_id")).strip()
+        if char and isinstance(char.default_params, dict) and char.default_params.get("voice_id")
+        else None
+    )
+    chosen_voice = voice_asset_id or default_voice_param or (char.voice_asset_id if char else None)
 
     tts_req = TTSRequest(
         text=line.text,
@@ -371,6 +444,8 @@ async def synthesize_script_line(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except (PluginCapabilityMismatchError, ValueError) as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except (RuntimeError, httpx.HTTPError) as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
 
     ep.script_ir_json = dict(ir.model_dump(mode="json"))
     ep.updated_at = _utc_now()
@@ -390,14 +465,34 @@ async def synthesize_script_line(
 async def synthesize_all_lines(
     episode_id: str,
     payload: SynthesizeAllRequest,
+    request: Request,
     session: AsyncSession = Depends(get_db_session),
     pipeline: PluginPipelineService = Depends(get_pipeline),
-) -> dict[str, Any]:
+    user: AuthenticatedUser | None = Depends(get_optional_user),
+) -> Any:
     ep = await _get_episode_or_404(session, episode_id)
+    if payload.async_mode:
+        job_service: AsyncJobService = request.app.state.job_service
+        job_dto = await job_service.dispatch_batch_tts_job(
+            session,
+            episode_id=episode_id,
+            project_id=ep.project_id,
+            only_missing=payload.only_missing,
+            tts_plugin_id=payload.tts_plugin_id,
+            run_asr_qa=payload.run_asr_qa,
+            asr_plugin_id=payload.asr_plugin_id,
+            created_by=user.user_id if user else None,
+        )
+        return JSONResponse(status_code=status.HTTP_202_ACCEPTED, content=job_dto)
+
     ir = await _load_script_ir(session, ep)
     synthesized_count = 0
+    skipped_omni_scenes = 0
 
     for scene in ir.scenes:
+        if scene.scene_kind == "audio_slot" or scene.production_mode == "seed_audio_omni":
+            skipped_omni_scenes += 1
+            continue
         for line in scene.lines:
             if payload.only_missing and line.active_take_id:
                 continue
@@ -422,4 +517,202 @@ async def synthesize_all_lines(
     return {
         "script_ir": ir.model_dump(mode="json"),
         "synthesized_count": synthesized_count,
+        "skipped_omni_scenes": skipped_omni_scenes,
+    }
+
+
+@router.post("/scenes/{scene_id}/synthesize-omni")
+async def synthesize_scene_omni(
+    episode_id: str,
+    scene_id: str,
+    payload: SynthesizeSceneOmniRequest,
+    request: Request,
+    session: AsyncSession = Depends(get_db_session),
+    pipeline: PluginPipelineService = Depends(get_pipeline),
+) -> dict[str, Any]:
+    """Synthesize an entire dramatic scene in one Seed Audio 1.5 omni-dubbing pass (multi-character + embedded SFX)."""
+    import base64
+
+    from ..agents.canvas_director_agent import build_omni_scene_prompt
+
+    ep = await _get_episode_or_404(session, episode_id)
+    ir = await _load_script_ir(session, ep)
+    scene = next((sc for sc in ir.scenes if sc.scene_id == scene_id), None)
+    if scene is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Scene '{scene_id}' not found")
+    if not scene.lines:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="该场次没有可合成的台词")
+
+    db_chars = await _load_project_characters(session, ep.project_id)
+    char_map: dict[str, dict[str, Any]] = {}
+    for row in db_chars:
+        char_map[row.character_id] = {
+            "character_id": row.character_id,
+            "name": row.name,
+            "voice_asset_id": row.voice_asset_id,
+            "default_params": dict(row.default_params_json or {}),
+        }
+    for ch in ir.characters:
+        char_map.setdefault(
+            ch.character_id,
+            {
+                "character_id": ch.character_id,
+                "name": ch.name,
+                "voice_asset_id": ch.voice_asset_id,
+                "default_params": dict(ch.default_params or {}),
+            },
+        )
+
+    # Collect up to 6 unique character reference audio clips from RustFS
+    storage: StorageBackend = request.app.state.storage
+    ref_audios: list[dict[str, str]] = []
+    seen_chars: set[str] = set()
+    for ln in scene.lines:
+        if ln.character_id in seen_chars or len(ref_audios) >= 6:
+            continue
+        seen_chars.add(ln.character_id)
+        info = char_map.get(ln.character_id)
+        asset_id = info.get("voice_asset_id") if info else None
+        if not asset_id:
+            continue
+        asset_row = await session.get(MediaAssetRow, str(asset_id))
+        if asset_row is None:
+            continue
+        try:
+            key = asset_row.master_s3_key or asset_row.preview_s3_key
+            if key:
+                raw_b = await storage.download_bytes(key)
+                ref_audios.append(
+                    {
+                        "name": str(info["name"]),
+                        "audio_b64": base64.b64encode(raw_b).decode("ascii"),
+                    }
+                )
+        except Exception:
+            continue
+
+    merged_omni_params: dict[str, Any] = {
+        **dict(scene.omni_params or {}),
+        **dict(payload.omni_params or {}),
+    }
+
+    # Optional emotion/style reference audio clip (counts toward Seed Audio 6-ref cap)
+    emo_ref_id = str(merged_omni_params.get("emotion_ref_asset_id") or "").strip()
+    if emo_ref_id and len(ref_audios) < 6:
+        emo_row = await session.get(MediaAssetRow, emo_ref_id)
+        if emo_row is not None:
+            try:
+                ekey = emo_row.master_s3_key or emo_row.preview_s3_key
+                if ekey:
+                    raw_eb = await storage.download_bytes(ekey)
+                    ref_audios.append(
+                        {
+                            "name": "情绪参考",
+                            "audio_b64": base64.b64encode(raw_eb).decode("ascii"),
+                        }
+                    )
+            except Exception:
+                pass
+
+    proj = await session.get(ProjectRow, ep.project_id)
+    prompt_text = (
+        (payload.prompt_override or "").strip()
+        or (scene.director_prompt or "").strip()
+        or build_omni_scene_prompt(
+            scene,
+            scene.lines,
+            char_map,
+            space_label=None,
+            bgm_mood=None,
+            bound_ref_names={r["name"] for r in ref_audios},
+            project_mode=proj.mode if proj is not None else None,
+        )
+    )
+
+    pause_style = str(merged_omni_params.get("pause_style") or "").strip()
+    speed_factor = float(merged_omni_params.get("speed_factor") or 1.0)
+    cadence_notes: list[str] = []
+    if abs(speed_factor - 1.0) >= 0.05 and "语速" not in prompt_text:
+        cadence_notes.append(f"整体语速约 {speed_factor:.2f}x")
+    if pause_style and pause_style != "natural" and "停顿" not in prompt_text:
+        cadence_notes.append(
+            "句间留白更舒缓" if pause_style == "spacious" else "节奏紧凑干脆、缩短气口"
+        )
+    if cadence_notes:
+        prompt_text = f"{prompt_text}\n【节奏控制】{'，'.join(cadence_notes)}。"
+
+    params: dict[str, Any] = {
+        "model": "seed_audio_v1_5",
+        "scenario": "omni-dubbing",
+        "mode": "omni_scene",
+        "title": f"{scene.title[:24]} 合演",
+    }
+    seed_val = merged_omni_params.get("seed")
+    if merged_omni_params.get("seed_locked") and isinstance(seed_val, int):
+        params["seed"] = seed_val
+    if ref_audios:
+        params["reference_audios"] = ref_audios
+    if payload.credit_ceiling:
+        params["credit_ceiling"] = int(payload.credit_ceiling)
+
+    tts_req = TTSRequest(
+        text=prompt_text,
+        reference_video_url=payload.reference_video_url,
+        emotion_tag="neutral",
+        sample_rate=48000,
+        params=params,
+    )
+    try:
+        res = await pipeline.synthesize_with_pipeline(
+            session=session,
+            tts_request=tts_req,
+            plugin_id=payload.tts_plugin_id or "jimeng-seed-audio",
+            project_id=ep.project_id,
+            asset_name=f"{ep.episode_id}_{scene.scene_id}_omni",
+            run_asr_qa=False,
+        )
+    except ConcurrencyLimitExceeded as exc:
+        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(exc)) from exc
+    except PluginNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except (PluginCapabilityMismatchError, ValueError) as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except (RuntimeError, httpx.HTTPError) as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+
+    asset = res["media_asset"]
+    take_params: dict[str, Any] = {"scenario": "omni-dubbing", "scene_id": scene.scene_id, "line_count": len(scene.lines)}
+    if "seed" in params:
+        take_params["seed"] = params["seed"]
+    take = LineTake(
+        take_id=f"take-omni-{uuid.uuid4().hex[:8]}",
+        plugin_id=res["plugin_id"],
+        media_asset_id=asset["media_asset_id"],
+        duration_ms=int(asset["duration_ms"]),
+        emotion_tag="omni_scene",
+        speed_factor=speed_factor,
+        params=take_params,
+    )
+    scene.production_mode = "seed_audio_omni"
+    scene.director_prompt = prompt_text
+    scene.is_dirty = False
+    scene.omni_params = merged_omni_params
+    first_line = scene.lines[0]
+    first_line.prompt_directive = prompt_text
+    first_line.takes.append(take)
+    first_line.active_take_id = take.take_id
+    ep.script_ir_json = dict(ir.model_dump(mode="json"))
+    ep.updated_at = _utc_now()
+    session.add(ep)
+    await session.commit()
+    await session.refresh(ep)
+
+    return {
+        "scene_id": scene.scene_id,
+        "prompt": prompt_text,
+        "character_refs": [r["name"] for r in ref_audios],
+        "take": take.model_dump(mode="json"),
+        "media_asset": asset,
+        "plugin_id": res["plugin_id"],
+        "script_ir": ir.model_dump(mode="json"),
     }

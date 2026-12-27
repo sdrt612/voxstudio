@@ -5,8 +5,7 @@ import base64
 import uuid
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
-from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel, Field
@@ -14,23 +13,15 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from vox_contracts import (
-    AutoDuckingConfig,
-    AudioClip,
     CanvasEdge,
     CanvasGraph,
     CanvasNode,
     CanvasNodeType,
     EffectChainNode,
     EffectTier,
-    LineTake,
-    LoudnessPreset,
     PluginCapability,
-    QAReport,
     ScriptIR,
-    ScriptLine,
-    ScriptScene,
     TimelineJSON,
-    TimelineTrack,
     TrackType,
     TTSRequest,
     XYPosition,
@@ -44,16 +35,21 @@ from vox_media_worker import (
     write_wav_pcm24,
 )
 
+from ..agents.canvas_director_agent import generate_ai_director_canvas
 from ..core.database import yield_session
-from ..models.tables import (
-    CharacterBibleRow,
-    EffectPresetRow,
-    EpisodeRow,
-    MediaAssetRow,
-    ReviewAnnotationRow,
-)
+from ..models.tables import AsyncJobRow, CharacterBibleRow, EffectPresetRow, EpisodeRow, MediaAssetRow
 from ..plugins.pipeline import PluginPipelineService, pull_audio_bytes
 from ..plugins.registry import PluginRegistryService
+from ..services.canvas_compiler import (
+    CompileCanvasRequest,
+    SynthesizeCanvasNodeRequest,
+    compile_canvas_graph,
+    compute_canvas_timeline_diff,
+    default_timeline,
+    sync_single_node_to_timeline,
+    synthesize_node_and_persist,
+)
+from ..services.jobs import job_row_to_dto
 from ..services.storage import StorageBackend
 
 router = APIRouter(tags=["workspace"])
@@ -78,41 +74,6 @@ def get_registry(request: Request) -> PluginRegistryService:
 
 def get_pipeline(request: Request) -> PluginPipelineService:
     return request.app.state.plugin_pipeline
-
-
-def _default_timeline(episode_id: str) -> TimelineJSON:
-    return TimelineJSON(
-        episode_id=episode_id,
-        sample_rate=48000,
-        bit_depth=24,
-        is_magnetic=True,
-        loudness_preset=LoudnessPreset.BROADCAST_EBU,
-        tracks=[
-            TimelineTrack(track_id="trk-main", name="主对白", track_type=TrackType.DIALOGUE_MAIN),
-            TimelineTrack(track_id="trk-overlap", name="抢话叠声", track_type=TrackType.DIALOGUE_OVERLAP),
-            TimelineTrack(track_id="trk-sfx", name="锚定音效", track_type=TrackType.SFX_ANCHORED),
-            TimelineTrack(
-                track_id="trk-bgm",
-                name="背景配乐",
-                track_type=TrackType.BGM,
-                gain_db=-6.0,
-                auto_ducking=AutoDuckingConfig(
-                    enabled=True,
-                    trigger_track_ids=["trk-main", "trk-overlap"],
-                    lookahead_ms=120,
-                    duck_db=-12.0,
-                    attack_ms=80,
-                    release_ms=350,
-                ),
-            ),
-            TimelineTrack(
-                track_id="trk-roomtone",
-                name="环境底噪",
-                track_type=TrackType.ROOM_TONE,
-                gain_db=-18.0,
-            ),
-        ],
-    )
 
 
 async def _get_episode_or_404(session: AsyncSession, episode_id: str) -> EpisodeRow:
@@ -247,45 +208,23 @@ async def seed_canvas_from_script(
                     },
                 )
             )
-            edges.append(
-                CanvasEdge(
-                    id=f"e-{script_node_id}-{nid}",
-                    source=script_node_id,
-                    target=nid,
-                    animated=False,
-                )
-            )
+            edges.append(CanvasEdge(id=f"e-{script_node_id}-{nid}", source=script_node_id, target=nid, animated=False))
             char_nid = f"node-char-{line.character_id}"
             if any(n.id == char_nid for n in nodes):
-                edges.append(
-                    CanvasEdge(
-                        id=f"e-{char_nid}-{nid}",
-                        source=char_nid,
-                        target=nid,
-                        label="音色",
-                        animated=True,
-                    )
-                )
+                edges.append(CanvasEdge(id=f"e-{char_nid}-{nid}", source=char_nid, target=nid, label="音色", animated=True))
             row_y += 260
 
     if first_take_id:
-        edges.append(
-            CanvasEdge(
-                id=f"e-{first_take_id}-{fx_node_id}",
-                source=first_take_id,
-                target=fx_node_id,
-                label="FX",
-                animated=True,
-            )
-        )
+        edges.append(CanvasEdge(id=f"e-{first_take_id}-{fx_node_id}", source=first_take_id, target=fx_node_id, label="FX", animated=True))
 
-    bgm_stmt = (
-        select(MediaAssetRow)
-        .where(MediaAssetRow.kind == "bgm")
-        .order_by(MediaAssetRow.created_at.desc())
-        .limit(1)
-    )
-    latest_bgm = (await session.execute(bgm_stmt)).scalars().first()
+    latest_bgm = (
+        await session.execute(
+            select(MediaAssetRow)
+            .where(MediaAssetRow.kind == "bgm")
+            .order_by(MediaAssetRow.created_at.desc())
+            .limit(1)
+        )
+    ).scalars().first()
     nodes.append(
         CanvasNode(
             id="node-music-bgm",
@@ -322,232 +261,155 @@ async def seed_canvas_from_script(
     return graph
 
 
-class CompileCanvasRequest(BaseModel):
-    auto_synthesize_missing: bool = False
-    sync_review_notes: bool = True
-    default_gap_ms: int = Field(default=220, ge=0, le=5000)
-    overlap_lead_ms: int = Field(default=300, ge=0, le=5000)
-
-
-class SynthesizeCanvasNodeRequest(BaseModel):
-    node_id: str
-    line_id: str | None = None
-    character_name: str = "旁白"
-    text: str
-    emotion_tag: str = "neutral"
-    tts_plugin_id: str | None = None
-    voice_asset_id: str | None = None
-    run_asr_qa: bool = True
-
-
-def _fx_node_to_chain_item(fx_n: CanvasNode) -> EffectChainNode:
-    fx_tier_raw = str(fx_n.data.get("tier") or EffectTier.WEB_IR_PRESET.value)
-    fx_tier = (
-        EffectTier(fx_tier_raw)
-        if fx_tier_raw in {t.value for t in EffectTier}
-        else EffectTier.WEB_IR_PRESET
-    )
-    return EffectChainNode(
-        node_id=f"fx-{fx_n.id}",
-        plugin_id=str(fx_n.data.get("plugin_id") or "builtin-ir"),
-        effect_name=str(fx_n.data.get("preset") or fx_n.data.get("effect_name") or "hall"),
-        tier=fx_tier,
-        bypass=bool(fx_n.data.get("bypass", False)),
-        parameters=dict(fx_n.data.get("parameters") or {}),
-        raw_state_b64=fx_n.data.get("raw_state_b64"),
-    )
-
-
-def _collect_fx_chain(
-    start_node_id: str,
-    node_map: dict[str, CanvasNode],
-    edges: list[CanvasEdge],
-) -> list[EffectChainNode]:
-    """Traverse direct and multi-hop audio_fx_node chains (cycle-safe)."""
-    queue: list[str] = []
-    visited: set[str] = set()
-
-    for edge in edges:
-        if edge.source == start_node_id:
-            dst = node_map.get(edge.target)
-            if dst and dst.type == CanvasNodeType.AUDIO_FX_NODE and dst.id not in visited:
-                visited.add(dst.id)
-                queue.append(dst.id)
-        elif edge.target == start_node_id:
-            src = node_map.get(edge.source)
-            if src and src.type == CanvasNodeType.AUDIO_FX_NODE and src.id not in visited:
-                visited.add(src.id)
-                queue.append(src.id)
-
-    ordered: list[EffectChainNode] = []
-    idx = 0
-    while idx < len(queue):
-        fx_id = queue[idx]
-        idx += 1
-        fx_n = node_map.get(fx_id)
-        if not fx_n:
-            continue
-        ordered.append(_fx_node_to_chain_item(fx_n))
-        for edge in edges:
-            if edge.source == fx_id:
-                nxt = node_map.get(edge.target)
-                if nxt and nxt.type == CanvasNodeType.AUDIO_FX_NODE and nxt.id not in visited:
-                    visited.add(nxt.id)
-                    queue.append(nxt.id)
-    return ordered
-
-
-def _topo_sort_take_nodes(
-    take_nodes: list[CanvasNode],
-    edges: list[CanvasEdge],
-) -> list[CanvasNode]:
-    """Order take nodes respecting directed take->take edges with (row, x) tie-breaking."""
-    if len(take_nodes) <= 1:
-        return list(take_nodes)
-    node_by_id = {n.id: n for n in take_nodes}
-    sort_key = lambda n: (round(n.position.y / 80), n.position.x, n.id)
-    indeg: dict[str, int] = {n.id: 0 for n in take_nodes}
-    adj: dict[str, list[str]] = {n.id: [] for n in take_nodes}
-
-    for edge in edges:
-        if edge.source in node_by_id and edge.target in node_by_id and edge.source != edge.target:
-            adj[edge.source].append(edge.target)
-            indeg[edge.target] += 1
-
-    ready = sorted([nid for nid, d in indeg.items() if d == 0], key=lambda nid: sort_key(node_by_id[nid]))
-    result: list[CanvasNode] = []
-    seen: set[str] = set()
-    while ready:
-        cur_id = ready.pop(0)
-        if cur_id in seen:
-            continue
-        seen.add(cur_id)
-        result.append(node_by_id[cur_id])
-        for nxt in adj[cur_id]:
-            indeg[nxt] -= 1
-            if indeg[nxt] == 0 and nxt not in seen:
-                ready.append(nxt)
-                ready.sort(key=lambda nid: sort_key(node_by_id[nid]))
-
-    # Append any nodes involved in cycles using deterministic layout order
-    if len(result) < len(take_nodes):
-        rem = sorted([n for n in take_nodes if n.id not in seen], key=sort_key)
-        result.extend(rem)
-    return result
-
-
-def _ensure_script_line(
-    ir: ScriptIR,
-    *,
-    line_id: str | None,
-    character_name: str,
-    text: str,
-    emotion_tag: str,
-) -> ScriptLine:
-    if line_id:
-        for scene in ir.scenes:
-            for line in scene.lines:
-                if line.line_id == line_id:
-                    return line
-    if not ir.scenes:
-        ir.scenes.append(ScriptScene(scene_id="scene-1", title="场景一", lines=[]))
-    new_line_id = line_id or f"canvas-{uuid.uuid4().hex[:8]}"
-    new_line = ScriptLine(
-        line_id=new_line_id,
-        character_id=f"char-{character_name or 'narrator'}",
-        text=text.strip() or "（空白台词）",
-        emotion_tag=emotion_tag or "neutral",
-    )
-    ir.scenes[0].lines.append(new_line)
-    return new_line
-
-
 @router.post("/api/v1/episodes/{episode_id}/canvas/synthesize-node")
 async def synthesize_canvas_node(
     episode_id: str,
     payload: SynthesizeCanvasNodeRequest,
     session: AsyncSession = Depends(get_db_session),
     pipeline: PluginPipelineService = Depends(get_pipeline),
+    storage: StorageBackend = Depends(get_storage),
 ) -> dict[str, Any]:
-    """Synthesize any canvas take_compare_node (including manually added custom nodes)."""
     ep = await _get_episode_or_404(session, episode_id)
-    text = payload.text.strip()
-    if not text:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="台词文本不能为空")
+    try:
+        return await synthesize_node_and_persist(session, pipeline, ep, payload, storage=storage)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
-    ir = (
-        ScriptIR.model_validate(ep.script_ir_json)
-        if ep.script_ir_json
-        else ScriptIR(episode_id=episode_id)
-    )
-    line = _ensure_script_line(
-        ir,
-        line_id=payload.line_id,
-        character_name=payload.character_name,
-        text=text,
-        emotion_tag=payload.emotion_tag,
-    )
-    line.text = text
-    line.emotion_tag = payload.emotion_tag or line.emotion_tag
 
-    tts_req = TTSRequest(
-        text=line.text,
-        pinyin_overrides=line.pinyin_overrides,
-        voice_id=payload.voice_asset_id,
-        emotion_tag=line.emotion_tag,
-        speed_factor=line.speed_factor,
-        target_duration_ms=line.target_duration_ms,
-        sample_rate=48000,
-    )
-    res = await pipeline.synthesize_with_pipeline(
-        session=session,
-        tts_request=tts_req,
-        plugin_id=payload.tts_plugin_id,
+class AIGenerateCanvasRequest(BaseModel):
+    llm_plugin_id: str | None = None
+    search_plugin_id: str | None = None
+    preserve_locked: bool = True
+    auto_bind_assets: bool = True
+    generation_mode: Literal["per_line", "seed_audio_omni", "hybrid"] = "per_line"
+
+
+class MaterializeCanvasRequest(BaseModel):
+    auto_generate_music_fallback: bool = True
+    run_asr_qa: bool = False
+    concurrency: int = Field(default=4, ge=1, le=8)
+    async_mode: bool = True
+
+
+class SyncCanvasNodeRequest(BaseModel):
+    preserve_trim: bool = True
+    ripple_following: bool = False
+
+
+@router.post("/api/v1/episodes/{episode_id}/canvas/ai-generate")
+async def ai_generate_canvas(
+    episode_id: str,
+    payload: AIGenerateCanvasRequest | None = Body(default=None),
+    session: AsyncSession = Depends(get_db_session),
+    registry: PluginRegistryService = Depends(get_registry),
+) -> dict[str, Any]:
+    """AI Sound Director Agent: build scene-grouped CanvasGraph from ScriptIR."""
+    opts = payload or AIGenerateCanvasRequest()
+    try:
+        return await generate_ai_director_canvas(
+            session,
+            registry,
+            episode_id,
+            llm_plugin_id=opts.llm_plugin_id,
+            search_plugin_id=opts.search_plugin_id,
+            preserve_locked=opts.preserve_locked,
+            auto_bind_assets=opts.auto_bind_assets,
+            generation_mode=opts.generation_mode,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+
+@router.post("/api/v1/episodes/{episode_id}/canvas/materialize")
+async def materialize_canvas_assets(
+    episode_id: str,
+    request: Request,
+    response: Response,
+    payload: MaterializeCanvasRequest | None = Body(default=None),
+    session: AsyncSession = Depends(get_db_session),
+) -> dict[str, Any]:
+    """Batch-synthesize missing dialogue takes & bind/generate missing BGM/SFX nodes."""
+    ep = await _get_episode_or_404(session, episode_id)
+    opts = payload or MaterializeCanvasRequest()
+    job_service = request.app.state.job_service
+    job_dto = await job_service.dispatch_canvas_materialize_job(
+        session,
+        episode_id=episode_id,
         project_id=ep.project_id,
-        asset_name=f"{ep.episode_id}_{line.line_id}",
-        run_asr_qa=payload.run_asr_qa,
+        auto_generate_music_fallback=opts.auto_generate_music_fallback,
+        run_asr_qa=opts.run_asr_qa,
+        concurrency=opts.concurrency,
     )
-    asset = res["media_asset"]
-    take = LineTake(
-        take_id=f"take-{uuid.uuid4().hex[:8]}",
-        plugin_id=res["plugin_id"],
-        media_asset_id=asset["media_asset_id"],
-        duration_ms=int(asset["duration_ms"]),
-        emotion_tag=line.emotion_tag,
-        speed_factor=line.speed_factor,
-        params={"voice_id": payload.voice_asset_id} if payload.voice_asset_id else {},
+    if opts.async_mode:
+        response.status_code = status.HTTP_202_ACCEPTED
+        return job_dto
+
+    # Synchronous wait helper for callers/tests requesting async_mode=False
+    for _ in range(300):
+        cur = await session.get(AsyncJobRow, job_dto["job_id"])
+        if cur is not None:
+            await session.refresh(cur)
+            if cur.status in {"succeeded", "failed"}:
+                return job_row_to_dto(cur)
+        await asyncio.sleep(0.05)
+    return job_dto
+
+
+@router.post("/api/v1/episodes/{episode_id}/canvas/diff")
+async def preview_canvas_timeline_diff(
+    episode_id: str,
+    payload: CompileCanvasRequest | None = Body(default=None),
+    session: AsyncSession = Depends(get_db_session),
+    pipeline: PluginPipelineService = Depends(get_pipeline),
+) -> dict[str, Any]:
+    """Preview incremental diff between current CanvasGraph and existing TimelineJSON without mutating timeline."""
+    ep = await _get_episode_or_404(session, episode_id)
+    opts = payload or CompileCanvasRequest(mode="incremental")
+    existing_tl = TimelineJSON.model_validate(ep.timeline_json) if ep.timeline_json else default_timeline(episode_id)
+
+    # Compile in-memory copy without overwriting ep.timeline_json
+    saved_tl_json = ep.timeline_json
+    compiled_tl = await compile_canvas_graph(
+        session,
+        pipeline,
+        ep,
+        opts.model_copy(update={"mode": "replace", "sync_review_notes": False}),
     )
-    line.takes.append(take)
-    line.active_take_id = take.take_id
-    if res.get("qa_report"):
-        line.qa_report = QAReport.model_validate(res["qa_report"])
-
-    # Also update matching node in saved canvas_graph_json if present
-    if ep.canvas_graph_json:
-        graph = CanvasGraph.model_validate(ep.canvas_graph_json)
-        for n in graph.nodes:
-            if n.id == payload.node_id:
-                n.data["line_id"] = line.line_id
-                n.data["text"] = line.text
-                n.data["emotion_tag"] = line.emotion_tag
-                n.data["takes"] = [t.model_dump(mode="json") for t in line.takes]
-                n.data["active_take_id"] = line.active_take_id
-                break
-        ep.canvas_graph_json = dict(graph.model_dump(mode="json"))
-
-    ep.script_ir_json = dict(ir.model_dump(mode="json"))
-    ep.updated_at = _utc_now()
+    ep.timeline_json = saved_tl_json
     session.add(ep)
     await session.commit()
 
-    return {
-        "line_id": line.line_id,
-        "take": take.model_dump(mode="json"),
-        "takes": [t.model_dump(mode="json") for t in line.takes],
-        "active_take_id": line.active_take_id,
-        "media_asset": asset,
-        "plugin_id": res["plugin_id"],
-    }
+    return compute_canvas_timeline_diff(
+        existing_tl,
+        compiled_tl,
+        ripple_on_take_change=opts.ripple_on_take_change,
+    )["diff"]
+
+
+@router.post("/api/v1/episodes/{episode_id}/canvas/nodes/{node_id}/sync-to-timeline")
+async def sync_canvas_node_to_timeline(
+    episode_id: str,
+    node_id: str,
+    payload: SyncCanvasNodeRequest | None = Body(default=None),
+    session: AsyncSession = Depends(get_db_session),
+) -> dict[str, Any]:
+    """Hot-update a single canvas node's active Take / FX back into the timeline in place."""
+    ep = await _get_episode_or_404(session, episode_id)
+    opts = payload or SyncCanvasNodeRequest()
+    try:
+        return await sync_single_node_to_timeline(
+            session,
+            ep,
+            node_id,
+            preserve_trim=opts.preserve_trim,
+            ripple_following=opts.ripple_following,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
 
 @router.post("/api/v1/episodes/{episode_id}/canvas/compile", response_model=TimelineJSON)
@@ -557,333 +419,8 @@ async def compile_canvas_to_timeline(
     session: AsyncSession = Depends(get_db_session),
     pipeline: PluginPipelineService = Depends(get_pipeline),
 ) -> TimelineJSON:
-    """Compile CanvasGraph + ScriptIR completely into a broadcast-ready 5-track TimelineJSON."""
-    opts = payload or CompileCanvasRequest()
     ep = await _get_episode_or_404(session, episode_id)
-    graph = (
-        CanvasGraph.model_validate(ep.canvas_graph_json)
-        if ep.canvas_graph_json
-        else CanvasGraph(episode_id=episode_id)
-    )
-    ir = (
-        ScriptIR.model_validate(ep.script_ir_json)
-        if ep.script_ir_json
-        else ScriptIR(episode_id=episode_id)
-    )
-    line_map = {line.line_id: line for scene in ir.scenes for line in scene.lines}
-    node_map = {n.id: n for n in graph.nodes}
-
-    # Load project character bibles for TTS/voice defaults during auto-synthesis
-    char_rows = (
-        await session.execute(
-            select(CharacterBibleRow).where(CharacterBibleRow.project_id == ep.project_id)
-        )
-    ).scalars().all()
-    char_row_map = {c.character_id: c for c in char_rows}
-
-    # Map character_voice_node bindings connected to each take_compare_node
-    char_voice_by_take: dict[str, dict[str, Any]] = {}
-    for edge in graph.edges:
-        src = node_map.get(edge.source)
-        dst = node_map.get(edge.target)
-        if not src or not dst:
-            continue
-        if src.type == CanvasNodeType.CHARACTER_VOICE_NODE and dst.type == CanvasNodeType.TAKE_COMPARE_NODE:
-            char_voice_by_take[dst.id] = dict(src.data)
-        elif src.type == CanvasNodeType.TAKE_COMPARE_NODE and dst.type == CanvasNodeType.CHARACTER_VOICE_NODE:
-            char_voice_by_take[src.id] = dict(dst.data)
-
-    timeline = _default_timeline(episode_id)
-    tracks_by_type = {t.track_type: t for t in timeline.tracks}
-
-    # Track-level FX connected directly to script_node(s)
-    for sn in [n for n in graph.nodes if n.type == CanvasNodeType.SCRIPT_NODE]:
-        script_fx = _collect_fx_chain(sn.id, node_map, graph.edges)
-        if script_fx:
-            tracks_by_type[TrackType.DIALOGUE_MAIN].effect_chain.extend(script_fx)
-
-    take_nodes = _topo_sort_take_nodes(
-        [n for n in graph.nodes if n.type == CanvasNodeType.TAKE_COMPARE_NODE],
-        graph.edges,
-    )
-
-    compiled_clip_by_node_id: dict[str, AudioClip] = {}
-    cursor_ms = 300
-    script_dirty = False
-    canvas_dirty = False
-
-    if take_nodes:
-        for tn in take_nodes:
-            line_id = str(tn.data.get("line_id") or "").strip() or None
-            node_text = str(tn.data.get("text") or "").strip()
-            node_emotion = str(tn.data.get("emotion_tag") or "neutral")
-            takes = list(tn.data.get("takes") or [])
-            active_take_id = tn.data.get("active_take_id")
-
-            # Sync canvas edits & ScriptIR takes bidirectionally
-            script_line = line_map.get(line_id) if line_id else None
-            if script_line is not None:
-                if node_text and node_text != script_line.text:
-                    script_line.text = node_text
-                    script_dirty = True
-                if node_emotion and node_emotion != script_line.emotion_tag:
-                    script_line.emotion_tag = node_emotion
-                    script_dirty = True
-                if not takes and script_line.takes:
-                    takes = [t.model_dump(mode="json") for t in script_line.takes]
-                    tn.data["takes"] = takes
-                    canvas_dirty = True
-                if not active_take_id and script_line.active_take_id:
-                    active_take_id = script_line.active_take_id
-                    tn.data["active_take_id"] = active_take_id
-                    canvas_dirty = True
-                elif active_take_id and any(t.take_id == active_take_id for t in script_line.takes):
-                    if script_line.active_take_id != active_take_id:
-                        script_line.active_take_id = str(active_take_id)
-                        script_dirty = True
-
-            chosen = next((t for t in takes if t.get("take_id") == active_take_id), None)
-            if chosen is None and takes:
-                chosen = takes[-1]
-
-            # Auto-synthesize missing dialogue node if requested
-            if (chosen is None or not chosen.get("media_asset_id")) and opts.auto_synthesize_missing and node_text:
-                voice_bind = char_voice_by_take.get(tn.id, {})
-                char_id = str(tn.data.get("character_id") or "")
-                char_row = char_row_map.get(char_id)
-                tts_plugin_id = (
-                    voice_bind.get("preferred_tts_plugin_id")
-                    or (char_row.preferred_tts_plugin_id if char_row else None)
-                )
-                voice_asset_id = (
-                    voice_bind.get("voice_asset_id")
-                    or (char_row.voice_asset_id if char_row else None)
-                )
-                target_line = script_line or _ensure_script_line(
-                    ir,
-                    line_id=line_id,
-                    character_name=str(tn.data.get("character_name") or "旁白"),
-                    text=node_text,
-                    emotion_tag=node_emotion,
-                )
-                line_map[target_line.line_id] = target_line
-                line_id = target_line.line_id
-
-                tts_req = TTSRequest(
-                    text=node_text,
-                    pinyin_overrides=target_line.pinyin_overrides,
-                    voice_id=str(voice_asset_id) if voice_asset_id else None,
-                    emotion_tag=node_emotion,
-                    speed_factor=target_line.speed_factor,
-                    target_duration_ms=target_line.target_duration_ms,
-                    sample_rate=48000,
-                )
-                res = await pipeline.synthesize_with_pipeline(
-                    session=session,
-                    tts_request=tts_req,
-                    plugin_id=str(tts_plugin_id) if tts_plugin_id else None,
-                    project_id=ep.project_id,
-                    asset_name=f"{ep.episode_id}_{line_id}",
-                    run_asr_qa=False,
-                )
-                asset = res["media_asset"]
-                new_take = LineTake(
-                    take_id=f"take-{uuid.uuid4().hex[:8]}",
-                    plugin_id=res["plugin_id"],
-                    media_asset_id=asset["media_asset_id"],
-                    duration_ms=int(asset["duration_ms"]),
-                    emotion_tag=node_emotion,
-                    speed_factor=target_line.speed_factor,
-                    params={"voice_id": str(voice_asset_id)} if voice_asset_id else {},
-                )
-                target_line.takes.append(new_take)
-                target_line.active_take_id = new_take.take_id
-                chosen = new_take.model_dump(mode="json")
-                takes.append(chosen)
-                tn.data["line_id"] = line_id
-                tn.data["takes"] = takes
-                tn.data["active_take_id"] = new_take.take_id
-                script_dirty = True
-                canvas_dirty = True
-
-            if chosen is None or not chosen.get("media_asset_id"):
-                continue
-
-            dur_ms = max(200, int(chosen.get("duration_ms") or 1000))
-            is_overlap = tn.data.get("track_target") == TrackType.DIALOGUE_OVERLAP.value
-            target_track = (
-                tracks_by_type[TrackType.DIALOGUE_OVERLAP]
-                if is_overlap
-                else tracks_by_type[TrackType.DIALOGUE_MAIN]
-            )
-
-            if is_overlap:
-                # If connected to a compiled dialogue_main node, overlap against its tail
-                parent_clip: AudioClip | None = None
-                for edge in graph.edges:
-                    if edge.target == tn.id and edge.source in compiled_clip_by_node_id:
-                        parent_clip = compiled_clip_by_node_id[edge.source]
-                        break
-                    if edge.source == tn.id and edge.target in compiled_clip_by_node_id:
-                        parent_clip = compiled_clip_by_node_id[edge.target]
-                        break
-                if parent_clip is not None:
-                    start_ms = max(0, parent_clip.start_ms + parent_clip.duration_ms - opts.overlap_lead_ms)
-                else:
-                    start_ms = max(0, cursor_ms - opts.overlap_lead_ms)
-            else:
-                start_ms = cursor_ms
-
-            node_gain_db = float(tn.data.get("gain_db", 0.0) or 0.0)
-            clip = AudioClip(
-                clip_id=f"clip-{uuid.uuid4().hex[:8]}",
-                media_asset_id=str(chosen["media_asset_id"]),
-                linked_line_id=line_id,
-                start_ms=start_ms,
-                duration_ms=dur_ms,
-                gain_db=max(-24.0, min(12.0, node_gain_db)),
-                fade_in_ms=10,
-                fade_out_ms=10,
-                effect_chain=_collect_fx_chain(tn.id, node_map, graph.edges),
-            )
-            target_track.clips.append(clip)
-            compiled_clip_by_node_id[tn.id] = clip
-            if not is_overlap:
-                cursor_ms += dur_ms + opts.default_gap_ms
-    else:
-        # Fallback: compile straight from ScriptIR active takes
-        for scene in ir.scenes:
-            for line in scene.lines:
-                chosen = next(
-                    (t for t in line.takes if t.take_id == line.active_take_id),
-                    line.takes[-1] if line.takes else None,
-                )
-                if chosen is None:
-                    continue
-                dur_ms = max(200, chosen.duration_ms)
-                tracks_by_type[TrackType.DIALOGUE_MAIN].clips.append(
-                    AudioClip(
-                        clip_id=f"clip-{uuid.uuid4().hex[:8]}",
-                        media_asset_id=chosen.media_asset_id,
-                        linked_line_id=line.line_id,
-                        start_ms=cursor_ms,
-                        duration_ms=dur_ms,
-                        fade_in_ms=10,
-                        fade_out_ms=10,
-                    )
-                )
-                cursor_ms += dur_ms + opts.default_gap_ms
-
-    total_span_ms = max(3000, cursor_ms + 400)
-    music_nodes = [n for n in graph.nodes if n.type == CanvasNodeType.MUSIC_SFX_NODE]
-    asset_ids = [str(mn.data["media_asset_id"]) for mn in music_nodes if mn.data.get("media_asset_id")]
-    asset_dur_map: dict[str, int] = {}
-    if asset_ids:
-        rows = (
-            await session.execute(select(MediaAssetRow).where(MediaAssetRow.media_asset_id.in_(asset_ids)))
-        ).scalars().all()
-        asset_dur_map = {r.media_asset_id: int(r.duration_ms or 0) for r in rows}
-
-    for mn in music_nodes:
-        asset_id = mn.data.get("media_asset_id")
-        if not asset_id:
-            continue
-        asset_id_str = str(asset_id)
-        raw_tt = str(mn.data.get("track_type") or TrackType.BGM.value)
-        tt = TrackType(raw_tt) if raw_tt in {t.value for t in TrackType} else TrackType.BGM
-        raw_dur = int(mn.data.get("duration_ms") or 0)
-        if raw_dur <= 0:
-            raw_dur = asset_dur_map.get(asset_id_str) or total_span_ms
-        dur_ms = max(raw_dur, total_span_ms) if tt in {TrackType.BGM, TrackType.ROOM_TONE} else raw_dur
-
-        # Edge-anchored timing: anchor to linked take_compare_node when connected
-        explicit_start = int(mn.data.get("start_ms") or 0)
-        linked_take_clip: AudioClip | None = None
-        for edge in graph.edges:
-            peer_id = edge.source if edge.target == mn.id else edge.target if edge.source == mn.id else None
-            if peer_id and peer_id in compiled_clip_by_node_id:
-                peer_node = node_map.get(peer_id)
-                if peer_node and peer_node.type == CanvasNodeType.TAKE_COMPARE_NODE:
-                    linked_take_clip = compiled_clip_by_node_id[peer_id]
-                    break
-
-        if linked_take_clip is not None and (tt == TrackType.SFX_ANCHORED or explicit_start == 0):
-            start_ms = linked_take_clip.start_ms
-            linked_line = linked_take_clip.linked_line_id
-        else:
-            start_ms = max(0, explicit_start)
-            linked_line = None
-
-        target = tracks_by_type[tt]
-        if tt == TrackType.BGM and target.auto_ducking is not None:
-            target.auto_ducking.enabled = bool(mn.data.get("auto_ducking", True))
-
-        mn_gain_db = float(mn.data.get("gain_db", 0.0) or 0.0)
-        m_clip = AudioClip(
-            clip_id=f"clip-{uuid.uuid4().hex[:8]}",
-            media_asset_id=asset_id_str,
-            linked_line_id=linked_line,
-            start_ms=start_ms,
-            duration_ms=max(200, dur_ms),
-            gain_db=max(-24.0, min(12.0, mn_gain_db)),
-            fade_in_ms=20,
-            fade_out_ms=40,
-            effect_chain=_collect_fx_chain(mn.id, node_map, graph.edges),
-        )
-        target.clips.append(m_clip)
-        compiled_clip_by_node_id[mn.id] = m_clip
-
-    # Deterministically sync review_sticky_node notes into draft ReviewAnnotationRow markers
-    if opts.sync_review_notes:
-        for sn in [n for n in graph.nodes if n.type == CanvasNodeType.REVIEW_STICKY_NODE]:
-            note_text = str(sn.data.get("note") or "").strip()
-            if not note_text:
-                continue
-            anchor_clip: AudioClip | None = None
-            for edge in graph.edges:
-                peer_id = edge.source if edge.target == sn.id else edge.target if edge.source == sn.id else None
-                if peer_id and peer_id in compiled_clip_by_node_id:
-                    anchor_clip = compiled_clip_by_node_id[peer_id]
-                    break
-            ts_ms = anchor_clip.start_ms if anchor_clip else 0
-            linked_line_id = anchor_clip.linked_line_id if anchor_clip else None
-            linked_clip_id = anchor_clip.clip_id if anchor_clip else None
-            ann_id = f"ann-canvas-{episode_id[:8]}-{sn.id}"[:120]
-
-            existing_ann = await session.get(ReviewAnnotationRow, ann_id)
-            if existing_ann is not None:
-                existing_ann.timestamp_ms = ts_ms
-                existing_ann.linked_line_id = linked_line_id
-                existing_ann.linked_clip_id = linked_clip_id
-                existing_ann.comment = note_text
-                session.add(existing_ann)
-            else:
-                session.add(
-                    ReviewAnnotationRow(
-                        annotation_id=ann_id,
-                        episode_id=episode_id,
-                        reviewer_id="canvas-director",
-                        reviewer_name="画布导演便签",
-                        stage="draft",
-                        timestamp_ms=ts_ms,
-                        linked_line_id=linked_line_id,
-                        linked_clip_id=linked_clip_id,
-                        comment=note_text,
-                        status="open",
-                        created_at=_utc_now(),
-                    )
-                )
-
-    if script_dirty:
-        ep.script_ir_json = dict(ir.model_dump(mode="json"))
-    if canvas_dirty:
-        ep.canvas_graph_json = dict(graph.model_dump(mode="json"))
-    ep.timeline_json = dict(timeline.model_dump(mode="json"))
-    ep.updated_at = _utc_now()
-    session.add(ep)
-    await session.commit()
-    await session.refresh(ep)
-    return timeline
+    return await compile_canvas_graph(session, pipeline, ep, payload or CompileCanvasRequest())
 
 
 # ---------------------------------------------------------------------------
@@ -898,7 +435,7 @@ async def get_timeline(
     ep = await _get_episode_or_404(session, episode_id)
     if ep.timeline_json:
         return TimelineJSON.model_validate(ep.timeline_json)
-    return _default_timeline(episode_id)
+    return default_timeline(episode_id)
 
 
 @router.put("/api/v1/episodes/{episode_id}/timeline", response_model=TimelineJSON)
@@ -1007,17 +544,11 @@ async def _seed_default_presets(session: AsyncSession) -> None:
 
 
 @router.get("/api/v1/fx/presets", response_model=list[EffectPresetDTO])
-async def list_fx_presets(
-    session: AsyncSession = Depends(get_db_session),
-) -> list[EffectPresetDTO]:
-    rows = (
-        await session.execute(select(EffectPresetRow).order_by(EffectPresetRow.created_at.desc()))
-    ).scalars().all()
+async def list_fx_presets(session: AsyncSession = Depends(get_db_session)) -> list[EffectPresetDTO]:
+    rows = (await session.execute(select(EffectPresetRow).order_by(EffectPresetRow.created_at.desc()))).scalars().all()
     if not rows:
         await _seed_default_presets(session)
-        rows = (
-            await session.execute(select(EffectPresetRow).order_by(EffectPresetRow.created_at.desc()))
-        ).scalars().all()
+        rows = (await session.execute(select(EffectPresetRow).order_by(EffectPresetRow.created_at.desc()))).scalars().all()
     return [_preset_row_to_dto(r) for r in rows]
 
 
@@ -1058,6 +589,7 @@ async def delete_fx_preset(
 @router.post("/api/v1/fx/audition")
 async def audition_fx_loop(
     payload: FxAuditionRequest,
+    request: Request,
     session: AsyncSession = Depends(get_db_session),
     storage: StorageBackend = Depends(get_storage),
     registry: PluginRegistryService = Depends(get_registry),
@@ -1078,6 +610,7 @@ async def audition_fx_loop(
     if sliced.shape[0] == 0:
         sliced = audio[: min(audio.shape[0], dur_samples)]
 
+    cfg = request.app.state.settings
     cur = sliced
     for node in payload.effect_chain:
         if node.bypass:
@@ -1102,6 +635,8 @@ async def audition_fx_loop(
             out_wav = await pull_audio_bytes(
                 audio_url=fx_res.get("output_audio_url"),
                 audio_b64=fx_res.get("output_audio_b64"),
+                allow_private_urls=cfg.allow_private_plugin_urls,
+                allowed_hosts=cfg.ssrf_allowlist(),
             )
             cur, proc_sr = await asyncio.to_thread(read_wav_float32, out_wav)
             if proc_sr != sr:
@@ -1112,8 +647,60 @@ async def audition_fx_loop(
     cur = await asyncio.to_thread(apply_zero_crossing_fades, cur, sr, 10, 10)
     out_wav_bytes = await asyncio.to_thread(write_wav_pcm24, cur, sr)
     opus_bytes = await asyncio.to_thread(transcode_preview_opus, out_wav_bytes)
-    return Response(
-        content=opus_bytes,
-        media_type="audio/ogg",
-        headers={"Cache-Control": "no-store"},
+    return Response(content=opus_bytes, media_type="audio/ogg", headers={"Cache-Control": "no-store"})
+
+
+class PatchClipRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=2000)
+    tts_plugin_id: str | None = None
+    character_id: str | None = None
+    emotion_tag: str = "neutral"
+    speed_factor: float = Field(default=1.0, gt=0.25, le=3.0)
+    target_duration_ms: int | None = Field(default=None, ge=100, le=60000)
+    voice_id: str | None = None
+
+
+@router.post("/api/v1/episodes/{episode_id}/timeline/patch-clip")
+async def patch_timeline_clip(
+    episode_id: str,
+    payload: PatchClipRequest,
+    session: AsyncSession = Depends(get_db_session),
+    pipeline: PluginPipelineService = Depends(get_pipeline),
+) -> dict[str, Any]:
+    """Synthesize a short localized patch audio clip for non-destructive Clip Editor replacement."""
+    ep = await _get_episode_or_404(session, episode_id)
+    chosen_plugin = payload.tts_plugin_id
+    chosen_voice = payload.voice_id
+
+    if payload.character_id:
+        char_row = await session.get(CharacterBibleRow, payload.character_id)
+        if char_row is not None:
+            if not chosen_plugin and char_row.preferred_tts_plugin_id:
+                chosen_plugin = char_row.preferred_tts_plugin_id
+            if not chosen_voice:
+                params = char_row.default_params_json or {}
+                if isinstance(params, dict) and params.get("voice_id"):
+                    chosen_voice = str(params["voice_id"])
+                elif char_row.voice_asset_id:
+                    chosen_voice = char_row.voice_asset_id
+
+    tts_req = TTSRequest(
+        text=payload.text.strip(),
+        voice_id=chosen_voice,
+        emotion_tag=payload.emotion_tag,
+        speed_factor=payload.speed_factor,
+        target_duration_ms=payload.target_duration_ms,
+        sample_rate=48000,
     )
+    res = await pipeline.synthesize_with_pipeline(
+        session=session,
+        tts_request=tts_req,
+        plugin_id=chosen_plugin,
+        project_id=ep.project_id,
+        asset_name=f"{ep.episode_id}_patch_{uuid.uuid4().hex[:6]}",
+        run_asr_qa=False,
+    )
+    return {
+        "media_asset": res["media_asset"],
+        "plugin_id": res["plugin_id"],
+    }

@@ -1,8 +1,10 @@
 import type {
   AssetKind,
+  BroadcastPackaging,
   CanvasGraph,
   CharacterBible,
   CopyrightMetadata,
+  CreationSkill,
   EffectChainNode,
   EffectTier,
   Episode,
@@ -15,11 +17,14 @@ import type {
   PluginConfigUpdate,
   Project,
   ProjectMode,
+  QuickPromptTemplate,
   ReviewAnnotation,
   ReviewStage,
   ReviewStatus,
   ScriptIR,
   ScriptLine,
+  SkillCategory,
+  SystemPromptTemplate,
   TimelineJSON,
   VersionSnapshot,
   VoiceRightsMetadata,
@@ -46,6 +51,8 @@ export interface EffectPresetDTO {
 export interface RenderResult {
   render_id: string;
   media_asset: MediaAsset;
+  wav_download_path?: string;
+  opus_download_path?: string | null;
   report: {
     duration_ms: number;
     sample_rate: number;
@@ -57,6 +64,22 @@ export interface RenderResult {
     tracks_rendered: number;
     clips_rendered: number;
   };
+}
+
+export interface EpisodeRenderRecord {
+  render_id: string;
+  episode_id: string;
+  project_id: string | null;
+  loudness_preset: string;
+  status: string;
+  created_at: string;
+  updated_at: string;
+  error_message: string | null;
+  report: RenderResult["report"] | null;
+  media_asset: MediaAsset | null;
+  wav_download_path: string | null;
+  opus_download_path: string | null;
+  preview_stream_path: string | null;
 }
 
 export interface ExportDAWResult {
@@ -125,10 +148,14 @@ export interface BroadcastQAReport {
   has_room_tone: boolean;
   loudness: {
     preset: string;
+    source?: "latest_master" | "raw_mix" | "simulated_master" | string;
+    master_asset_id?: string;
     target_lufs: number;
     target_true_peak_dbtp: number;
     measured_lufs: number;
     measured_true_peak_dbtp: number;
+    raw_mix_lufs?: number | null;
+    raw_mix_true_peak_dbtp?: number | null;
     passed: boolean;
   } | null;
   open_annotations: number;
@@ -161,16 +188,86 @@ export interface MusicRecommendReport {
     scene_id: string;
     scene_title: string;
     query: string;
+    expanded_query?: string;
+    expanded_keywords?: string[];
+    llm_plugin_id?: string;
     search_plugin_id: string;
+    local_semantic_hits?: Array<MediaAsset & { similarity_score?: number }>;
     hits: MediaSearchHit[];
   }>;
 }
 
+export interface CanvasDiffSummary {
+  added_clips: Array<{ clip_id: string; source_node_id: string | null; track_type: string; start_ms: number }>;
+  updated_takes: Array<{ clip_id: string; source_node_id: string | null; old_asset_id: string; new_asset_id: string }>;
+  updated_fx: number;
+  removed_clips: number;
+  preserved_manual_edits: number;
+  summary_lines: string[];
+}
+
+export interface AIGenerateCanvasResult {
+  canvas: CanvasGraph;
+  stats: {
+    scenes: number;
+    takes: number;
+    fx_nodes: number;
+    sfx_nodes: number;
+    bgm_nodes: number;
+    room_tone_nodes: number;
+    sticky_notes: number;
+    preserved_locked: number;
+  };
+  llm_plugin_id: string | null;
+}
+
+export interface AuthUserDTO {
+  user_id: string;
+  username: string;
+  display_name: string;
+  role: string;
+  is_active: boolean;
+  created_at?: string;
+}
+
+export interface AsyncJobDTO {
+  job_id: string;
+  job_type: string;
+  celery_task_id: string | null;
+  project_id: string | null;
+  episode_id: string | null;
+  status: "queued" | "running" | "succeeded" | "failed";
+  progress_pct: number;
+  message: string;
+  result: Record<string, unknown>;
+  error_message: string | null;
+  created_by: string | null;
+  poll_url: string;
+  events_url: string;
+  created_at: string;
+  updated_at: string;
+}
+
+const JWT_STORAGE_KEY = "voxstudio_jwt";
+
+export function getAuthToken(): string | null {
+  if (typeof window === "undefined") return null;
+  return window.localStorage.getItem(JWT_STORAGE_KEY);
+}
+
+export function setAuthToken(token: string | null): void {
+  if (typeof window === "undefined") return;
+  if (token) window.localStorage.setItem(JWT_STORAGE_KEY, token);
+  else window.localStorage.removeItem(JWT_STORAGE_KEY);
+}
+
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const token = getAuthToken();
   const resp = await fetch(url, {
     ...init,
     headers: {
       ...(init?.body instanceof FormData ? {} : { "Content-Type": "application/json" }),
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
       ...(init?.headers ?? {}),
     },
     cache: "no-store",
@@ -195,12 +292,80 @@ export function getPreviewAudioUrl(assetId: string): string {
   return `/api/v1/media/${encodeURIComponent(assetId)}/stream/preview`;
 }
 
+export function mediaDownloadUrl(assetId: string, format: "wav" | "opus" = "wav"): string {
+  return `/api/v1/media/${encodeURIComponent(assetId)}/download?format=${format}`;
+}
+
 export function getVideoStreamUrl(assetId: string): string {
   return `/api/v1/media/${encodeURIComponent(assetId)}/stream/video`;
 }
 
 export const api = {
   getHealth: () => requestJson<HealthResponse>("/api/health"),
+
+  // Auth & RBAC
+  login: (username: string, password: string) =>
+    requestJson<{ access_token: string; token_type: string; user: AuthUserDTO }>(
+      "/api/v1/auth/login",
+      { method: "POST", body: JSON.stringify({ username, password }) },
+    ),
+  register: (payload: { username: string; password: string; display_name?: string; role?: string }) =>
+    requestJson<{ access_token: string; token_type: string; user: AuthUserDTO }>(
+      "/api/v1/auth/register",
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+  me: () => requestJson<AuthUserDTO>("/api/v1/auth/me"),
+
+  // Async Jobs & SSE Progress
+  getJob: (jobId: string) =>
+    requestJson<AsyncJobDTO>(`/api/v1/jobs/${encodeURIComponent(jobId)}`),
+  listJobs: (params?: { project_id?: string; episode_id?: string }) => {
+    const qs = new URLSearchParams();
+    if (params?.project_id) qs.set("project_id", params.project_id);
+    if (params?.episode_id) qs.set("episode_id", params.episode_id);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return requestJson<AsyncJobDTO[]>(`/api/v1/jobs${suffix}`);
+  },
+  waitForJob: (jobId: string, onProgress?: (job: AsyncJobDTO) => void): Promise<AsyncJobDTO> =>
+    new Promise((resolve, reject) => {
+      let settled = false;
+      let timer: number | undefined;
+      let consecutiveErrors = 0;
+
+      const finish = (job: AsyncJobDTO) => {
+        if (settled) return;
+        settled = true;
+        if (timer !== undefined) window.clearInterval(timer);
+        onProgress?.(job);
+        if (job.status === "succeeded") resolve(job);
+        else reject(new Error(job.error_message || job.message || "任务失败"));
+      };
+
+      const pollOnce = async () => {
+        if (settled) return;
+        try {
+          const job = await requestJson<AsyncJobDTO>(`/api/v1/jobs/${encodeURIComponent(jobId)}`);
+          consecutiveErrors = 0;
+          onProgress?.(job);
+          if (job.status === "succeeded" || job.status === "failed") {
+            finish(job);
+          }
+        } catch (err) {
+          consecutiveErrors += 1;
+          if (consecutiveErrors >= 3 && !settled) {
+            settled = true;
+            if (timer !== undefined) window.clearInterval(timer);
+            reject(err);
+          }
+        }
+      };
+
+      // Use immediate + interval HTTP polling rather than EventSource, which stalls behind Next.js proxy buffering.
+      void pollOnce();
+      timer = window.setInterval(() => {
+        void pollOnce();
+      }, 600);
+    }),
 
   // Projects
   listProjects: () => requestJson<Project[]>("/api/v1/projects"),
@@ -210,12 +375,44 @@ export const api = {
     title: string;
     mode: ProjectMode;
     description?: string;
+    cover_preset?: string | null;
     initial_episode_title?: string;
+    initial_hosts?: string[];
+    program_format?: string | null;
+    default_skill_ids?: string[] | null;
+    target_duration_s?: number | null;
+    broadcast_packaging?: BroadcastPackaging | null;
   }) =>
     requestJson<Project>("/api/v1/projects", {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  updateProject: (
+    projectId: string,
+    payload: {
+      title?: string;
+      mode?: ProjectMode;
+      description?: string;
+      cover_preset?: string | null;
+      clear_cover?: boolean;
+      program_format?: string | null;
+      default_skill_ids?: string[] | null;
+      target_duration_s?: number | null;
+      broadcast_packaging?: BroadcastPackaging | null;
+    },
+  ) =>
+    requestJson<Project>(`/api/v1/projects/${encodeURIComponent(projectId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+  uploadProjectCover: (projectId: string, file: File) => {
+    const fd = new FormData();
+    fd.append("file", file);
+    return requestJson<Project>(`/api/v1/projects/${encodeURIComponent(projectId)}/cover`, {
+      method: "POST",
+      body: fd,
+    });
+  },
   deleteProject: (projectId: string) =>
     requestJson<void>(`/api/v1/projects/${encodeURIComponent(projectId)}`, {
       method: "DELETE",
@@ -226,6 +423,29 @@ export const api = {
     requestJson<Episode>(`/api/v1/projects/${encodeURIComponent(projectId)}/episodes`, {
       method: "POST",
       body: JSON.stringify({ title }),
+    }),
+  setEpisodeTemplate: (projectId: string, episodeId: string) =>
+    requestJson<Project>(
+      `/api/v1/projects/${encodeURIComponent(projectId)}/episodes/${encodeURIComponent(episodeId)}/set-template`,
+      { method: "POST" },
+    ),
+  cloneEpisode: (
+    projectId: string,
+    payload: {
+      title: string;
+      source_episode_id?: string | null;
+      inherit_script_structure?: boolean;
+      clear_dialogue_takes?: boolean;
+      inherit_packaging_tracks?: boolean;
+    },
+  ) =>
+    requestJson<{
+      episode: Episode;
+      cloned_from_episode_id: string;
+      inherited_summary: string[];
+    }>(`/api/v1/projects/${encodeURIComponent(projectId)}/episodes/clone`, {
+      method: "POST",
+      body: JSON.stringify(payload),
     }),
   updateEpisode: (
     projectId: string,
@@ -280,6 +500,7 @@ export const api = {
       aliases?: string[];
       voice_asset_id?: string | null;
       preferred_tts_plugin_id?: string | null;
+      default_params?: Record<string, unknown>;
     },
   ) =>
     requestJson<CharacterBible>(
@@ -302,7 +523,13 @@ export const api = {
     }),
   segmentScript: (
     episodeId: string,
-    payload: { raw_text: string; llm_plugin_id?: string | null; auto_create_characters?: boolean },
+    payload: {
+      raw_text: string;
+      llm_plugin_id?: string | null;
+      auto_create_characters?: boolean;
+      production_mode?: "per_line" | "seed_audio_omni";
+      skill_ids?: string[];
+    },
   ) =>
     requestJson<{
       script_ir: ScriptIR;
@@ -312,6 +539,29 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  synthesizeSceneOmni: (
+    episodeId: string,
+    sceneId: string,
+    payload?: {
+      tts_plugin_id?: string | null;
+      prompt_override?: string | null;
+      credit_ceiling?: number | null;
+      reference_video_url?: string | null;
+      omni_params?: Record<string, unknown> | null;
+    },
+  ) =>
+    requestJson<{
+      scene_id: string;
+      prompt: string;
+      character_refs: string[];
+      take: Record<string, unknown>;
+      media_asset: MediaAsset;
+      plugin_id: string;
+      script_ir: ScriptIR;
+    }>(
+      `/api/v1/episodes/${encodeURIComponent(episodeId)}/script/scenes/${encodeURIComponent(sceneId)}/synthesize-omni`,
+      { method: "POST", body: JSON.stringify(payload ?? {}) },
+    ),
   synthesizeLine: (
     episodeId: string,
     lineId: string,
@@ -339,6 +589,14 @@ export const api = {
       `/api/v1/episodes/${encodeURIComponent(episodeId)}/script/synthesize-all`,
       { method: "POST", body: JSON.stringify(payload) },
     ),
+  submitBatchTtsJob: (
+    episodeId: string,
+    payload: { only_missing?: boolean; tts_plugin_id?: string | null; run_asr_qa?: boolean },
+  ) =>
+    requestJson<AsyncJobDTO>(
+      `/api/v1/episodes/${encodeURIComponent(episodeId)}/script/synthesize-all`,
+      { method: "POST", body: JSON.stringify({ ...payload, async_mode: true }) },
+    ),
 
   // Canvas & Timeline (Phase 3)
   getCanvas: (episodeId: string) =>
@@ -353,6 +611,52 @@ export const api = {
       `/api/v1/episodes/${encodeURIComponent(episodeId)}/canvas/seed-from-script`,
       { method: "POST" },
     ),
+  aiGenerateCanvas: (
+    episodeId: string,
+    options?: {
+      llm_plugin_id?: string | null;
+      search_plugin_id?: string | null;
+      preserve_locked?: boolean;
+      auto_bind_assets?: boolean;
+      generation_mode?: "per_line" | "seed_audio_omni" | "hybrid";
+    },
+  ) =>
+    requestJson<AIGenerateCanvasResult>(
+      `/api/v1/episodes/${encodeURIComponent(episodeId)}/canvas/ai-generate`,
+      { method: "POST", body: JSON.stringify(options ?? {}) },
+    ),
+  submitCanvasMaterializeJob: (
+    episodeId: string,
+    options?: {
+      auto_generate_music_fallback?: boolean;
+      run_asr_qa?: boolean;
+      concurrency?: number;
+    },
+  ) =>
+    requestJson<AsyncJobDTO>(
+      `/api/v1/episodes/${encodeURIComponent(episodeId)}/canvas/materialize`,
+      { method: "POST", body: JSON.stringify({ ...(options ?? {}), async_mode: true }) },
+    ),
+  diffCanvasToTimeline: (
+    episodeId: string,
+    options?: {
+      auto_synthesize_missing?: boolean;
+      ripple_on_take_change?: boolean;
+    },
+  ) =>
+    requestJson<CanvasDiffSummary>(
+      `/api/v1/episodes/${encodeURIComponent(episodeId)}/canvas/diff`,
+      { method: "POST", body: JSON.stringify({ ...(options ?? {}), mode: "incremental" }) },
+    ),
+  syncCanvasNodeToTimeline: (
+    episodeId: string,
+    nodeId: string,
+    options?: { preserve_trim?: boolean; ripple_following?: boolean },
+  ) =>
+    requestJson<{ updated_clip_ids: string[]; timeline: TimelineJSON }>(
+      `/api/v1/episodes/${encodeURIComponent(episodeId)}/canvas/nodes/${encodeURIComponent(nodeId)}/sync-to-timeline`,
+      { method: "POST", body: JSON.stringify(options ?? {}) },
+    ),
   compileCanvasToTimeline: (
     episodeId: string,
     options?: {
@@ -360,6 +664,9 @@ export const api = {
       sync_review_notes?: boolean;
       default_gap_ms?: number;
       overlap_lead_ms?: number;
+      mode?: "replace" | "incremental";
+      ripple_on_take_change?: boolean;
+      apply_broadcast_packaging?: boolean;
     },
   ) =>
     requestJson<TimelineJSON>(
@@ -376,9 +683,14 @@ export const api = {
       line_id?: string | null;
       character_name?: string;
       text: string;
+      prompt_directive?: string | null;
       emotion_tag?: string;
       tts_plugin_id?: string | null;
       voice_asset_id?: string | null;
+      voice_id?: string | null;
+      scenario?: string | null;
+      model?: string | null;
+      params?: Record<string, unknown>;
       run_asr_qa?: boolean;
     },
   ) =>
@@ -400,6 +712,25 @@ export const api = {
       method: "PUT",
       body: JSON.stringify(timeline),
     }),
+  patchTimelineClip: (
+    episodeId: string,
+    payload: {
+      text: string;
+      tts_plugin_id?: string | null;
+      character_id?: string | null;
+      emotion_tag?: string;
+      speed_factor?: number;
+      target_duration_ms?: number | null;
+      voice_id?: string | null;
+    },
+  ) =>
+    requestJson<{ media_asset: MediaAsset; plugin_id: string }>(
+      `/api/v1/episodes/${encodeURIComponent(episodeId)}/timeline/patch-clip`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    ),
 
   // FX Presets & Loop Audition (Phase 3)
   listFxPresets: () => requestJson<EffectPresetDTO[]>("/api/v1/fx/presets"),
@@ -436,15 +767,39 @@ export const api = {
     return resp.blob();
   },
 
-  // Render & DAW Export
+  // Render & DAW Export (sync or async job)
   renderTimeline: (payload: {
     timeline: TimelineJSON;
     project_id?: string | null;
     output_name?: string;
+    async_mode?: boolean;
   }) =>
     requestJson<RenderResult>("/api/v1/render/timeline", {
       method: "POST",
       body: JSON.stringify(payload),
+    }),
+  submitRenderTimelineJob: (payload: {
+    timeline: TimelineJSON;
+    project_id?: string | null;
+    output_name?: string;
+  }) =>
+    requestJson<AsyncJobDTO>("/api/v1/render/timeline", {
+      method: "POST",
+      body: JSON.stringify({ ...payload, async_mode: true }),
+    }),
+  listEpisodeRenders: (episodeId: string) =>
+    requestJson<EpisodeRenderRecord[]>(
+      `/api/v1/render/episodes/${encodeURIComponent(episodeId)}/renders`,
+    ),
+  submitExportDawJob: (payload: {
+    timeline: TimelineJSON;
+    project_title?: string;
+    project_id?: string | null;
+    formats?: string[];
+  }) =>
+    requestJson<AsyncJobDTO>("/api/v1/render/export-daw", {
+      method: "POST",
+      body: JSON.stringify({ ...payload, async_mode: true }),
     }),
 
   // Review Annotations & Metering (Phase 4)
@@ -503,10 +858,18 @@ export const api = {
       `/api/v1/agents/episodes/${encodeURIComponent(episodeId)}/editing-advice`,
       { method: "POST", body: JSON.stringify({ apply_adjustments: applyAdjustments }) },
     ),
-  runBroadcastQaAgent: (episodeId: string, measureLoudness = true) =>
+  runBroadcastQaAgent: (episodeId: string, measureLoudness = true, checkRawMix = false) =>
     requestJson<BroadcastQAReport>(
       `/api/v1/agents/episodes/${encodeURIComponent(episodeId)}/qa-report`,
-      { method: "POST", body: JSON.stringify({ measure_loudness: measureLoudness }) },
+      { method: "POST", body: JSON.stringify({ measure_loudness: measureLoudness, check_raw_mix: checkRawMix }) },
+    ),
+  submitBroadcastQaJob: (episodeId: string, measureLoudness = true, checkRawMix = false) =>
+    requestJson<AsyncJobDTO>(
+      `/api/v1/agents/episodes/${encodeURIComponent(episodeId)}/qa-report`,
+      {
+        method: "POST",
+        body: JSON.stringify({ measure_loudness: measureLoudness, check_raw_mix: checkRawMix, async_mode: true }),
+      },
     ),
   runMusicRecommendAgent: (episodeId: string) =>
     requestJson<MusicRecommendReport>(
@@ -559,6 +922,67 @@ export const api = {
       `/api/v1/plugins/invoke/${encodeURIComponent(capability)}${pluginId ? `?plugin_id=${encodeURIComponent(pluginId)}` : ""}`,
       { method: "POST", body: JSON.stringify(body) },
     ),
+  configureMiniMaxApiKey: (payload: { api_key: string; enable?: boolean }) =>
+    requestJson<{ configured: boolean; enabled: boolean; plugins: PluginConfig[] }>(
+      "/api/v1/plugins/presets/minimax/api-key",
+      { method: "POST", body: JSON.stringify({ api_key: payload.api_key, enable: payload.enable ?? true }) },
+    ),
+  configureJimengPreset: (payload: {
+    endpoint_url: string;
+    api_key?: string | null;
+    enable?: boolean;
+    max_credits_tts?: number;
+    max_credits_music?: number;
+    default_scenario?: "omni-dubbing" | "text-reading";
+  }) =>
+    requestJson<{
+      configured: boolean;
+      enabled: boolean;
+      endpoint_url: string;
+      health: Record<string, unknown>;
+      plugins: PluginConfig[];
+    }>("/api/v1/plugins/presets/jimeng/configure", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  getJimengCatalog: (refresh = false) =>
+    requestJson<{
+      configured: boolean;
+      enabled: boolean;
+      endpoint_url: string | null;
+      extra_config?: Record<string, unknown>;
+      health: {
+        status?: string;
+        cli_version?: string;
+        account?: {
+          display_name?: string;
+          available_credits?: string;
+          vip_level?: string;
+          is_vip?: boolean;
+        };
+        error?: string;
+      } | null;
+      catalog: {
+        models?: Array<Record<string, unknown>>;
+        voices?: Array<{ voiceId: string; voiceName: string; previewAvailable?: boolean; tags?: Record<string, string> }>;
+        voice_count?: number;
+        default_tts_model?: string;
+        default_music_model?: string;
+      } | null;
+    }>(`/api/v1/plugins/presets/jimeng/catalog${refresh ? "?refresh=true" : ""}`),
+  generateMusicAsset: (payload: {
+    prompt: string;
+    duration_s: number;
+    name?: string;
+    project_id?: string | null;
+    episode_id?: string | null;
+    plugin_id?: string;
+    credit_ceiling?: number | null;
+  }) =>
+    requestJson<MediaAsset>("/api/v1/media/generate-music", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
 
   // Media Assets
   listMedia: (params?: { kind?: AssetKind; project_id?: string; q?: string }) => {
@@ -622,6 +1046,182 @@ export const api = {
       plugin_hits: MediaSearchHit[];
       plugin_id: string | null;
     }>("/api/v1/media/search", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  // Three-Layer Prompts & Creation Skills
+  listSystemPrompts: () =>
+    requestJson<SystemPromptTemplate[]>("/api/v1/prompts/system"),
+  updateSystemPrompt: (promptKey: string, content: string) =>
+    requestJson<SystemPromptTemplate>(
+      `/api/v1/prompts/system/${encodeURIComponent(promptKey)}`,
+      { method: "PUT", body: JSON.stringify({ content }) },
+    ),
+  resetSystemPrompt: (promptKey: string) =>
+    requestJson<SystemPromptTemplate>(
+      `/api/v1/prompts/system/${encodeURIComponent(promptKey)}/reset`,
+      { method: "POST" },
+    ),
+  listCreationSkills: (params?: { category?: string; program_format?: string }) => {
+    const qs = new URLSearchParams();
+    if (params?.category) qs.set("category", params.category);
+    if (params?.program_format) qs.set("program_format", params.program_format);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return requestJson<CreationSkill[]>(`/api/v1/prompts/skills${suffix}`);
+  },
+  createCreationSkill: (payload: {
+    name: string;
+    category: SkillCategory;
+    program_formats?: string[];
+    description?: string;
+    content_md: string;
+    tags?: string[];
+  }) =>
+    requestJson<CreationSkill>("/api/v1/prompts/skills", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateCreationSkill: (
+    skillId: string,
+    payload: {
+      name?: string;
+      category?: SkillCategory;
+      program_formats?: string[];
+      description?: string;
+      content_md?: string;
+      tags?: string[];
+    },
+  ) =>
+    requestJson<CreationSkill>(`/api/v1/prompts/skills/${encodeURIComponent(skillId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+  deleteCreationSkill: (skillId: string) =>
+    requestJson<void>(`/api/v1/prompts/skills/${encodeURIComponent(skillId)}`, {
+      method: "DELETE",
+    }),
+  resetCreationSkill: (skillId: string) =>
+    requestJson<CreationSkill>(
+      `/api/v1/prompts/skills/${encodeURIComponent(skillId)}/reset`,
+      { method: "POST" },
+    ),
+  listQuickPromptTemplates: () =>
+    requestJson<QuickPromptTemplate[]>("/api/v1/prompts/quick-templates"),
+  createQuickPromptTemplate: (payload: {
+    name: string;
+    category: string;
+    description?: string;
+    template_text: string;
+  }) =>
+    requestJson<QuickPromptTemplate>("/api/v1/prompts/quick-templates", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateQuickPromptTemplate: (
+    templateId: string,
+    payload: {
+      name?: string;
+      category?: string;
+      description?: string;
+      template_text?: string;
+    },
+  ) =>
+    requestJson<QuickPromptTemplate>(
+      `/api/v1/prompts/quick-templates/${encodeURIComponent(templateId)}`,
+      { method: "PATCH", body: JSON.stringify(payload) },
+    ),
+  deleteQuickPromptTemplate: (templateId: string) =>
+    requestJson<void>(
+      `/api/v1/prompts/quick-templates/${encodeURIComponent(templateId)}`,
+      { method: "DELETE" },
+    ),
+  resetQuickPromptTemplate: (templateId: string) =>
+    requestJson<QuickPromptTemplate>(
+      `/api/v1/prompts/quick-templates/${encodeURIComponent(templateId)}/reset`,
+      { method: "POST" },
+    ),
+  buildDeliveryPackage: (episodeId: string) =>
+    requestJson<{
+      delivery_id: string;
+      filename: string;
+      size_bytes: number;
+      manifest: Record<string, unknown>;
+      download_path: string;
+    }>(`/api/v1/render/episodes/${encodeURIComponent(episodeId)}/delivery-package`, {
+      method: "POST",
+    }),
+  clockFitEpisode: (
+    episodeId: string,
+    payload: {
+      target_duration_s: number;
+      apply?: boolean;
+      strategy?: "auto" | "adjust_gaps" | "trim_bed_outro" | "rate_stretch";
+    },
+  ) =>
+    requestJson<{
+      plan: {
+        actual_s: number;
+        target_s: number;
+        delta_s: number;
+        status: "on_target" | "overtime" | "undertime";
+        strategies: Array<{
+          id: "adjust_gaps" | "trim_bed_outro" | "rate_stretch" | "auto";
+          label: string;
+          description: string;
+          estimated_delta_s?: number;
+          recommended_rate?: number;
+        }>;
+      };
+      applied: boolean;
+      new_duration_s?: number;
+      outcome?: { strategy: string; actions_taken: string[]; new_duration_s: number; remaining_delta_s: number };
+      timeline?: TimelineJSON;
+    }>(`/api/v1/render/episodes/${encodeURIComponent(episodeId)}/clock-fit`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  composeDirectorPrompt: (payload: {
+    scene_title: string;
+    scene_description?: string;
+    program_type?: string;
+    characters?: string[];
+    lines: Array<{
+      speaker: string;
+      text: string;
+      emotion_tag?: string;
+      sfx_hints?: string[];
+    }>;
+    skill_ids?: string[];
+    base_prompt?: string;
+    mode?: "director" | "radio_rewrite";
+    llm_plugin_id?: string | null;
+    project_id?: string | null;
+  }) =>
+    requestJson<{
+      prompt: string;
+      used_skills: Array<{ skill_id: string; name: string }>;
+      llm_plugin_id: string;
+    }>("/api/v1/prompts/compose-director", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  distillSkillFromPrompt: (payload: {
+    source_prompt: string;
+    sample_context?: string;
+    suggested_name?: string | null;
+    category?: SkillCategory;
+    llm_plugin_id?: string | null;
+    project_id?: string | null;
+  }) =>
+    requestJson<{
+      name: string;
+      category: SkillCategory;
+      description: string;
+      tags: string[];
+      content_md: string;
+      llm_plugin_id: string;
+    }>("/api/v1/prompts/distill-skill", {
       method: "POST",
       body: JSON.stringify(payload),
     }),

@@ -1,75 +1,218 @@
 "use client";
 
-import type {
-  AudioClip,
-  EffectChainNode,
-  LoudnessPreset,
-  MediaAsset,
-  Project,
-  ReviewAnnotation,
+import {
+  LOUDNESS_TARGETS,
+  type AudioClip,
+  type EffectChainNode,
+  type LineTake,
+  type LoudnessPreset,
+  type MediaAsset,
+  type Project,
+  type ReviewAnnotation,
+  type ScriptIR,
+  type ScriptLine,
+  type TimelineTrack,
 } from "@voxstudio/contracts";
 import {
+  AlertCircle,
+  ArrowRightToLine,
+  AudioWaveform,
   CheckCircle2,
+  Clock,
+  Compass,
   Download,
   Film,
+  Gauge,
+  Group,
+  Layers,
+  Library,
+  Loader2,
   Magnet,
+  Maximize2,
   MousePointer2,
+  Package,
   Pause,
   Play,
-  Plus,
   Redo2,
+  Repeat,
   RotateCcw,
   Save,
   Scissors,
+  ScissorsLineDashed,
+  Search,
+  SkipBack,
+  Sliders,
   Sparkles,
   Trash2,
   Undo2,
-  Volume2,
+  Ungroup,
+  Workflow,
+  X,
 } from "lucide-react";
-import { useSearchParams } from "next/navigation";
+import Link from "next/link";
+import { useRouter, useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import { FxRackPanel } from "@/components/fx-rack/FxRackPanel";
-import { TimelineCanvas } from "@/components/timeline/TimelineCanvas";
-import { api, getVideoStreamUrl, type ExportDAWResult, type RenderResult } from "@/lib/api";
-import { webAudioEngine } from "@/lib/audio-engine/WebAudioEngine";
+import { MicRecordButton } from "@/components/audio/MicRecordButton";
+import { AudioFader } from "@/components/audio-ui/AudioFader";
+import {
+  BroadcastStereoMeter,
+  CompactStereoMeter,
+} from "@/components/audio-ui/LevelMeter";
+import { FxDrawerChain } from "@/components/fx-rack/FxDrawerChain";
+import { ClipDetailEditor } from "@/components/timeline/ClipDetailEditor";
+import { MixerDrawer } from "@/components/timeline/MixerDrawer";
+import {
+  RightStudioDrawer,
+  type RightDrawerTab,
+} from "@/components/timeline/RightStudioDrawer";
+import {
+  TimelineCanvas,
+  type TimelineCanvasHandle,
+} from "@/components/timeline/TimelineCanvas";
+import { TimelineOverviewBar } from "@/components/timeline/TimelineOverviewBar";
+import {
+  cleanDisplayName,
+  findLongGaps,
+  type EnvelopeMode,
+  type TimelineTool,
+} from "@/components/timeline/timelineGeometry";
+import {
+  api,
+  getPreviewAudioUrl,
+  getVideoStreamUrl,
+  mediaDownloadUrl,
+  type AsyncJobDTO,
+  type EpisodeRenderRecord,
+  type ExportDAWResult,
+  type RenderResult,
+} from "@/lib/api";
+import {
+  webAudioEngine,
+  type StereoMeterReading,
+} from "@/lib/audio-engine/WebAudioEngine";
+import { stripPromptDirective } from "@/lib/audio-engine/clipEditorUtils";
 import { formatTimecode } from "@/lib/audio-engine/envelope";
-import { useVoxStore } from "@/lib/store";
+import {
+  readStoredActiveSelection,
+  resolveActiveProjectAndEpisode,
+  useVoxStore,
+} from "@/lib/store";
+
+const EMPTY_METER: StereoMeterReading = {
+  peakL: 0,
+  peakR: 0,
+  rmsDbL: -60,
+  rmsDbR: -60,
+  truePeakDbtp: -60,
+  shortTermLufs: -60,
+  integratedLufs: -60,
+};
 
 export function TimelineWorkspace() {
+  const router = useRouter();
   const searchParams = useSearchParams();
+  const canvasHandleRef = useRef<TimelineCanvasHandle | null>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+
   const [projects, setProjects] = useState<Project[]>([]);
   const [projectId, setProjectId] = useState("");
   const [episodeId, setEpisodeId] = useState("");
   const [mediaAssets, setMediaAssets] = useState<MediaAsset[]>([]);
+  const [scriptIr, setScriptIr] = useState<ScriptIR | null>(null);
   const [annotations, setAnnotations] = useState<ReviewAnnotation[]>([]);
 
-  const [tool, setTool] = useState<"select" | "blade">("select");
+  const [tool, setTool] = useState<TimelineTool>("select");
+  const [envelopeMode, setEnvelopeMode] = useState<EnvelopeMode>("volume");
   const [pxPerSec, setPxPerSec] = useState(110);
   const [playheadMs, setPlayheadMs] = useState(0);
   const playheadRef = useRef(0);
-  const beforeInspectorGainRef = useRef<typeof timelinePresent>(null);
   const [playing, setPlaying] = useState(false);
-  const [meter, setMeter] = useState<{ peak: number; rmsDb: number }>({ peak: 0, rmsDb: -60 });
+  const [playbackRate, setPlaybackRate] = useState(1.0);
+  const [stereoMeter, setStereoMeter] = useState<StereoMeterReading>(EMPTY_METER);
+  const [trackMeters, setTrackMeters] = useState<Record<string, number>>({});
 
-  const [addTrackId, setAddTrackId] = useState("trk-main");
-  const [addAssetId, setAddAssetId] = useState("");
+  // Studio drawer layout states (Timeline dominates viewport by default!)
+  const [bottomDrawer, setBottomDrawer] = useState<"closed" | "clip" | "fx" | "mixer">("closed");
+  const [dockHeight, setDockHeight] = useState(320);
+  const [rightDrawerOpen, setRightDrawerOpen] = useState(false);
+  const [rightTab, setRightTab] = useState<RightDrawerTab>("library");
+  const [monitorOpen, setMonitorOpen] = useState(false);
+
+  // Minimap viewport state
+  const [viewport, setViewport] = useState({ scrollLeft: 0, clientWidth: 1000, canvasW: 1600, totalMs: 14000 });
+
+  // I/O loop region
+  const [loopStartMs, setLoopStartMs] = useState<number | null>(null);
+  const [loopEndMs, setLoopEndMs] = useState<number | null>(null);
+  const [loopEnabled, setLoopEnabled] = useState(false);
+
+  const [searchQuery, setSearchQuery] = useState("");
+  const [stripOpen, setStripOpen] = useState(false);
+  const [stripThresholdMs, setStripThresholdMs] = useState(700);
+  const [stripTargetGapMs, setStripTargetGapMs] = useState(260);
+  const [hoverHint, setHoverHint] = useState("Space 播放 · V/B/A/R 切换工具 · 双击包络线加点 · 点击底栏开启 FX / 调音台");
+
+  const [takeMenu, setTakeMenu] = useState<{
+    trackId: string;
+    clipId: string;
+    lineId: string;
+    x: number;
+    y: number;
+  } | null>(null);
+
+  const [ctxMenu, setCtxMenu] = useState<{
+    trackId: string;
+    clipId: string;
+    x: number;
+    y: number;
+  } | null>(null);
 
   const [renderResult, setRenderResult] = useState<RenderResult | null>(null);
+  const [renderHistory, setRenderHistory] = useState<EpisodeRenderRecord[]>([]);
   const [dawResult, setDawResult] = useState<ExportDAWResult | null>(null);
+  const [jobProgress, setJobProgress] = useState<AsyncJobDTO | null>(null);
+  const [exportModalOpen, setExportModalOpen] = useState(false);
+  const [renderElapsedSec, setRenderElapsedSec] = useState(0);
+  const [deliveryBusy, setDeliveryBusy] = useState(false);
+  const [deliveryResult, setDeliveryResult] = useState<{
+    delivery_id: string;
+    filename: string;
+    size_bytes: number;
+    download_path: string;
+    manifest: Record<string, unknown>;
+  } | null>(null);
+  const [clockFitOpen, setClockFitOpen] = useState(false);
+  const [clockTargetMin, setClockTargetMin] = useState("28");
+  const [clockTargetSec, setClockTargetSec] = useState("0");
+  const [clockFitPlan, setClockFitPlan] = useState<{
+    actual_s: number;
+    target_s: number;
+    delta_s: number;
+    status: "on_target" | "overtime" | "undertime";
+    strategies: Array<{
+      id: "adjust_gaps" | "trim_bed_outro" | "rate_stretch" | "auto";
+      label: string;
+      description: string;
+      estimated_delta_s?: number;
+      recommended_rate?: number;
+    }>;
+  } | null>(null);
+  const [clockFitBusy, setClockFitBusy] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [notice, setNotice] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [compiledBanner, setCompiledBanner] = useState(false);
-  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const [toast, setToast] = useState<{ msg: string; error?: boolean } | null>(null);
+  const [lastSavedText, setLastSavedText] = useState("已同步");
 
   const {
     timelinePresent,
     timelinePast,
     timelineFuture,
     selectedClipId,
+    selectedClipIds,
     selectedTrackId,
     setSelectedClip,
+    setSelectedClips,
+    toggleClipSelection,
     resetTimelineHistory,
     setTimeline,
     pushTimelineHistory,
@@ -81,102 +224,163 @@ export function TimelineWorkspace() {
     playheadRef.current = playheadMs;
   }, [playheadMs]);
 
-  const flash = (msg: string) => {
-    setNotice(msg);
-    window.setTimeout(() => setNotice(null), 3500);
-  };
+  const flash = useCallback((msg: string, isError = false) => {
+    setToast({ msg, error: isError });
+    window.setTimeout(() => setToast(null), 3500);
+  }, []);
 
   useEffect(() => {
     if (searchParams.get("compiled") === "1") {
-      setCompiledBanner(true);
+      flash("已从无限画布同步对白、锚定 SFX 与导演便签");
     }
     Promise.all([api.listProjects(), api.listMedia()])
       .then(([projList, mediaList]) => {
         setProjects(projList);
-        const audioOnly = mediaList.filter((m) => m.kind !== "video");
-        setMediaAssets(audioOnly);
-        setAddAssetId(audioOnly[0]?.media_asset_id ?? "");
-        const qpProj = searchParams.get("projectId");
-        const qpEp = searchParams.get("episodeId");
-        const chosenProj = projList.find((p) => p.project_id === qpProj) ?? projList[0] ?? null;
-        if (chosenProj) {
-          setProjectId(chosenProj.project_id);
-          const chosenEp =
-            chosenProj.episodes.find((e) => e.episode_id === qpEp) ?? chosenProj.episodes[0] ?? null;
-          if (chosenEp) setEpisodeId(chosenEp.episode_id);
+        setMediaAssets(mediaList.filter((m) => m.kind !== "video"));
+        const stored = readStoredActiveSelection();
+        const {
+          activeProjectId: memProj,
+          activeEpisodeId: memEp,
+          setActiveSelection,
+        } = useVoxStore.getState();
+        const resolved = resolveActiveProjectAndEpisode(
+          projList,
+          searchParams.get("projectId"),
+          searchParams.get("episodeId"),
+          memProj ?? stored.projectId,
+          memEp ?? stored.episodeId,
+        );
+        if (resolved.projectId) {
+          setProjectId(resolved.projectId);
+          setEpisodeId(resolved.episodeId);
+          setActiveSelection(resolved.projectId, resolved.episodeId || null);
         }
       })
-      .catch((err) => setError(err instanceof Error ? err.message : "初始化时间轴失败"));
-  }, [searchParams]);
+      .catch((err) => flash(err instanceof Error ? err.message : "初始化时间轴失败", true));
+  }, [searchParams, flash]);
 
   useEffect(() => {
     if (!episodeId) return;
     webAudioEngine.stop();
+    webAudioEngine.clearCache();
+    webAudioEngine.resetLoudnessStats();
     setPlaying(false);
     setPlayheadMs(0);
+    setTakeMenu(null);
+    setCtxMenu(null);
+    setRenderResult(null);
+    setRenderHistory([]);
     Promise.all([
       api.getTimeline(episodeId),
       api.listAnnotations(episodeId).catch(() => [] as ReviewAnnotation[]),
+      api.getScript(episodeId).catch(() => null),
+      api.listEpisodeRenders(episodeId).catch(() => [] as EpisodeRenderRecord[]),
     ])
-      .then(([tl, anns]) => {
+      .then(([tl, anns, ir, renders]) => {
         resetTimelineHistory(tl);
         setAnnotations(anns);
-        setAddTrackId(tl.tracks[0]?.track_id ?? "trk-main");
+        setScriptIr(ir);
+        setRenderHistory(renders);
+        const latestOk = renders.find((r) => r.status === "succeeded" && r.media_asset && r.report);
+        if (latestOk && latestOk.media_asset && latestOk.report) {
+          setRenderResult({
+            render_id: latestOk.render_id,
+            media_asset: latestOk.media_asset,
+            report: latestOk.report,
+            wav_download_path: latestOk.wav_download_path ?? undefined,
+            opus_download_path: latestOk.opus_download_path ?? undefined,
+          });
+        }
+        if (tl.video_asset_id) setMonitorOpen(true);
       })
-      .catch((err) => setError(err instanceof Error ? err.message : "加载时间轴失败"));
-  }, [episodeId, resetTimelineHistory]);
+      .catch((err) => flash(err instanceof Error ? err.message : "加载时间轴失败", true));
+  }, [episodeId, resetTimelineHistory, flash]);
 
-  // Smoothly update Web Audio track mix during live playback
   useEffect(() => {
-    if (timelinePresent && playing) {
-      webAudioEngine.updateMix(timelinePresent);
-    }
+    const active = busy && jobProgress && jobProgress.status !== "succeeded" && jobProgress.status !== "failed";
+    if (!active) return;
+    setRenderElapsedSec(0);
+    const t = window.setInterval(() => setRenderElapsedSec((s) => s + 1), 1000);
+    return () => window.clearInterval(t);
+  }, [busy, jobProgress?.job_id, jobProgress?.status]);
+
+  useEffect(() => {
+    if (timelinePresent && playing) webAudioEngine.updateMix(timelinePresent);
   }, [timelinePresent, playing]);
 
-  // Live VU meter polling while playing
+  // Live L/R Stereo + Per-Track meter polling loop
   useEffect(() => {
     if (!playing) {
-      setMeter({ peak: 0, rmsDb: -60 });
+      setTrackMeters({});
       return;
     }
     let raf = 0;
     const poll = () => {
-      setMeter(webAudioEngine.getLiveMeter());
+      setStereoMeter(webAudioEngine.getStereoMeter());
+      setTrackMeters(webAudioEngine.getTrackMeters());
       raf = requestAnimationFrame(poll);
     };
     raf = requestAnimationFrame(poll);
     return () => cancelAnimationFrame(raf);
   }, [playing]);
 
-  // Stop audio on unmount
   useEffect(() => {
     return () => {
       webAudioEngine.stop();
     };
   }, []);
 
+  useEffect(() => {
+    if (videoRef.current) videoRef.current.playbackRate = playbackRate;
+  }, [playbackRate]);
+
   const assetNames = useMemo(() => {
     const map: Record<string, string> = {};
-    for (const m of mediaAssets) {
-      map[m.media_asset_id] = m.name;
-    }
+    for (const m of mediaAssets) map[m.media_asset_id] = m.name;
     return map;
   }, [mediaAssets]);
 
-  // Keep <video> frame synced with Web Audio playhead
-  const syncVideo = useCallback((ms: number, shouldPlay?: boolean) => {
-    const vid = videoRef.current;
-    if (!vid) return;
-    const targetS = ms / 1000;
-    if (Math.abs(vid.currentTime - targetS) > 0.08) {
-      vid.currentTime = targetS;
+  const { lineMap, lineTextMap, characterNameMap, takeBadgeMap, takeCountMap } = useMemo(() => {
+    const lMap: Record<string, ScriptLine> = {};
+    const tMap: Record<string, string> = {};
+    const chMap: Record<string, string> = {};
+    const bMap: Record<string, string> = {};
+    const cMap: Record<string, number> = {};
+    const charById: Record<string, string> = {};
+    for (const ch of scriptIr?.characters ?? []) charById[ch.character_id] = ch.name;
+    for (const sc of scriptIr?.scenes ?? []) {
+      for (const ln of sc.lines) {
+        lMap[ln.line_id] = ln;
+        tMap[ln.line_id] = ln.text;
+        chMap[ln.line_id] = charById[ln.character_id] ?? "";
+        cMap[ln.line_id] = ln.takes.length;
+        if (ln.takes.length > 1) {
+          const idx = Math.max(0, ln.takes.findIndex((t) => t.take_id === ln.active_take_id));
+          bMap[ln.line_id] = `Take ${idx + 1}/${ln.takes.length}`;
+        }
+      }
     }
-    if (shouldPlay === true && vid.paused) {
-      void vid.play().catch(() => undefined);
-    } else if (shouldPlay === false && !vid.paused) {
-      vid.pause();
-    }
-  }, []);
+    return { lineMap: lMap, lineTextMap: tMap, characterNameMap: chMap, takeBadgeMap: bMap, takeCountMap: cMap };
+  }, [scriptIr]);
+
+  const stripSilenceGaps = useMemo(() => {
+    if (!stripOpen || !timelinePresent) return [];
+    const mainTrack = timelinePresent.tracks.find((t) => t.track_type === "dialogue_main");
+    return mainTrack ? findLongGaps(mainTrack.clips, stripThresholdMs) : [];
+  }, [stripOpen, timelinePresent, stripThresholdMs]);
+
+  const syncVideo = useCallback(
+    (ms: number, shouldPlay?: boolean) => {
+      const vid = videoRef.current;
+      if (!vid) return;
+      vid.playbackRate = playbackRate;
+      const targetS = ms / 1000;
+      if (Math.abs(vid.currentTime - targetS) > 0.08) vid.currentTime = targetS;
+      if (shouldPlay === true && vid.paused) void vid.play().catch(() => undefined);
+      else if (shouldPlay === false && !vid.paused) vid.pause();
+    },
+    [playbackRate],
+  );
 
   const togglePlay = useCallback(async () => {
     if (!timelinePresent) return;
@@ -201,19 +405,59 @@ export function TimelineWorkspace() {
           setPlaying(false);
           syncVideo(playheadRef.current, false);
         },
+        {
+          playbackRate,
+          loopStartMs: loopEnabled ? loopStartMs : null,
+          loopEndMs: loopEnabled ? loopEndMs : null,
+        },
       );
     } catch (err) {
       setPlaying(false);
-      setError(err instanceof Error ? err.message : "Web Audio 播放失败");
+      flash(err instanceof Error ? err.message : "Web Audio 播放失败", true);
     }
-  }, [timelinePresent, playing, syncVideo]);
+  }, [timelinePresent, playing, syncVideo, playbackRate, loopEnabled, loopStartMs, loopEndMs, flash]);
+
+  const handlePlaybackRateChange = useCallback(
+    (nextRate: number) => {
+      setPlaybackRate(nextRate);
+      if (videoRef.current) videoRef.current.playbackRate = nextRate;
+      if (playing && timelinePresent) {
+        void webAudioEngine
+          .play(
+            timelinePresent,
+            playheadRef.current,
+            (ms) => {
+              setPlayheadMs(ms);
+              syncVideo(ms);
+            },
+            () => {
+              setPlaying(false);
+              syncVideo(playheadRef.current, false);
+            },
+            { playbackRate: nextRate, loopStartMs: loopEnabled ? loopStartMs : null, loopEndMs: loopEnabled ? loopEndMs : null },
+          )
+          .catch(() => setPlaying(false));
+      }
+    },
+    [playing, timelinePresent, syncVideo, loopEnabled, loopStartMs, loopEndMs],
+  );
+
+  const fitTimelineToScreen = useCallback(() => {
+    if (!timelinePresent) return;
+    const maxMs = Math.max(8000, ...timelinePresent.tracks.flatMap((t) => t.clips.map((c) => c.start_ms + c.duration_ms + 800)));
+    const vpW = Math.max(400, canvasHandleRef.current?.getViewport().clientWidth ?? 900);
+    const nextPx = Math.max(35, Math.min(360, Math.floor((vpW - 24) / (maxMs / 1000))));
+    setPxPerSec(nextPx);
+    canvasHandleRef.current?.scrollTo(0);
+  }, [timelinePresent]);
 
   const deleteSelectedClip = useCallback(() => {
-    if (!timelinePresent || !selectedClipId || !selectedTrackId) return;
+    if (!timelinePresent) return;
+    const targets = new Set(selectedClipIds.length > 0 ? selectedClipIds : selectedClipId ? [selectedClipId] : []);
+    if (targets.size === 0) return;
     const nextTracks = timelinePresent.tracks.map((track) => {
-      if (track.track_id !== selectedTrackId) return track;
-      const remaining = track.clips.filter((c) => c.clip_id !== selectedClipId);
-      if (timelinePresent.is_magnetic && track.track_type === "dialogue_main") {
+      const remaining = track.clips.filter((c) => !targets.has(c.clip_id));
+      if (timelinePresent.is_magnetic && track.track_type === "dialogue_main" && remaining.length !== track.clips.length) {
         let cursor = remaining[0]?.start_ms ?? 0;
         return {
           ...track,
@@ -228,7 +472,8 @@ export function TimelineWorkspace() {
     });
     setTimeline({ ...timelinePresent, tracks: nextTracks }, true);
     setSelectedClip(null, null);
-  }, [timelinePresent, selectedClipId, selectedTrackId, setTimeline, setSelectedClip]);
+    setLastSavedText("未保存");
+  }, [timelinePresent, selectedClipIds, selectedClipId, setTimeline, setSelectedClip]);
 
   const splitAtPlayhead = useCallback(() => {
     if (!timelinePresent || !selectedClipId || !selectedTrackId) return;
@@ -244,100 +489,153 @@ export function TimelineWorkspace() {
       fade_in_ms: Math.min(clip.fade_in_ms, Math.floor(leftDur / 2)),
       fade_out_ms: Math.min(Math.max(8, clip.fade_out_ms), Math.floor(leftDur / 2)),
       volume_envelope: clip.volume_envelope.filter((p) => p.offset_ms <= leftDur),
+      pan_envelope: (clip.pan_envelope ?? []).filter((p) => p.offset_ms <= leftDur),
     };
     const right: AudioClip = {
       ...clip,
       clip_id: `clip-${Date.now().toString(36)}`,
       start_ms: Math.round(playheadMs),
       duration_ms: rightDur,
-      source_offset_ms: clip.source_offset_ms + leftDur,
+      source_offset_ms: clip.source_offset_ms + Math.round(leftDur * (clip.playback_rate ?? 1)),
       fade_in_ms: Math.min(Math.max(8, clip.fade_in_ms), Math.floor(rightDur / 2)),
       fade_out_ms: Math.min(clip.fade_out_ms, Math.floor(rightDur / 2)),
-      volume_envelope: clip.volume_envelope
-        .filter((p) => p.offset_ms >= leftDur)
-        .map((p) => ({ ...p, offset_ms: p.offset_ms - leftDur })),
+      volume_envelope: clip.volume_envelope.filter((p) => p.offset_ms >= leftDur).map((p) => ({ ...p, offset_ms: p.offset_ms - leftDur })),
+      pan_envelope: (clip.pan_envelope ?? []).filter((p) => p.offset_ms >= leftDur).map((p) => ({ ...p, offset_ms: p.offset_ms - leftDur })),
     };
     setTimeline(
       {
         ...timelinePresent,
         tracks: timelinePresent.tracks.map((t) =>
           t.track_id === track.track_id
-            ? {
-                ...t,
-                clips: t.clips
-                  .flatMap((c) => (c.clip_id === clip.clip_id ? [left, right] : [c]))
-                  .sort((a, b) => a.start_ms - b.start_ms),
-              }
+            ? { ...t, clips: t.clips.flatMap((c) => (c.clip_id === clip.clip_id ? [left, right] : [c])).sort((a, b) => a.start_ms - b.start_ms) }
             : t,
         ),
       },
       true,
     );
     setSelectedClip(track.track_id, right.clip_id);
+    setLastSavedText("未保存");
   }, [timelinePresent, selectedClipId, selectedTrackId, playheadMs, setTimeline, setSelectedClip]);
 
-  // Single-key shortcuts: Space / V / B / Delete / J / K / L / M + Undo/Redo
+  const groupSelected = useCallback(() => {
+    if (!timelinePresent || selectedClipIds.length < 2) {
+      flash("请先框选或 Shift+点击选中至少 2 个片段", true);
+      return;
+    }
+    const gid = `grp-${Date.now().toString(36)}`;
+    const targetSet = new Set(selectedClipIds);
+    setTimeline(
+      {
+        ...timelinePresent,
+        tracks: timelinePresent.tracks.map((t) => ({
+          ...t,
+          clips: t.clips.map((c) => (targetSet.has(c.clip_id) ? { ...c, group_id: gid } : c)),
+        })),
+      },
+      true,
+    );
+    flash(`已编组 ${selectedClipIds.length} 个片段`);
+  }, [timelinePresent, selectedClipIds, setTimeline, flash]);
+
+  const ungroupSelected = useCallback(() => {
+    if (!timelinePresent || selectedClipIds.length === 0) return;
+    const targetSet = new Set(selectedClipIds);
+    setTimeline(
+      {
+        ...timelinePresent,
+        tracks: timelinePresent.tracks.map((t) => ({
+          ...t,
+          clips: t.clips.map((c) => (targetSet.has(c.clip_id) ? { ...c, group_id: null } : c)),
+        })),
+      },
+      true,
+    );
+    flash("已解除编组");
+  }, [timelinePresent, selectedClipIds, setTimeline, flash]);
+
+  const applyStripSilence = () => {
+    if (!timelinePresent) return;
+    const mainTrack = timelinePresent.tracks.find((t) => t.track_type === "dialogue_main");
+    if (!mainTrack || mainTrack.clips.length < 2) return;
+    const sorted = [...mainTrack.clips].sort((a, b) => a.start_ms - b.start_ms);
+    let cumShift = 0;
+    const shiftByClipId = new Map<string, number>();
+    const newMainClips: AudioClip[] = [];
+    for (let i = 0; i < sorted.length; i++) {
+      const c = sorted[i]!;
+      if (i > 0) {
+        const prevOrigEnd = sorted[i - 1]!.start_ms + sorted[i - 1]!.duration_ms;
+        const origGap = c.start_ms - prevOrigEnd;
+        if (origGap > stripThresholdMs) cumShift += origGap - stripTargetGapMs;
+      }
+      const nextStart = Math.max(0, c.start_ms - cumShift);
+      shiftByClipId.set(c.clip_id, nextStart - c.start_ms);
+      newMainClips.push({ ...c, start_ms: nextStart });
+    }
+    if (cumShift === 0) {
+      flash("没有超过阈值的过长气口");
+      return;
+    }
+    setTimeline(
+      {
+        ...timelinePresent,
+        tracks: timelinePresent.tracks.map((t) =>
+          t.track_id === mainTrack.track_id
+            ? { ...t, clips: newMainClips }
+            : {
+                ...t,
+                clips: t.clips.map((cl) =>
+                  cl.anchor_clip_id && shiftByClipId.has(cl.anchor_clip_id)
+                    ? { ...cl, start_ms: Math.max(0, cl.start_ms + shiftByClipId.get(cl.anchor_clip_id)!) }
+                    : cl,
+                ),
+              },
+        ),
+      },
+      true,
+    );
+    setStripOpen(false);
+    setLastSavedText("未保存");
+    flash(`已收紧气口，缩短 ${(cumShift / 1000).toFixed(2)}s`);
+  };
+
+  // Keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
-
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
         e.preventDefault();
         if (e.shiftKey) redoTimeline();
         else undoTimeline();
         return;
       }
-
-      if (e.code === "Space") {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "g") {
         e.preventDefault();
-        void togglePlay();
-      } else if (e.key.toLowerCase() === "v") {
-        setTool("select");
-      } else if (e.key.toLowerCase() === "b") {
-        setTool("blade");
-        splitAtPlayhead();
-      } else if (e.key === "Delete" || e.key === "Backspace") {
-        e.preventDefault();
-        deleteSelectedClip();
-      } else if (e.key.toLowerCase() === "j") {
-        const next = Math.max(0, playheadRef.current - 1000);
-        setPlayheadMs(next);
-        syncVideo(next);
-      } else if (e.key.toLowerCase() === "k") {
-        webAudioEngine.stop();
-        setPlaying(false);
-        syncVideo(playheadRef.current, false);
-      } else if (e.key.toLowerCase() === "l") {
-        if (!playing) void togglePlay();
-        else {
-          const next = playheadRef.current + 1000;
-          setPlayheadMs(next);
-          syncVideo(next);
-        }
-      } else if (e.key.toLowerCase() === "m" && timelinePresent) {
-        setTimeline({ ...timelinePresent, is_magnetic: !timelinePresent.is_magnetic }, true);
-        flash(`磁吸波纹编辑：${!timelinePresent.is_magnetic ? "开启" : "关闭"}`);
+        if (e.shiftKey) ungroupSelected();
+        else groupSelected();
+        return;
       }
+      if (e.code === "Space") { e.preventDefault(); void togglePlay(); }
+      else if (e.key.toLowerCase() === "v") setTool("select");
+      else if (e.key.toLowerCase() === "b") { setTool("blade"); splitAtPlayhead(); }
+      else if (e.key.toLowerCase() === "a") setTool("track_forward");
+      else if (e.key.toLowerCase() === "r") setTool("rate_stretch");
+      else if (e.key.toLowerCase() === "e") setBottomDrawer((d) => (d === "clip" ? "closed" : "clip"));
+      else if (e.key.toLowerCase() === "i") { setLoopStartMs(Math.round(playheadRef.current)); setLoopEnabled(true); flash(`I = ${formatTimecode(playheadRef.current)}`); }
+      else if (e.key.toLowerCase() === "o") { setLoopEndMs(Math.round(playheadRef.current)); setLoopEnabled(true); flash(`O = ${formatTimecode(playheadRef.current)}`); }
+      else if (e.key === "Delete" || e.key === "Backspace") { e.preventDefault(); deleteSelectedClip(); }
+      else if (e.key.toLowerCase() === "j") { const next = Math.max(0, playheadRef.current - 1000); setPlayheadMs(next); syncVideo(next); }
+      else if (e.key.toLowerCase() === "k") { webAudioEngine.stop(); setPlaying(false); syncVideo(playheadRef.current, false); }
+      else if (e.key.toLowerCase() === "l") { if (!playing) void togglePlay(); else { const next = playheadRef.current + 1000; setPlayheadMs(next); syncVideo(next); } }
+      else if (e.key.toLowerCase() === "m" && timelinePresent) { setTimeline({ ...timelinePresent, is_magnetic: !timelinePresent.is_magnetic }, true); }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [
-    togglePlay,
-    undoTimeline,
-    redoTimeline,
-    splitAtPlayhead,
-    deleteSelectedClip,
-    playing,
-    timelinePresent,
-    setTimeline,
-    syncVideo,
-  ]);
+  }, [togglePlay, undoTimeline, redoTimeline, splitAtPlayhead, deleteSelectedClip, groupSelected, ungroupSelected, playing, timelinePresent, setTimeline, syncVideo, flash]);
 
-  const selectedClip =
-    timelinePresent?.tracks
-      .find((t) => t.track_id === selectedTrackId)
-      ?.clips.find((c) => c.clip_id === selectedClipId) ?? null;
+  const selectedTrack = timelinePresent?.tracks.find((t) => t.track_id === selectedTrackId) ?? timelinePresent?.tracks[0] ?? null;
+  const selectedClip = timelinePresent?.tracks.find((t) => t.track_id === selectedTrackId)?.clips.find((c) => c.clip_id === selectedClipId) ?? null;
 
   const patchSelectedClip = (patch: Partial<AudioClip>, pushHistory = false) => {
     if (!timelinePresent || !selectedTrackId || !selectedClipId) return;
@@ -346,39 +644,40 @@ export function TimelineWorkspace() {
         ...timelinePresent,
         tracks: timelinePresent.tracks.map((t) =>
           t.track_id === selectedTrackId
-            ? {
-                ...t,
-                clips: t.clips.map((c) =>
-                  c.clip_id === selectedClipId ? { ...c, ...patch } : c,
-                ),
-              }
+            ? { ...t, clips: t.clips.map((c) => (c.clip_id === selectedClipId ? { ...c, ...patch } : c)) }
             : t,
         ),
       },
       pushHistory,
     );
+    setLastSavedText("未保存");
   };
 
-  const handleUpdateClipChain = (nextChain: EffectChainNode[]) => {
-    patchSelectedClip({ effect_chain: nextChain }, true);
+  const patchTrack = (trackId: string, patch: Partial<TimelineTrack>, push = true) => {
+    if (!timelinePresent) return;
+    setTimeline(
+      { ...timelinePresent, tracks: timelinePresent.tracks.map((t) => (t.track_id === trackId ? { ...t, ...patch } : t)) },
+      push,
+    );
+    setLastSavedText("未保存");
   };
 
-  const handleAddClip = () => {
-    if (!timelinePresent || !addAssetId) return;
-    const asset = mediaAssets.find((m) => m.media_asset_id === addAssetId);
-    if (!asset) return;
-    const targetTrack = timelinePresent.tracks.find((t) => t.track_id === addTrackId);
-    const tailMs = targetTrack
-      ? Math.max(0, ...targetTrack.clips.map((c) => c.start_ms + c.duration_ms))
-      : 0;
+  const handleDropAsset = (
+    trackId: string,
+    startMs: number,
+    asset: { media_asset_id: string; name: string; duration_ms: number },
+  ) => {
+    if (!timelinePresent) return;
     const clip: AudioClip = {
       clip_id: `clip-${Date.now().toString(36)}`,
       media_asset_id: asset.media_asset_id,
       linked_line_id: null,
-      start_ms: tailMs > 0 ? tailMs + 100 : Math.round(playheadMs),
-      duration_ms: Math.max(500, asset.duration_ms),
+      start_ms: Math.max(0, startMs),
+      duration_ms: Math.max(400, asset.duration_ms || 3000),
       source_offset_ms: 0,
       gain_db: 0,
+      pan: 0,
+      playback_rate: 1.0,
       fade_in_ms: 10,
       fade_out_ms: 10,
       volume_envelope: [],
@@ -388,44 +687,223 @@ export function TimelineWorkspace() {
       {
         ...timelinePresent,
         tracks: timelinePresent.tracks.map((t) =>
-          t.track_id === addTrackId ? { ...t, clips: [...t.clips, clip] } : t,
+          t.track_id === trackId ? { ...t, clips: [...t.clips, clip].sort((a, b) => a.start_ms - b.start_ms) } : t,
         ),
       },
       true,
     );
-    setSelectedClip(addTrackId, clip.clip_id);
+    setSelectedClip(trackId, clip.clip_id);
+    setLastSavedText("未保存");
+    flash(`已入轨：${cleanDisplayName(asset.name, "素材")}`);
   };
 
-  const handleVideoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file || !timelinePresent) return;
+  const handleAddAssetToActiveTrack = (asset: MediaAsset) => {
+    if (!timelinePresent) return;
+    const targetTrack = selectedTrack ?? timelinePresent.tracks[0];
+    if (!targetTrack) return;
+    const tail = Math.max(0, ...targetTrack.clips.map((c) => c.start_ms + c.duration_ms));
+    handleDropAsset(targetTrack.track_id, tail > 0 ? tail + 100 : Math.round(playheadRef.current), asset);
+  };
+
+  const handleSwitchTakeInPlace = (trackId: string, clipId: string, lineId: string, take: LineTake) => {
+    if (!timelinePresent) return;
+    setTimeline(
+      {
+        ...timelinePresent,
+        tracks: timelinePresent.tracks.map((t) =>
+          t.track_id !== trackId
+            ? t
+            : { ...t, clips: t.clips.map((c) => (c.clip_id === clipId ? { ...c, media_asset_id: take.media_asset_id } : c)) },
+        ),
+      },
+      true,
+    );
+    if (scriptIr) {
+      const nextIr: ScriptIR = {
+        ...scriptIr,
+        scenes: scriptIr.scenes.map((sc) => ({
+          ...sc,
+          lines: sc.lines.map((ln) => (ln.line_id === lineId ? { ...ln, active_take_id: take.take_id } : ln)),
+        })),
+      };
+      setScriptIr(nextIr);
+      void api.saveScript(episodeId, nextIr).catch(() => undefined);
+    }
+    setTakeMenu(null);
+    setLastSavedText("未保存");
+    flash("已原地切换 Take");
+  };
+
+  const handleExpandTakeToOverlap = (trackId: string, clipId: string, take: LineTake) => {
+    if (!timelinePresent) return;
+    const srcClip = timelinePresent.tracks.find((t) => t.track_id === trackId)?.clips.find((c) => c.clip_id === clipId);
+    const ovTrack = timelinePresent.tracks.find((t) => t.track_type === "dialogue_overlap");
+    if (!srcClip || !ovTrack) return;
+    const newClip: AudioClip = {
+      clip_id: `clip-take-${Date.now().toString(36)}`,
+      media_asset_id: take.media_asset_id,
+      linked_line_id: srcClip.linked_line_id,
+      start_ms: srcClip.start_ms,
+      duration_ms: Math.max(200, take.duration_ms || srcClip.duration_ms),
+      source_offset_ms: 0,
+      gain_db: 0,
+      pan: 0,
+      playback_rate: 1.0,
+      fade_in_ms: 10,
+      fade_out_ms: 10,
+      volume_envelope: [],
+      effect_chain: [],
+    };
+    setTimeline(
+      {
+        ...timelinePresent,
+        tracks: timelinePresent.tracks.map((t) =>
+          t.track_id === ovTrack.track_id ? { ...t, clips: [...t.clips, newClip].sort((a, b) => a.start_ms - b.start_ms) } : t,
+        ),
+      },
+      true,
+    );
+    setTakeMenu(null);
+    flash("已展开备选 Take 到叠声轨");
+  };
+
+  const handleSeekToLine = (lineId: string) => {
+    if (!timelinePresent) return;
+    for (const tr of timelinePresent.tracks) {
+      const clip = tr.clips.find((c) => c.linked_line_id === lineId);
+      if (clip) {
+        setPlayheadMs(clip.start_ms);
+        syncVideo(clip.start_ms);
+        setSelectedClip(tr.track_id, clip.clip_id);
+        return;
+      }
+    }
+  };
+
+  const handleSearchDialogue = (e: React.FormEvent) => {
+    e.preventDefault();
+    const q = searchQuery.trim().toLowerCase();
+    if (!q || !timelinePresent) return;
+    for (const tr of timelinePresent.tracks) {
+      for (const cl of tr.clips) {
+        const text = (cl.linked_line_id ? lineTextMap[cl.linked_line_id] : "") ?? assetNames[cl.media_asset_id] ?? "";
+        if (text.toLowerCase().includes(q)) {
+          setPlayheadMs(cl.start_ms);
+          syncVideo(cl.start_ms);
+          setSelectedClip(tr.track_id, cl.clip_id);
+          flash(`已定位：${text.slice(0, 18)}`);
+          return;
+        }
+      }
+    }
+    flash(`未找到「${searchQuery}」`, true);
+  };
+
+  const handleUploadAudio = async (file: File) => {
     setBusy(true);
-    setError(null);
+    try {
+      const form = new FormData();
+      form.append("file", file);
+      form.append("kind", "sfx");
+      form.append("project_id", projectId);
+      const asset = await api.uploadMediaFile(form);
+      setMediaAssets((prev) => [asset, ...prev]);
+      flash(`已上传素材：${asset.name}`);
+    } catch (err) {
+      flash(err instanceof Error ? err.message : "上传失败", true);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleUploadVideo = async (file: File) => {
+    if (!timelinePresent) return;
+    setBusy(true);
     try {
       const form = new FormData();
       form.append("file", file);
       form.append("project_id", projectId);
       const vidAsset = await api.uploadVideoFile(form);
       setTimeline({ ...timelinePresent, video_asset_id: vidAsset.media_asset_id }, true);
-      flash(`已绑定视频参考轨：${file.name}`);
+      setMonitorOpen(true);
+      flash(`已绑定参考视频：${file.name}`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "上传视频失败");
+      flash(err instanceof Error ? err.message : "视频上传失败", true);
     } finally {
       setBusy(false);
-      e.target.value = "";
     }
+  };
+
+  const handleBuildDeliveryPackage = async () => {
+    if (!episodeId || !timelinePresent) return;
+    setDeliveryBusy(true);
+    setExportModalOpen(true);
+    try {
+      await api.saveTimeline(episodeId, timelinePresent);
+      const res = await api.buildDeliveryPackage(episodeId);
+      setDeliveryResult(res);
+      flash("合规交付包已打包就绪（WAV + -16 LUFS M4A + SRT/LRC + 三审 PDF）");
+    } catch (err) {
+      flash(err instanceof Error ? err.message : "生成合规交付包失败", true);
+    } finally {
+      setDeliveryBusy(false);
+    }
+  };
+
+  const handleClockFit = async (
+    apply: boolean,
+    strategy: "auto" | "adjust_gaps" | "trim_bed_outro" | "rate_stretch" = "auto",
+  ) => {
+    if (!episodeId || !timelinePresent) return;
+    const totalTargetS = Math.max(10, (Number(clockTargetMin) || 0) * 60 + (Number(clockTargetSec) || 0));
+    setClockFitBusy(true);
+    try {
+      await api.saveTimeline(episodeId, timelinePresent);
+      const res = await api.clockFitEpisode(episodeId, {
+        target_duration_s: totalTargetS,
+        apply,
+        strategy,
+      });
+      setClockFitPlan(res.plan);
+      if (apply && res.timeline) {
+        pushTimelineHistory(timelinePresent);
+        setTimeline(res.timeline, false);
+        setLastSavedText("已同步");
+        flash(`已完成卡时长调整（${res.outcome?.actions_taken.join(" · ") ?? `当前 ${res.new_duration_s}s`}）`);
+      }
+    } catch (err) {
+      flash(err instanceof Error ? err.message : "智能卡时长分析失败", true);
+    } finally {
+      setClockFitBusy(false);
+    }
+  };
+
+  const handleMicClipRecorded = (asset: MediaAsset) => {
+    if (!timelinePresent) return;
+    const targetTrack =
+      timelinePresent.tracks.find((t) => t.track_id === selectedTrackId) ??
+      timelinePresent.tracks.find((t) => t.track_type === "dialogue_main") ??
+      timelinePresent.tracks[0];
+    if (!targetTrack) return;
+    setMediaAssets((prev) => [asset, ...prev]);
+    handleDropAsset(targetTrack.track_id, Math.max(0, Math.round(playheadMs)), {
+      media_asset_id: asset.media_asset_id,
+      name: asset.name,
+      duration_ms: asset.duration_ms,
+    });
+    flash(`已直录 48kHz WAV 并插入「${targetTrack.name}」@ ${formatTimecode(playheadMs)}`);
   };
 
   const handleSave = async () => {
     if (!episodeId || !timelinePresent) return;
     setBusy(true);
-    setError(null);
     try {
       const saved = await api.saveTimeline(episodeId, timelinePresent);
       setTimeline(saved, false);
+      setLastSavedText("已保存");
       flash("时间轴工程已保存");
     } catch (err) {
-      setError(err instanceof Error ? err.message : "保存失败");
+      flash(err instanceof Error ? err.message : "保存失败", true);
     } finally {
       setBusy(false);
     }
@@ -433,19 +911,44 @@ export function TimelineWorkspace() {
 
   const handleRender = async () => {
     if (!timelinePresent) return;
+    setExportModalOpen(true);
     setBusy(true);
-    setError(null);
+    setRenderElapsedSec(0);
+    setJobProgress({
+      job_id: "pending",
+      job_type: "render_timeline",
+      celery_task_id: null,
+      project_id: projectId || null,
+      episode_id: episodeId || null,
+      status: "queued",
+      progress_pct: 5,
+      message: "正在保存时间轴并提交渲染任务...",
+      result: {},
+      error_message: null,
+      created_by: null,
+      poll_url: "",
+      events_url: "",
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    });
     try {
       await api.saveTimeline(episodeId, timelinePresent);
-      const res = await api.renderTimeline({
-        timeline: timelinePresent,
-        project_id: projectId || null,
-        output_name: `${episodeId}_master`,
-      });
-      setRenderResult(res);
-      flash(`广播成片渲染完成：${res.report.integrated_lufs} LUFS`);
+      const job = await api.submitRenderTimelineJob({ timeline: timelinePresent, project_id: projectId || null, output_name: `${episodeId}_master` });
+      setJobProgress(job);
+      const done = await api.waitForJob(job.job_id, setJobProgress);
+      const res = done.result as unknown as RenderResult;
+      if (res?.report) {
+        setRenderResult(res);
+        flash(`渲染完成：${res.report.integrated_lufs} LUFS，点击下载无损母带`);
+      }
+      if (episodeId) {
+        const refreshed = await api.listEpisodeRenders(episodeId).catch(() => [] as EpisodeRenderRecord[]);
+        if (refreshed.length > 0) setRenderHistory(refreshed);
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "渲染成片失败");
+      const msg = err instanceof Error ? err.message : "渲染失败";
+      setJobProgress((prev) => (prev ? { ...prev, status: "failed", message: msg, error_message: msg } : prev));
+      flash(msg, true);
     } finally {
       setBusy(false);
     }
@@ -453,428 +956,1129 @@ export function TimelineWorkspace() {
 
   const handleExportDaw = async () => {
     if (!timelinePresent) return;
+    setExportModalOpen(true);
     setBusy(true);
-    setError(null);
+    setRenderElapsedSec(0);
+    setJobProgress({
+      job_id: "pending-daw",
+      job_type: "export_daw",
+      celery_task_id: null,
+      project_id: projectId || null,
+      episode_id: episodeId || null,
+      status: "queued",
+      progress_pct: 5,
+      message: "正在保存时间轴并打包 DAW 分轨工程...",
+      result: {},
+      error_message: null,
+      created_by: null,
+      poll_url: "",
+      events_url: "",
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    });
     try {
       await api.saveTimeline(episodeId, timelinePresent);
-      const res = await api.exportDaw({
-        timeline: timelinePresent,
-        project_title: episodeId,
-        project_id: projectId || null,
-        formats: ["rpp", "sesx"],
-      });
-      setDawResult(res);
-      flash("已打包 REAPER (.rpp) + Audition (.sesx) 无损分轨工程");
+      const job = await api.submitExportDawJob({ timeline: timelinePresent, project_title: episodeId, project_id: projectId || null, formats: ["rpp", "sesx"] });
+      setJobProgress(job);
+      const done = await api.waitForJob(job.job_id, setJobProgress);
+      const res = done.result as unknown as ExportDAWResult;
+      if (res?.zip_download_path) {
+        setDawResult(res);
+        flash("DAW 工程包已就绪 (.rpp / .sesx)");
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "导出 DAW 工程失败");
+      const msg = err instanceof Error ? err.message : "导出失败";
+      setJobProgress((prev) => (prev ? { ...prev, status: "failed", message: msg, error_message: msg } : prev));
+      flash(msg, true);
     } finally {
       setBusy(false);
     }
   };
 
+  const handleJumpToCanvasNode = (clip: AudioClip) => {
+    const qp = new URLSearchParams({ projectId, episodeId });
+    const focusId = clip.source_node_id || (clip.linked_line_id ? `node-take-${clip.linked_line_id}` : "");
+    if (focusId) qp.set("focusNodeId", focusId);
+    router.push(`/canvas?${qp.toString()}`);
+  };
+
+  const openRightTab = (tab: RightDrawerTab) => {
+    if (rightDrawerOpen && rightTab === tab) setRightDrawerOpen(false);
+    else {
+      setRightTab(tab);
+      setRightDrawerOpen(true);
+    }
+  };
+
   const currentProject = projects.find((p) => p.project_id === projectId) ?? null;
-  const meterSegments = 12;
-  const litSegments = Math.round(meter.peak * meterSegments);
+  const activeCtxClip = ctxMenu
+    ? timelinePresent?.tracks.find((t) => t.track_id === ctxMenu.trackId)?.clips.find((c) => c.clip_id === ctxMenu.clipId) ?? null
+    : null;
+  const activeTakeLine = takeMenu ? lineMap[takeMenu.lineId] ?? null : null;
+  const targetLufs = timelinePresent ? LOUDNESS_TARGETS[timelinePresent.loudness_preset].lufs : -23;
+  const selectedClipLabel = selectedClip
+    ? selectedClip.display_label
+      ? selectedClip.display_label
+      : selectedClip.linked_line_id && lineTextMap[selectedClip.linked_line_id]
+        ? stripPromptDirective(lineTextMap[selectedClip.linked_line_id]!).slice(0, 22)
+        : cleanDisplayName(assetNames[selectedClip.media_asset_id], "音频片段")
+    : "";
+
+  const totalClips = timelinePresent?.tracks.reduce((acc, t) => acc + t.clips.length, 0) ?? 0;
 
   return (
-    <div className="flex gap-4">
-      <div className="min-w-0 flex-1 space-y-3">
-        {/* Header & Episode picker */}
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <h1 className="text-xl font-semibold text-white">剪映式磁吸多轨时间轴</h1>
-            <p className="text-xs text-slate-400">
-              快捷键：<code className="text-slate-300">Space</code> 播放 ·{" "}
-              <code className="text-slate-300">V</code> 选择 ·{" "}
-              <code className="text-slate-300">B</code> 刀片切分 ·{" "}
-              <code className="text-slate-300">Del</code> 波纹删 ·{" "}
-              <code className="text-slate-300">J/K/L</code> 穿梭 ·{" "}
-              <code className="text-slate-300">M</code> 磁吸 ·{" "}
-              <code className="text-slate-300">Ctrl+滚轮</code> 缩放 · 双击音量线加包络点
-            </p>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
+    <div
+      className="flex h-full min-h-0 flex-col overflow-hidden bg-[#0e0f12] text-zinc-100"
+      onClick={() => setCtxMenu(null)}
+    >
+      {/* 1) 48px BandLab-Style Primary Top Bar */}
+      <header className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-[#252934] bg-[#14161b] px-3">
+        {/* Left: Project / Episode breadcrumb + Canvas link + Save state */}
+        <div className="flex min-w-0 items-center gap-2">
+          <Link
+            href={`/canvas?projectId=${encodeURIComponent(projectId)}&episodeId=${encodeURIComponent(episodeId)}`}
+            className="inline-flex h-7 items-center gap-1 rounded-md border border-[#2a2f3b] bg-[#1b1e25] px-2 text-[11px] text-zinc-300 transition hover:border-sky-500/50 hover:text-white"
+            title="返回无限画布导演板"
+          >
+            <Workflow className="h-3.5 w-3.5 text-violet-400" />
+            <span className="hidden lg:inline">画布</span>
+          </Link>
+
+          <div className="flex min-w-0 items-center gap-1 rounded-md border border-[#252934] bg-[#0e0f12] px-1.5 py-0.5">
             <select
-              className="studio-input py-1.5 text-xs"
+              className="max-w-[130px] truncate bg-transparent text-[11px] font-medium text-zinc-200 outline-none"
               value={projectId}
               onChange={(e) => {
                 const p = projects.find((item) => item.project_id === e.target.value);
+                const nextEpId = p?.episodes[0]?.episode_id ?? "";
                 setProjectId(e.target.value);
-                setEpisodeId(p?.episodes[0]?.episode_id ?? "");
+                setEpisodeId(nextEpId);
+                useVoxStore.getState().setActiveSelection(e.target.value, nextEpId || null);
               }}
             >
               {projects.map((p) => (
-                <option key={p.project_id} value={p.project_id}>
+                <option key={p.project_id} value={p.project_id} className="bg-[#14161b]">
                   {p.title}
                 </option>
               ))}
             </select>
+            <span className="text-zinc-600">/</span>
             <select
-              className="studio-input py-1.5 text-xs"
+              className="max-w-[130px] truncate bg-transparent text-[11px] text-zinc-400 outline-none"
               value={episodeId}
-              onChange={(e) => setEpisodeId(e.target.value)}
+              onChange={(e) => {
+                setEpisodeId(e.target.value);
+                useVoxStore.getState().setActiveSelection(projectId || null, e.target.value || null);
+              }}
             >
               {(currentProject?.episodes ?? []).map((ep) => (
-                <option key={ep.episode_id} value={ep.episode_id}>
+                <option key={ep.episode_id} value={ep.episode_id} className="bg-[#14161b]">
                   EP{ep.episode_number} · {ep.title}
                 </option>
               ))}
             </select>
           </div>
+
+          <span className={`hidden text-[10px] xl:inline ${lastSavedText === "未保存" ? "text-amber-400" : "text-zinc-500"}`}>
+            {lastSavedText}
+          </span>
         </div>
 
-        {/* Transport & Tool Strip + Live VU Meter */}
-        {timelinePresent && (
-          <div className="studio-card flex flex-wrap items-center gap-2 px-3 py-2 text-xs">
-            <button type="button" onClick={() => void togglePlay()} className="studio-btn-primary py-1.5 text-xs">
-              {playing ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
-              {playing ? "暂停" : "播放"}
-            </button>
-            <span className="rounded bg-studio-bg px-2 py-1 font-mono text-studio-accent">
-              {formatTimecode(playheadMs)}
-            </span>
+        {/* Center: Precision Transport Cluster */}
+        <div className="flex shrink-0 items-center gap-1.5 rounded-lg border border-[#252934] bg-[#0e0f12] px-2 py-1">
+          <button
+            type="button"
+            onClick={() => { setPlayheadMs(0); syncVideo(0); }}
+            className="rounded p-1 text-zinc-400 hover:bg-[#1e2129] hover:text-white"
+            title="跳到开头"
+          >
+            <SkipBack className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => void togglePlay()}
+            className={`flex h-7 w-7 items-center justify-center rounded-full transition ${
+              playing ? "bg-rose-500 text-white shadow-[0_0_12px_rgba(244,63,94,0.6)]" : "bg-zinc-100 text-zinc-950 hover:bg-white"
+            }`}
+            title="播放 / 暂停 (Space)"
+          >
+            {playing ? <Pause className="h-3.5 w-3.5" /> : <Play className="ml-0.5 h-3.5 w-3.5" />}
+          </button>
+          <button
+            type="button"
+            onClick={() => setLoopEnabled((v) => !v)}
+            className={`rounded p-1 transition ${
+              loopEnabled ? "bg-sky-500/25 text-sky-300 ring-1 ring-sky-500/40" : "text-zinc-500 hover:bg-[#1e2129] hover:text-zinc-200"
+            }`}
+            title="I/O 区间循环"
+          >
+            <Repeat className="h-3.5 w-3.5" />
+          </button>
 
-            {/* Live Stereo-style VU Meter */}
-            <div
-              className="flex items-center gap-1.5 rounded border border-studio-border bg-studio-bg px-2 py-1"
-              title="主输出实时电平表 (含软限幅保护)"
-            >
-              <div className="flex items-center gap-0.5">
-                {Array.from({ length: meterSegments }).map((_, idx) => {
-                  const active = idx < litSegments;
-                  const color =
-                    idx >= 10
-                      ? active
-                        ? "bg-rose-500"
-                        : "bg-rose-950/60"
-                      : idx >= 8
-                        ? active
-                          ? "bg-amber-400"
-                          : "bg-amber-950/60"
-                        : active
-                          ? "bg-emerald-400"
-                          : "bg-emerald-950/60";
-                  return <span key={idx} className={`h-3 w-1 rounded-sm transition-colors ${color}`} />;
-                })}
-              </div>
-              <span className="w-11 text-right font-mono text-[10px] text-slate-300">
-                {playing ? `${meter.rmsDb.toFixed(0)}dB` : "-∞dB"}
-              </span>
-            </div>
+          <span className="h-4 w-px bg-[#252934]" />
 
-            <button
-              type="button"
-              onClick={() => setTool("select")}
-              className={`studio-btn-secondary py-1 text-xs ${tool === "select" ? "border-studio-accent text-studio-accent" : ""}`}
-            >
-              <MousePointer2 className="h-3.5 w-3.5" /> V
-            </button>
-            <button
-              type="button"
-              onClick={() => setTool("blade")}
-              className={`studio-btn-secondary py-1 text-xs ${tool === "blade" ? "border-studio-amber text-studio-amber" : ""}`}
-            >
-              <Scissors className="h-3.5 w-3.5" /> B
-            </button>
-            <button
-              type="button"
-              onClick={() =>
-                setTimeline({ ...timelinePresent, is_magnetic: !timelinePresent.is_magnetic }, true)
-              }
-              className={`studio-btn-secondary py-1 text-xs ${timelinePresent.is_magnetic ? "border-emerald-500 text-emerald-300" : ""}`}
-              title="视频对口型时可关闭磁吸"
-            >
-              <Magnet className="h-3.5 w-3.5" />
-              {timelinePresent.is_magnetic ? "磁吸开" : "自由轨"}
-            </button>
-            <button type="button" disabled={timelinePast.length === 0} onClick={undoTimeline} className="studio-btn-secondary py-1" title="撤销 (Ctrl+Z)">
-              <Undo2 className="h-3.5 w-3.5" />
-            </button>
-            <button type="button" disabled={timelineFuture.length === 0} onClick={redoTimeline} className="studio-btn-secondary py-1" title="重做 (Ctrl+Shift+Z)">
-              <Redo2 className="h-3.5 w-3.5" />
-            </button>
-            <button type="button" disabled={!selectedClip} onClick={deleteSelectedClip} className="studio-btn-secondary py-1 text-rose-300" title="删除片段 (Del)">
-              <Trash2 className="h-3.5 w-3.5" />
-            </button>
-            <label className="flex items-center gap-1 text-[11px] text-slate-400">
-              缩放
-              <input
-                type="range"
-                min={35}
-                max={360}
-                value={pxPerSec}
-                onChange={(e) => setPxPerSec(Number(e.target.value))}
-                className="w-20 accent-sky-400"
-              />
-            </label>
+          <span className="min-w-[82px] text-center font-mono text-[13px] font-semibold tracking-tight text-zinc-100">
+            {formatTimecode(playheadMs)}
+          </span>
+
+          <select
+            aria-label="播放倍速"
+            className="rounded bg-[#1a1d24] px-1 py-0.5 font-mono text-[10px] text-zinc-300 outline-none hover:bg-[#242833]"
+            value={playbackRate}
+            onChange={(e) => handlePlaybackRateChange(Number(e.target.value))}
+          >
+            <option value={0.75} className="bg-[#14161b]">0.75x</option>
+            <option value={1} className="bg-[#14161b]">1.0x</option>
+            <option value={1.25} className="bg-[#14161b]">1.25x</option>
+            <option value={1.5} className="bg-[#14161b]">1.5x</option>
+            <option value={2} className="bg-[#14161b]">2.0x</option>
+          </select>
+
+          <CompactStereoMeter reading={stereoMeter} playing={playing} />
+        </div>
+
+        {/* Right: Loudness Preset + Monitor + Save + DAW + Render */}
+        <div className="flex shrink-0 items-center gap-1.5">
+          {timelinePresent && (
             <select
-              className="studio-input ml-auto py-1 text-[11px]"
+              className="hidden h-7 rounded-md border border-[#2a2f3b] bg-[#181b21] px-2 font-mono text-[10px] text-emerald-300 outline-none lg:block"
               value={timelinePresent.loudness_preset}
-              onChange={(e) =>
-                setTimeline(
-                  { ...timelinePresent, loudness_preset: e.target.value as LoudnessPreset },
-                  true,
-                )
-              }
+              onChange={(e) => setTimeline({ ...timelinePresent, loudness_preset: e.target.value as LoudnessPreset }, true)}
             >
-              <option value="broadcast_ebu">广电 -23 LUFS</option>
-              <option value="broadcast_atsc">广电 -24 LUFS</option>
-              <option value="podcast_drama">播客 -18 LUFS</option>
-              <option value="web_streaming">网播 -14 LUFS</option>
+              <option value="broadcast_ebu" className="bg-[#14161b]">-23 LUFS (EBU)</option>
+              <option value="broadcast_atsc" className="bg-[#14161b]">-24 LUFS (ATSC)</option>
+              <option value="podcast_drama" className="bg-[#14161b]">-18 LUFS (播客)</option>
+              <option value="web_streaming" className="bg-[#14161b]">-14 LUFS (网播)</option>
             </select>
-            <button type="button" disabled={busy} onClick={() => void handleSave()} className="studio-btn-secondary py-1 text-xs">
-              <Save className="h-3.5 w-3.5" /> 保存
-            </button>
-          </div>
-        )}
+          )}
 
-        {compiledBanner && (
-          <div className="flex items-center justify-between rounded-lg border border-sky-500/40 bg-sky-500/10 px-3 py-1.5 text-xs text-sky-200">
-            <span className="inline-flex items-center gap-1.5">
-              <CheckCircle2 className="h-3.5 w-3.5 text-sky-300" />
-              已从无限画布完整编译导入全部对白、配乐/音效、FX 链与导演便签（黄标位于时间标尺）。
-            </span>
+          <button
+            type="button"
+            onClick={() => setMonitorOpen((v) => !v)}
+            className={`inline-flex h-7 items-center gap-1 rounded-md border px-2 text-[11px] transition ${
+              monitorOpen
+                ? "border-sky-500/50 bg-sky-500/15 text-sky-300"
+                : "border-[#2a2f3b] bg-[#1b1e25] text-zinc-300 hover:text-white"
+            }`}
+            title="显示/收起 视频参考监看与广电响度表"
+          >
+            <Film className="h-3.5 w-3.5" />
+            <span className="hidden xl:inline">监看</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={busy || !timelinePresent}
+            onClick={() => void handleSave()}
+            className="inline-flex h-7 items-center gap-1 rounded-md border border-[#2a2f3b] bg-[#1b1e25] px-2.5 text-[11px] font-medium text-zinc-200 transition hover:border-zinc-500 disabled:opacity-40"
+          >
+            <Save className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">保存</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={busy || deliveryBusy || !timelinePresent}
+            onClick={() => void handleBuildDeliveryPackage()}
+            className="hidden h-7 items-center gap-1 rounded-md border border-violet-500/40 bg-violet-500/15 px-2.5 text-[11px] font-medium text-violet-200 transition hover:bg-violet-500/25 disabled:opacity-40 lg:inline-flex"
+            title="一键打包：-23 LUFS 母带 WAV + -16 LUFS 播客 M4A（含封面/章节）+ SRT/LRC + 三审签字 PDF"
+          >
+            {deliveryBusy ? <Loader2 className="h-3 w-3 animate-spin" /> : <Package className="h-3 w-3" />}
+            <span>交付包</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={busy || !timelinePresent}
+            onClick={() => void handleExportDaw()}
+            className="hidden h-7 items-center gap-1 rounded-md border border-[#2a2f3b] bg-[#1b1e25] px-2.5 text-[11px] text-amber-200 transition hover:border-amber-500/50 disabled:opacity-40 md:inline-flex"
+            title="导出 REAPER (.rpp) + Audition (.sesx) 无损分轨工程"
+          >
+            <Download className="h-3 w-3" />
+            <span>DAW</span>
+          </button>
+
+          {(renderResult || renderHistory.some((r) => r.status === "succeeded")) && (
             <button
               type="button"
-              onClick={() => setCompiledBanner(false)}
-              className="text-[11px] text-sky-300 hover:text-white"
+              onClick={() => setExportModalOpen(true)}
+              className="inline-flex h-7 items-center gap-1 rounded-md border border-emerald-500/40 bg-emerald-500/15 px-2.5 text-[11px] font-medium text-emerald-300 transition hover:bg-emerald-500/25"
+              title="查看历史渲染并下载无损母带 / Opus"
             >
-              关闭
+              <Download className="h-3.5 w-3.5" />
+              <span>成片下载</span>
             </button>
-          </div>
-        )}
-        {notice && (
-          <div className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-1.5 text-xs text-emerald-300">
-            {notice}
-          </div>
-        )}
-        {error && (
-          <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-1.5 text-xs text-rose-200">
-            {error}
-          </div>
-        )}
+          )}
 
-        {/* Video Strip + Quick Add Clip Bar */}
-        {timelinePresent && (
-          <div className="studio-card flex flex-wrap items-center justify-between gap-3 px-3 py-2 text-xs">
-            <div className="flex items-center gap-2 text-slate-300">
-              <Film className="h-4 w-4 text-studio-accent" />
-              <span>参考视频</span>
-              <label className="studio-btn-secondary cursor-pointer py-1 text-[11px]">
-                绑定 MP4/WebM
-                <input type="file" accept="video/mp4,video/webm" className="hidden" onChange={(e) => void handleVideoUpload(e)} />
-              </label>
-              {timelinePresent.video_asset_id ? (
-                <video
-                  ref={videoRef}
-                  src={getVideoStreamUrl(timelinePresent.video_asset_id)}
-                  className="h-14 rounded border border-studio-border bg-black"
-                  muted
-                />
-              ) : (
-                <span className="text-[11px] text-slate-500">未绑定（关闭磁吸可毫秒级对口型）</span>
-              )}
-            </div>
-
-            <div className="flex flex-wrap items-center gap-1.5">
-              <select
-                className="studio-input py-1 text-[11px]"
-                value={addTrackId}
-                onChange={(e) => setAddTrackId(e.target.value)}
-              >
-                {timelinePresent.tracks.map((t) => (
-                  <option key={t.track_id} value={t.track_id}>
-                    {t.name}
-                  </option>
-                ))}
-              </select>
-              <select
-                className="studio-input max-w-44 py-1 text-[11px]"
-                value={addAssetId}
-                onChange={(e) => setAddAssetId(e.target.value)}
-              >
-                {mediaAssets.map((m) => (
-                  <option key={m.media_asset_id} value={m.media_asset_id}>
-                    [{m.kind}] {m.name}
-                  </option>
-                ))}
-              </select>
-              <button type="button" onClick={handleAddClip} className="studio-btn-secondary py-1 text-[11px]">
-                <Plus className="h-3 w-3" /> 快速入轨
-              </button>
-            </div>
-          </div>
-        )}
-
-        {/* Selected Clip Inspector Strip (fixed height so Canvas never jumps on select) */}
-        {timelinePresent && (
-          <div className="studio-card flex min-h-[42px] flex-wrap items-center gap-3 px-3 py-2 text-[11px]">
-            {selectedClip ? (
+          <button
+            type="button"
+            disabled={!timelinePresent}
+            onClick={() => {
+              if (busy) setExportModalOpen(true);
+              else void handleRender();
+            }}
+            className="inline-flex h-7 items-center gap-1 rounded-md bg-zinc-100 px-3 text-[11px] font-semibold text-zinc-950 transition hover:bg-white disabled:opacity-40"
+          >
+            {busy && jobProgress ? (
               <>
-                <span className="font-mono font-medium text-sky-300">
-                  {selectedClip.linked_line_id ?? selectedClip.clip_id}
-                </span>
-                <label className="flex items-center gap-1.5 text-slate-300">
-                  <span>增益</span>
-                  <input
-                    type="range"
-                    min={-24}
-                    max={12}
-                    step={0.5}
-                    value={selectedClip.gain_db}
-                    onPointerDown={() => {
-                      beforeInspectorGainRef.current = timelinePresent;
-                    }}
-                    onChange={(e) => patchSelectedClip({ gain_db: Number(e.target.value) }, false)}
-                    onPointerUp={() => {
-                      if (beforeInspectorGainRef.current) {
-                        pushTimelineHistory(beforeInspectorGainRef.current);
-                        beforeInspectorGainRef.current = null;
-                      }
-                    }}
-                    className="w-24 accent-yellow-400"
-                  />
-                  <span className="w-12 font-mono text-yellow-300">
-                    {selectedClip.gain_db >= 0 ? "+" : ""}
-                    {selectedClip.gain_db.toFixed(1)}dB
-                  </span>
-                </label>
-                <label className="flex items-center gap-1.5 text-slate-300">
-                  <span>淡入</span>
-                  <input
-                    type="number"
-                    min={0}
-                    max={Math.floor(selectedClip.duration_ms / 2)}
-                    step={10}
-                    value={selectedClip.fade_in_ms}
-                    onChange={(e) =>
-                      patchSelectedClip(
-                        { fade_in_ms: Math.max(0, Math.min(Math.floor(selectedClip.duration_ms / 2), Number(e.target.value) || 0)) },
-                        true,
-                      )
-                    }
-                    className="studio-input w-16 py-0.5 font-mono text-[11px]"
-                  />
-                  <span className="text-slate-500">ms</span>
-                </label>
-                <label className="flex items-center gap-1.5 text-slate-300">
-                  <span>淡出</span>
-                  <input
-                    type="number"
-                    min={0}
-                    max={Math.floor(selectedClip.duration_ms / 2)}
-                    step={10}
-                    value={selectedClip.fade_out_ms}
-                    onChange={(e) =>
-                      patchSelectedClip(
-                        { fade_out_ms: Math.max(0, Math.min(Math.floor(selectedClip.duration_ms / 2), Number(e.target.value) || 0)) },
-                        true,
-                      )
-                    }
-                    className="studio-input w-16 py-0.5 font-mono text-[11px]"
-                  />
-                  <span className="text-slate-500">ms</span>
-                </label>
-                {selectedClip.volume_envelope.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => patchSelectedClip({ volume_envelope: [] }, true)}
-                    className="inline-flex items-center gap-1 rounded border border-studio-border bg-studio-bg px-2 py-0.5 text-slate-300 hover:border-yellow-400 hover:text-yellow-200"
-                  >
-                    <RotateCcw className="h-3 w-3" /> 重置包络 ({selectedClip.volume_envelope.length})
-                  </button>
-                )}
-                <div className="ml-auto flex items-center gap-1.5">
-                  <button type="button" onClick={splitAtPlayhead} className="studio-btn-secondary py-0.5 text-[11px]">
-                    <Scissors className="h-3 w-3" /> 在播放头切分
-                  </button>
-                  <button type="button" onClick={deleteSelectedClip} className="studio-btn-secondary py-0.5 text-[11px] text-rose-300">
-                    <Trash2 className="h-3 w-3" /> 删除
-                  </button>
-                </div>
+                <Loader2 className="h-3 w-3 animate-spin" />
+                <span>渲染中 {jobProgress.progress_pct}%</span>
               </>
             ) : (
-              <span className="text-slate-500">
-                提示：点击任意音频片段可精调增益、淡入淡出与效果链；也可直接拖拽黄色音量线与左右白色淡变圆点实时预览波形。
-              </span>
+              <>
+                <Sparkles className="h-3 w-3" />
+                <span>渲染成片</span>
+              </>
+            )}
+          </button>
+        </div>
+      </header>
+
+      {/* 2) 36px Clean Sub-Toolbar */}
+      {timelinePresent && (
+        <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-[#22252f] bg-[#111317] px-3 text-[11px]">
+          <div className="flex items-center gap-1.5">
+            {/* Segmented tool group */}
+            <div className="flex items-center overflow-hidden rounded-md border border-[#252934] bg-[#181b21]">
+              {([
+                ["select", "V", MousePointer2, "选择 / 框选 (V)"],
+                ["blade", "B", Scissors, "刀片切分 (B)"],
+                ["track_forward", "A", ArrowRightToLine, "向后全选 (A)"],
+                ["rate_stretch", "R", Gauge, "变速对口型 (R)"],
+              ] as const).map(([key, label, Icon, tip]) => (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => setTool(key)}
+                  title={tip}
+                  className={`inline-flex h-6 items-center gap-1 border-r border-[#252934] px-2 text-[10px] font-medium last:border-r-0 transition ${
+                    tool === key
+                      ? "bg-sky-500/25 text-sky-300"
+                      : "text-zinc-400 hover:bg-[#222630] hover:text-zinc-100"
+                  }`}
+                >
+                  <Icon className="h-3 w-3" />
+                  <span>{label}</span>
+                </button>
+              ))}
+            </div>
+
+            {/* Volume / Pan Envelope Mode Pill */}
+            <button
+              type="button"
+              onClick={() => setEnvelopeMode((m) => (m === "volume" ? "pan" : "volume"))}
+              className={`h-6 rounded-md border px-2 text-[10px] font-medium transition ${
+                envelopeMode === "pan"
+                  ? "border-cyan-500/50 bg-cyan-500/15 text-cyan-300"
+                  : "border-[#252934] bg-[#181b21] text-yellow-200 hover:border-zinc-500"
+              }`}
+              title="切换片段音量 dB / 声像 L/R 包络视图"
+            >
+              {envelopeMode === "pan" ? "声像包络" : "音量包络"}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setStripOpen((v) => !v)}
+              className={`inline-flex h-6 items-center gap-1 rounded-md border px-2 text-[10px] transition ${
+                stripOpen
+                  ? "border-amber-500/50 bg-amber-500/15 text-amber-200"
+                  : "border-[#252934] bg-[#181b21] text-zinc-400 hover:text-zinc-100"
+              }`}
+            >
+              <ScissorsLineDashed className="h-3 w-3" /> 气口
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setTimeline({ ...timelinePresent, is_magnetic: !timelinePresent.is_magnetic }, true)}
+              className={`inline-flex h-6 items-center gap-1 rounded-md border px-2 text-[10px] transition ${
+                timelinePresent.is_magnetic
+                  ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                  : "border-[#252934] bg-[#181b21] text-zinc-500"
+              }`}
+            >
+              <Magnet className="h-3 w-3" /> {timelinePresent.is_magnetic ? "磁吸" : "自由"}
+            </button>
+
+            <MicRecordButton
+              kind="dialogue_take"
+              projectId={projectId}
+              defaultName="时间轴直录"
+              label="直录入轨"
+              onRecorded={handleMicClipRecorded}
+              onError={(m) => flash(m, true)}
+            />
+
+            <button
+              type="button"
+              onClick={() => {
+                const next = !clockFitOpen;
+                setClockFitOpen(next);
+                if (next && currentProject?.target_duration_s) {
+                  setClockTargetMin(String(Math.floor(currentProject.target_duration_s / 60)));
+                  setClockTargetSec(String(currentProject.target_duration_s % 60));
+                }
+              }}
+              className={`inline-flex h-6 items-center gap-1 rounded-md border px-2 text-[10px] transition ${
+                clockFitOpen
+                  ? "border-sky-500/50 bg-sky-500/20 text-sky-200"
+                  : "border-[#252934] bg-[#181b21] text-zinc-300 hover:border-sky-500/40"
+              }`}
+              title="智能卡时长助手：自动测算误差并建议调气口/裁垫乐/微变速"
+            >
+              <Clock className="h-3 w-3" /> 智能卡时长
+            </button>
+
+            <span className="h-3.5 w-px bg-[#252934]" />
+
+            <button type="button" disabled={timelinePast.length === 0} onClick={undoTimeline} className="rounded p-1 text-zinc-400 hover:bg-[#1e2129] hover:text-white disabled:opacity-25" title="撤销 (Ctrl+Z)">
+              <Undo2 className="h-3.5 w-3.5" />
+            </button>
+            <button type="button" disabled={timelineFuture.length === 0} onClick={redoTimeline} className="rounded p-1 text-zinc-400 hover:bg-[#1e2129] hover:text-white disabled:opacity-25" title="重做 (Ctrl+Shift+Z)">
+              <Redo2 className="h-3.5 w-3.5" />
+            </button>
+            <button type="button" disabled={selectedClipIds.length === 0 && !selectedClip} onClick={deleteSelectedClip} className="rounded p-1 text-zinc-400 hover:bg-rose-500/20 hover:text-rose-300 disabled:opacity-25" title="删除片段 (Del)">
+              <Trash2 className="h-3.5 w-3.5" />
+            </button>
+            {selectedClipIds.length > 1 && (
+              <>
+                <button type="button" onClick={groupSelected} className="inline-flex h-6 items-center gap-1 rounded border border-violet-500/40 bg-violet-500/15 px-2 text-[10px] text-violet-200">
+                  <Group className="h-3 w-3" /> 编组({selectedClipIds.length})
+                </button>
+                <button type="button" onClick={ungroupSelected} className="inline-flex h-6 items-center gap-1 rounded border border-[#252934] bg-[#181b21] px-2 text-[10px] text-zinc-300">
+                  <Ungroup className="h-3 w-3" /> 解组
+                </button>
+              </>
             )}
           </div>
-        )}
 
-        {/* Native HTML5 Canvas Multitrack Timeline with Sticky Track Headers */}
-        {timelinePresent && (
-          <TimelineCanvas
-            timeline={timelinePresent}
-            playheadMs={playheadMs}
-            pxPerSec={pxPerSec}
-            tool={tool}
-            selectedClipId={selectedClipId}
-            assetNames={assetNames}
-            annotations={annotations}
-            onSeek={(ms) => {
-              setPlayheadMs(ms);
-              syncVideo(ms);
-            }}
-            onSelectClip={setSelectedClip}
-            onUpdateTimeline={setTimeline}
-            onCommitHistory={pushTimelineHistory}
-            onChangePxPerSec={setPxPerSec}
+          <div className="flex items-center gap-2">
+            <form onSubmit={handleSearchDialogue} className="flex items-center gap-1 rounded-md border border-[#252934] bg-[#0e0f12] px-2 py-0.5">
+              <Search className="h-3 w-3 text-zinc-500" />
+              <input
+                className="w-28 bg-transparent text-[10px] text-zinc-200 placeholder-zinc-600 outline-none"
+                placeholder="搜台词定位..."
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+              />
+            </form>
+
+            <button
+              type="button"
+              onClick={fitTimelineToScreen}
+              className="rounded p-1 text-zinc-400 hover:bg-[#1e2129] hover:text-white"
+              title="适配全集宽度"
+            >
+              <Maximize2 className="h-3.5 w-3.5" />
+            </button>
+
+            <AudioFader
+              orientation="horizontal"
+              length={82}
+              min={35}
+              max={360}
+              step={5}
+              defaultValue={110}
+              value={pxPerSec}
+              accentColor="#a1a1aa"
+              title="缩放时间轴（双击复位）"
+              onChange={setPxPerSec}
+            />
+
+            <span className="h-3.5 w-px bg-[#252934]" />
+
+            <button
+              type="button"
+              onClick={() => openRightTab("library")}
+              className={`inline-flex h-6 items-center gap-1 rounded-md border px-2 text-[10px] transition ${
+                rightDrawerOpen && rightTab === "library"
+                  ? "border-sky-500/50 bg-sky-500/15 text-sky-300"
+                  : "border-[#252934] bg-[#181b21] text-zinc-400 hover:text-zinc-100"
+              }`}
+            >
+              <Library className="h-3 w-3" /> 素材库
+            </button>
+            <button
+              type="button"
+              onClick={() => openRightTab("inspector")}
+              className={`inline-flex h-6 items-center gap-1 rounded-md border px-2 text-[10px] transition ${
+                rightDrawerOpen && rightTab === "inspector"
+                  ? "border-sky-500/50 bg-sky-500/15 text-sky-300"
+                  : "border-[#252934] bg-[#181b21] text-zinc-400 hover:text-zinc-100"
+              }`}
+            >
+              <Sliders className="h-3 w-3" /> 检查器
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Optional Strip Silence bar */}
+      {/* Smart Clock-Fit Assistant Strip */}
+      {clockFitOpen && timelinePresent && (
+        <div className="flex flex-wrap items-center gap-2 border-b border-sky-500/25 bg-[#12161e] px-3 py-2 text-[11px]">
+          <span className="inline-flex items-center gap-1 font-medium text-sky-300">
+            <Clock className="h-3.5 w-3.5" /> 目标时长：
+          </span>
+          <input
+            type="number"
+            min={0}
+            className="w-12 rounded border border-[#2a2f3b] bg-[#0e1015] px-1.5 py-0.5 font-mono text-white outline-none"
+            value={clockTargetMin}
+            onChange={(e) => setClockTargetMin(e.target.value)}
           />
-        )}
-
-        {/* Broadcast Render & DAW Export Escape Hatch */}
-        {timelinePresent && (
-          <div className="studio-card flex flex-wrap items-center justify-between gap-3 p-4">
-            <div className="flex flex-wrap items-center gap-2">
-              <button type="button" disabled={busy} onClick={() => void handleRender()} className="studio-btn-primary text-xs">
-                <Sparkles className="h-3.5 w-3.5" /> 渲染广播成片
-              </button>
-              <button type="button" disabled={busy} onClick={() => void handleExportDaw()} className="studio-btn-secondary text-xs">
-                <Download className="h-3.5 w-3.5 text-studio-amber" /> 导出 DAW 工程 (.rpp / .sesx)
-              </button>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-3 text-xs">
-              {renderResult && (
-                <div className="flex items-center gap-2 rounded bg-emerald-500/10 px-2.5 py-1 text-emerald-300">
-                  <Volume2 className="h-3.5 w-3.5" />
-                  <span>
-                    成片：{renderResult.report.integrated_lufs} LUFS /{" "}
-                    {renderResult.report.true_peak_dbtp} dBTP (48k/24bit)
-                  </span>
-                </div>
-              )}
-              {dawResult && (
-                <div className="flex items-center gap-2">
-                  <a
-                    href={dawResult.zip_download_path}
-                    className="rounded bg-amber-500/20 px-2.5 py-1 text-amber-200 hover:bg-amber-500/35"
+          <span className="text-zinc-500">分</span>
+          <input
+            type="number"
+            min={0}
+            max={59}
+            className="w-12 rounded border border-[#2a2f3b] bg-[#0e1015] px-1.5 py-0.5 font-mono text-white outline-none"
+            value={clockTargetSec}
+            onChange={(e) => setClockTargetSec(e.target.value)}
+          />
+          <span className="text-zinc-500">秒</span>
+          <button
+            type="button"
+            disabled={clockFitBusy}
+            onClick={() => void handleClockFit(false)}
+            className="rounded border border-sky-500/45 bg-sky-500/15 px-2.5 py-0.5 text-sky-200 hover:bg-sky-500/25 disabled:opacity-50"
+          >
+            {clockFitBusy ? "分析中..." : "测算误差"}
+          </button>
+          {clockFitPlan && (
+            <>
+              <span className="font-mono text-zinc-300">
+                实际 {clockFitPlan.actual_s.toFixed(1)}s ·{" "}
+                <strong className={clockFitPlan.status === "on_target" ? "text-emerald-300" : "text-amber-300"}>
+                  {clockFitPlan.delta_s >= 0 ? `+${clockFitPlan.delta_s.toFixed(1)}s` : `${clockFitPlan.delta_s.toFixed(1)}s`}
+                </strong>
+              </span>
+              <div className="flex flex-wrap gap-1.5">
+                {clockFitPlan.strategies.map((st) => (
+                  <button
+                    key={st.id}
+                    type="button"
+                    disabled={clockFitBusy}
+                    onClick={() => void handleClockFit(true, st.id)}
+                    title={st.description}
+                    className={`rounded px-2 py-0.5 text-[10px] font-medium transition ${
+                      st.id === "auto"
+                        ? "bg-emerald-500 text-zinc-950 hover:bg-emerald-400"
+                        : "border border-[#2a2f3b] bg-[#1a1d24] text-zinc-200 hover:border-sky-400"
+                    }`}
                   >
-                    下载 ZIP 包
-                  </a>
-                  {dawResult.rpp_download_path && (
-                    <a href={dawResult.rpp_download_path} className="text-studio-accent hover:underline">
-                      .rpp
-                    </a>
-                  )}
-                  {dawResult.sesx_download_path && (
-                    <a href={dawResult.sesx_download_path} className="text-studio-accent hover:underline">
-                      .sesx
-                    </a>
-                  )}
-                </div>
-              )}
+                    {st.label}
+                  </button>
+                ))}
+              </div>
+            </>
+          )}
+          <button type="button" onClick={() => setClockFitOpen(false)} className="ml-auto text-zinc-500 hover:text-white">
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
+      {stripOpen && timelinePresent && (
+        <div className="flex shrink-0 flex-wrap items-center gap-3 border-b border-amber-500/35 bg-amber-950/25 px-4 py-1.5 text-[11px]">
+          <span className="font-medium text-amber-200">自动收紧静音/气口</span>
+          <label className="flex items-center gap-1 text-zinc-300">
+            阈值 &gt;
+            <input type="number" min={200} max={5000} step={50} value={stripThresholdMs} onChange={(e) => setStripThresholdMs(Number(e.target.value) || 700)} className="w-14 rounded border border-[#2a2f3b] bg-[#0e0f12] px-1.5 py-0.5 font-mono text-[10px]" />
+            ms
+          </label>
+          <label className="flex items-center gap-1 text-zinc-300">
+            收紧至
+            <input type="number" min={0} max={2000} step={20} value={stripTargetGapMs} onChange={(e) => setStripTargetGapMs(Number(e.target.value) || 260)} className="w-14 rounded border border-[#2a2f3b] bg-[#0e0f12] px-1.5 py-0.5 font-mono text-[10px]" />
+            ms
+          </label>
+          <span className="text-amber-300">检测到 {stripSilenceGaps.length} 处过长停顿</span>
+          <button type="button" disabled={stripSilenceGaps.length === 0} onClick={applyStripSilence} className="ml-auto rounded bg-amber-400 px-2.5 py-0.5 text-[10px] font-semibold text-zinc-950 disabled:opacity-40">
+            一键收紧
+          </button>
+          <button type="button" onClick={() => setStripOpen(false)} className="text-zinc-400 hover:text-white"><X className="h-3.5 w-3.5" /></button>
+        </div>
+      )}
+
+      {/* Collapsible Broadcast Video Monitor + Big L/R LUFS Meter */}
+      {monitorOpen && timelinePresent && (
+        <div className="flex shrink-0 items-center justify-between gap-4 border-b border-[#252934] bg-[#101216] px-4 py-2">
+          <div className="flex items-center gap-3">
+            {timelinePresent.video_asset_id ? (
+              <video
+                ref={videoRef}
+                src={getVideoStreamUrl(timelinePresent.video_asset_id)}
+                className="h-[116px] rounded-md border border-[#252934] bg-black"
+                muted
+              />
+            ) : (
+              <label className="flex h-[116px] w-[206px] cursor-pointer flex-col items-center justify-center gap-1.5 rounded-md border border-dashed border-[#2f3543] bg-[#15171c] text-[11px] text-zinc-400 hover:border-sky-500/60 hover:text-zinc-200">
+                <Film className="h-5 w-5 text-zinc-500" />
+                <span>点击绑定 MP4/WebM 参考视频</span>
+                <input type="file" accept="video/mp4,video/webm" className="hidden" onChange={(e) => { const f = e.target.files?.[0]; if (f) void handleUploadVideo(f); e.target.value = ""; }} />
+              </label>
+            )}
+            <div className="hidden space-y-1 text-[11px] text-zinc-400 md:block">
+              <div className="font-medium text-zinc-200">广电参考监看与响度监控</div>
+              <div>目标标准：<code className="text-emerald-300">{targetLufs} LUFS</code> · 真峰值上限 <code className="text-rose-300">-1.5 dBTP</code></div>
+              <div className="text-[10px] text-zinc-500">支持 HTTP 206 分片拖曳，视频播放速率与时间轴实时同步。</div>
             </div>
           </div>
+
+          <BroadcastStereoMeter
+            reading={stereoMeter}
+            targetLufs={targetLufs}
+            onReset={() => {
+              webAudioEngine.resetLoudnessStats();
+              setStereoMeter(EMPTY_METER);
+            }}
+          />
+        </div>
+      )}
+
+      {/* 3) Main Edge-to-Edge Center Stage: Overview + Timeline + Right Drawer */}
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+          {timelinePresent && (
+            <>
+              <TimelineOverviewBar
+                timeline={timelinePresent}
+                totalMs={viewport.totalMs}
+                playheadMs={playheadMs}
+                scrollLeft={viewport.scrollLeft}
+                viewportWidth={viewport.clientWidth}
+                canvasW={viewport.canvasW}
+                pxPerSec={pxPerSec}
+                onScrollTo={(left) => canvasHandleRef.current?.scrollTo(left)}
+                onZoomChange={setPxPerSec}
+              />
+              <TimelineCanvas
+                ref={canvasHandleRef}
+                timeline={timelinePresent}
+                playheadMs={playheadMs}
+                pxPerSec={pxPerSec}
+                tool={tool}
+                envelopeMode={envelopeMode}
+                loopRegion={{ startMs: loopStartMs, endMs: loopEndMs, enabled: loopEnabled }}
+                stripSilenceGaps={stripSilenceGaps}
+                selectedClipId={selectedClipId}
+                selectedClipIds={selectedClipIds}
+                selectedTrackId={selectedTrackId}
+                trackMeters={trackMeters}
+                assetNames={assetNames}
+                lineTextMap={lineTextMap}
+                characterNameMap={characterNameMap}
+                takeBadgeMap={takeBadgeMap}
+                takeCountMap={takeCountMap}
+                annotations={annotations}
+                onSeek={(ms) => { setPlayheadMs(ms); syncVideo(ms); }}
+                onSelectClip={setSelectedClip}
+                onSelectTrack={(tid) => setSelectedClip(tid, null)}
+                onSelectClips={setSelectedClips}
+                onToggleClipSelection={toggleClipSelection}
+                onUpdateTimeline={(next, push) => {
+                  setTimeline(next, push);
+                  setLastSavedText("未保存");
+                }}
+                onCommitHistory={pushTimelineHistory}
+                onChangePxPerSec={setPxPerSec}
+                onOpenTakeSwitcher={(trackId, clipId, x, y) => {
+                  const clip = timelinePresent.tracks.find((t) => t.track_id === trackId)?.clips.find((c) => c.clip_id === clipId);
+                  if (clip?.linked_line_id) setTakeMenu({ trackId, clipId, lineId: clip.linked_line_id, x, y });
+                }}
+                onClipContextMenu={(trackId, clipId, x, y) => setCtxMenu({ trackId, clipId, x, y })}
+                onClipDoubleClick={(trackId, clipId) => {
+                  setSelectedClip(trackId, clipId);
+                  setBottomDrawer("clip");
+                }}
+                onDropAsset={handleDropAsset}
+                onViewportChange={setViewport}
+                onHoverHint={setHoverHint}
+              />
+            </>
+          )}
+        </div>
+
+        {rightDrawerOpen && timelinePresent && (
+          <RightStudioDrawer
+            tab={rightTab}
+            onChangeTab={setRightTab}
+            onClose={() => setRightDrawerOpen(false)}
+            mediaAssets={mediaAssets}
+            timeline={timelinePresent}
+            selectedTrack={selectedTrack}
+            selectedClip={selectedClip}
+            scriptIr={scriptIr}
+            annotations={annotations}
+            onAddAssetToActiveTrack={handleAddAssetToActiveTrack}
+            onUpdateClip={patchSelectedClip}
+            onUpdateTrack={patchTrack}
+            onUploadAudio={(f) => void handleUploadAudio(f)}
+            onUploadVideo={(f) => void handleUploadVideo(f)}
+            onSwitchTake={(lineId, take) => {
+              if (selectedTrackId && selectedClipId) {
+                handleSwitchTakeInPlace(selectedTrackId, selectedClipId, lineId, take);
+              }
+            }}
+            onExpandTakeToOverlap={(take) => {
+              if (selectedTrackId && selectedClipId) {
+                handleExpandTakeToOverlap(selectedTrackId, selectedClipId, take);
+              }
+            }}
+            onJumpToCanvasNode={handleJumpToCanvasNode}
+            onSeekToLine={handleSeekToLine}
+            onSeek={(ms) => { setPlayheadMs(ms); syncVideo(ms); }}
+          />
         )}
       </div>
 
-      {/* Right Dock: Dual-Layer FX Rack */}
-      <FxRackPanel
-        selectedClip={selectedClip}
-        projectId={projectId || null}
-        onUpdateClipChain={handleUpdateClipChain}
-      />
+      {/* 4) Resizable 3-in-1 Bottom Studio Dock (Clip Editor | FX Chain | Console Mixer) */}
+      {bottomDrawer !== "closed" && timelinePresent && (
+        <div
+          style={bottomDrawer === "clip" ? { height: dockHeight } : undefined}
+          className={`flex shrink-0 flex-col overflow-hidden border-t border-[#252934] bg-[#12141a] ${
+            bottomDrawer === "clip" ? "min-h-[210px] max-h-[62vh]" : ""
+          }`}
+        >
+          {bottomDrawer === "clip" && (
+            <div
+              onPointerDown={(e) => {
+                const startY = e.clientY;
+                const startH = dockHeight;
+                const onMove = (ev: PointerEvent) => {
+                  const maxH = Math.round(window.innerHeight * 0.62);
+                  setDockHeight(Math.max(210, Math.min(maxH, startH + (startY - ev.clientY))));
+                };
+                const onUp = () => {
+                  window.removeEventListener("pointermove", onMove);
+                  window.removeEventListener("pointerup", onUp);
+                };
+                window.addEventListener("pointermove", onMove);
+                window.addEventListener("pointerup", onUp);
+              }}
+              className="flex h-2 shrink-0 cursor-ns-resize items-center justify-center bg-[#181b22] hover:bg-sky-500/30"
+              title="上下拖拽调整单轨编辑器高度"
+            >
+              <span className="h-0.5 w-10 rounded-full bg-zinc-600" />
+            </div>
+          )}
+
+          {bottomDrawer === "clip" && (
+            <ClipDetailEditor
+              episodeId={episodeId}
+              timeline={timelinePresent}
+              selectedTrack={selectedTrack}
+              selectedClip={selectedClip}
+              linkedLine={selectedClip?.linked_line_id ? lineMap[selectedClip.linked_line_id] ?? null : null}
+              clipDisplayName={selectedClipLabel}
+              onUpdateTimeline={(next, push) => { setTimeline(next, push); setLastSavedText("未保存"); }}
+              onSelectClip={setSelectedClip}
+              onFlash={flash}
+              onClose={() => setBottomDrawer("closed")}
+            />
+          )}
+          {bottomDrawer === "fx" && (
+            <FxDrawerChain
+              selectedClip={selectedClip}
+              projectId={projectId || null}
+              clipDisplayName={selectedClipLabel}
+              onUpdateClipChain={(chain: EffectChainNode[]) => patchSelectedClip({ effect_chain: chain }, true)}
+              onClose={() => setBottomDrawer("closed")}
+            />
+          )}
+          {bottomDrawer === "mixer" && (
+            <MixerDrawer
+              timeline={timelinePresent}
+              trackMeters={trackMeters}
+              stereoMeter={stereoMeter}
+              onUpdateTimeline={(next, push) => { setTimeline(next, push); setLastSavedText("未保存"); }}
+              onCommitHistory={pushTimelineHistory}
+              onClose={() => setBottomDrawer("closed")}
+            />
+          )}
+        </div>
+      )}
+
+      {/* 5) 26px Bottom Studio Status Bar (3-in-1 Drawer Triggers + Dynamic Hint) */}
+      <footer className="flex h-[26px] shrink-0 items-center justify-between gap-3 border-t border-[#252934] bg-[#111317] px-2.5 text-[10px]">
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setBottomDrawer((d) => (d === "clip" ? "closed" : "clip"))}
+            className={`inline-flex h-[18px] items-center gap-1 rounded px-2 font-medium transition ${
+              bottomDrawer === "clip" ? "bg-sky-500/25 text-sky-200 ring-1 ring-sky-500/45" : "bg-[#1a1d24] text-zinc-400 hover:text-zinc-100"
+            }`}
+          >
+            <AudioWaveform className="h-2.5 w-2.5" /> 单轨精修 (E)
+          </button>
+          <button
+            type="button"
+            onClick={() => setBottomDrawer((d) => (d === "fx" ? "closed" : "fx"))}
+            className={`inline-flex h-[18px] items-center gap-1 rounded px-2 font-medium transition ${
+              bottomDrawer === "fx" ? "bg-purple-500/25 text-purple-200 ring-1 ring-purple-500/40" : "bg-[#1a1d24] text-zinc-400 hover:text-zinc-100"
+            }`}
+          >
+            <Sparkles className="h-2.5 w-2.5" /> FX 效果链
+          </button>
+          <button
+            type="button"
+            onClick={() => setBottomDrawer((d) => (d === "mixer" ? "closed" : "mixer"))}
+            className={`inline-flex h-[18px] items-center gap-1 rounded px-2 font-medium transition ${
+              bottomDrawer === "mixer" ? "bg-emerald-500/25 text-emerald-200 ring-1 ring-emerald-500/40" : "bg-[#1a1d24] text-zinc-400 hover:text-zinc-100"
+            }`}
+          >
+            <Sliders className="h-2.5 w-2.5" /> 调音台 Mixer
+          </button>
+
+          {renderResult && (
+            <button
+              type="button"
+              onClick={() => setExportModalOpen(true)}
+              className="ml-1 inline-flex h-[18px] items-center gap-1 rounded bg-emerald-500/15 px-1.5 font-mono text-[9px] text-emerald-300 transition hover:bg-emerald-500/25"
+            >
+              <Download className="h-2.5 w-2.5" />
+              成片 {renderResult.report.integrated_lufs.toFixed(1)} LUFS · 下载
+            </button>
+          )}
+          {dawResult && (
+            <a href={dawResult.zip_download_path} className="rounded bg-amber-500/20 px-1.5 py-0 font-mono text-[9px] text-amber-200 hover:underline">
+              下载 DAW ZIP
+            </a>
+          )}
+        </div>
+
+        <div className="min-w-0 truncate text-center text-zinc-500">
+          {toast ? (
+            <span className={toast.error ? "text-rose-300" : "text-emerald-300"}>{toast.msg}</span>
+          ) : jobProgress && jobProgress.status !== "succeeded" ? (
+            <span className="text-sky-300">{jobProgress.message} ({jobProgress.progress_pct}%)</span>
+          ) : (
+            hoverHint
+          )}
+        </div>
+
+        <div className="flex shrink-0 items-center gap-2 font-mono text-[9px] text-zinc-500">
+          <span>{timelinePresent?.tracks.length ?? 0} 轨</span>
+          <span>·</span>
+          <span>{totalClips} 片段</span>
+          <span>·</span>
+          <span>48kHz · 24-bit</span>
+        </div>
+      </footer>
+
+      {/* In-Place Take Switcher Popover */}
+      {takeMenu && activeTakeLine && (
+        <div
+          style={{ position: "fixed", left: Math.min(window.innerWidth - 290, takeMenu.x), top: Math.min(window.innerHeight - 280, takeMenu.y) }}
+          onClick={(e) => e.stopPropagation()}
+          className="z-50 w-72 space-y-2 rounded-xl border border-emerald-500/50 bg-[#181b21] p-3 shadow-2xl"
+        >
+          <div className="flex items-center justify-between text-xs font-semibold text-emerald-300">
+            <span className="inline-flex items-center gap-1"><Layers className="h-3.5 w-3.5" />原地切换 Take ({activeTakeLine.takes.length})</span>
+            <button type="button" onClick={() => setTakeMenu(null)}><X className="h-3.5 w-3.5 text-zinc-400" /></button>
+          </div>
+          <div className="truncate text-[11px] text-zinc-300">{activeTakeLine.text}</div>
+          <div className="max-h-48 space-y-1 overflow-y-auto">
+            {activeTakeLine.takes.map((t, idx) => {
+              const active = t.take_id === activeTakeLine.active_take_id;
+              return (
+                <div key={t.take_id} className={`flex items-center justify-between gap-1 rounded border px-2 py-1 text-[11px] ${active ? "border-emerald-400 bg-emerald-500/15 text-emerald-200" : "border-[#252934] bg-[#0e0f12] text-zinc-300"}`}>
+                  <button type="button" onClick={() => handleSwitchTakeInPlace(takeMenu.trackId, takeMenu.clipId, takeMenu.lineId, t)} className="flex-1 truncate text-left hover:text-white">
+                    Take {idx + 1} · {t.plugin_id} ({(t.duration_ms / 1000).toFixed(2)}s)
+                  </button>
+                  <button type="button" onClick={() => void webAudioEngine.auditionSingleAssetWithPreset(t.media_asset_id, null)} className="rounded bg-[#252934] p-1 text-sky-300" title="试听">
+                    <Play className="h-2.5 w-2.5" />
+                  </button>
+                  <button type="button" onClick={() => handleExpandTakeToOverlap(takeMenu.trackId, takeMenu.clipId, t)} className="rounded bg-indigo-500/20 px-1 py-0.5 text-[9px] text-indigo-200" title="展开到叠声轨拼接">
+                    叠轨
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* Render & Export Modal */}
+      {exportModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+          onClick={() => setExportModalOpen(false)}
+        >
+          <div
+            className="w-full max-w-xl space-y-4 rounded-2xl border border-[#262b36] bg-[#14171d] p-5 text-zinc-100 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-[#22252f] pb-3">
+              <div>
+                <h2 className="text-base font-semibold text-white">广播级成片渲染与导出</h2>
+                <p className="mt-0.5 text-[11px] text-zinc-400">
+                  48kHz / 24-bit 立体声无损母带 · 关闭窗口不会中断后台渲染任务
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setExportModalOpen(false)}
+                className="rounded-lg p-1.5 text-zinc-400 transition hover:bg-[#1f232c] hover:text-white"
+                aria-label="关闭"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {/* Active / Failed Job Banner */}
+            {jobProgress && (busy || jobProgress.status !== "succeeded") && (
+              <div
+                className={`space-y-2 rounded-xl border p-3.5 ${
+                  jobProgress.status === "failed"
+                    ? "border-rose-500/40 bg-rose-500/10"
+                    : "border-sky-500/35 bg-sky-500/10"
+                }`}
+              >
+                <div className="flex items-center justify-between text-xs">
+                  <div className="flex items-center gap-2 font-medium">
+                    {jobProgress.status === "failed" ? (
+                      <AlertCircle className="h-4 w-4 text-rose-400" />
+                    ) : (
+                      <Loader2 className="h-4 w-4 animate-spin text-sky-400" />
+                    )}
+                    <span className={jobProgress.status === "failed" ? "text-rose-200" : "text-sky-200"}>
+                      {jobProgress.message || "任务处理中..."}
+                    </span>
+                  </div>
+                  <span className="font-mono text-[11px] text-zinc-300">
+                    {jobProgress.status === "failed"
+                      ? "失败"
+                      : `${jobProgress.progress_pct}% · 已耗时 ${renderElapsedSec}s`}
+                  </span>
+                </div>
+                {jobProgress.status !== "failed" && (
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#0e1015]">
+                    <div
+                      className="h-full rounded-full bg-gradient-to-r from-sky-500 to-emerald-400 transition-all duration-500"
+                      style={{ width: `${Math.max(4, Math.min(100, jobProgress.progress_pct))}%` }}
+                    />
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Latest Rendered Master */}
+            {renderResult?.media_asset && (
+              <div className="space-y-3 rounded-xl border border-emerald-500/30 bg-[#181b22] p-4">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex min-w-0 items-center gap-2">
+                    <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
+                    <span className="truncate text-sm font-semibold text-white">
+                      {renderResult.media_asset.name}
+                    </span>
+                  </div>
+                  <span className="shrink-0 font-mono text-[10px] text-zinc-400">
+                    {renderResult.media_asset.media_asset_id}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-4 gap-2 text-center font-mono text-[11px]">
+                  <div className="rounded-lg bg-[#101217] p-2">
+                    <div className="text-[9px] text-zinc-500">时长</div>
+                    <div className="mt-0.5 text-zinc-100">{formatTimecode(renderResult.report.duration_ms).slice(0, 8)}</div>
+                  </div>
+                  <div className="rounded-lg bg-[#101217] p-2">
+                    <div className="text-[9px] text-zinc-500">积分响度</div>
+                    <div className="mt-0.5 text-emerald-300">{renderResult.report.integrated_lufs.toFixed(1)} LUFS</div>
+                  </div>
+                  <div className="rounded-lg bg-[#101217] p-2">
+                    <div className="text-[9px] text-zinc-500">真峰值</div>
+                    <div className="mt-0.5 text-sky-300">{renderResult.report.true_peak_dbtp.toFixed(1)} dBTP</div>
+                  </div>
+                  <div className="rounded-lg bg-[#101217] p-2">
+                    <div className="text-[9px] text-zinc-500">规格</div>
+                    <div className="mt-0.5 text-zinc-100">48k/24b</div>
+                  </div>
+                </div>
+
+                <audio
+                  controls
+                  preload="metadata"
+                  src={getPreviewAudioUrl(renderResult.media_asset.media_asset_id)}
+                  className="h-9 w-full"
+                />
+
+                <div className="flex flex-wrap gap-2">
+                  <a
+                    href={renderResult.wav_download_path || mediaDownloadUrl(renderResult.media_asset.media_asset_id, "wav")}
+                    download
+                    className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-2 text-xs font-semibold text-zinc-950 transition hover:bg-emerald-400"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    下载无损母带 WAV (48kHz/24-bit)
+                  </a>
+                  <a
+                    href={renderResult.opus_download_path || mediaDownloadUrl(renderResult.media_asset.media_asset_id, "opus")}
+                    download
+                    className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-[#2a2f3b] bg-[#1f232c] px-3 py-2 text-xs font-medium text-zinc-200 transition hover:border-zinc-500"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    下载轻量预览 Opus
+                  </a>
+                </div>
+              </div>
+            )}
+
+            {/* DAW Export Card */}
+            {dawResult && (
+              <div className="space-y-2 rounded-xl border border-amber-500/30 bg-amber-500/5 p-3.5">
+                <div className="text-xs font-medium text-amber-200">DAW 分轨工程包已就绪</div>
+                <div className="flex flex-wrap gap-2">
+                  <a
+                    href={dawResult.zip_download_path}
+                    download
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-amber-400"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    DAW 完整分轨 ZIP
+                  </a>
+                  {dawResult.rpp_download_path && (
+                    <a
+                      href={dawResult.rpp_download_path}
+                      download
+                      className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-[#1b1e25] px-2.5 py-1.5 text-xs text-amber-200 hover:bg-amber-500/15"
+                    >
+                      REAPER (.rpp)
+                    </a>
+                  )}
+                  {dawResult.sesx_download_path && (
+                    <a
+                      href={dawResult.sesx_download_path}
+                      download
+                      className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-[#1b1e25] px-2.5 py-1.5 text-xs text-amber-200 hover:bg-amber-500/15"
+                    >
+                      Audition (.sesx)
+                    </a>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* One-Click Broadcast & Podcast Compliance Delivery Package */}
+            <div className="space-y-2 rounded-xl border border-violet-500/35 bg-violet-500/[0.06] p-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-violet-200">
+                    <Package className="h-3.5 w-3.5" /> 广电与新媒体一键合规交付包
+                  </div>
+                  <div className="mt-0.5 text-[10px] text-zinc-400">
+                    打包：-23 LUFS 母带 WAV · -16 LUFS 播客 M4A（含封面与章节）· SRT/LRC 字幕 · 三审签字 PDF/HTML 报告
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={deliveryBusy || !timelinePresent}
+                  onClick={() => void handleBuildDeliveryPackage()}
+                  className="inline-flex h-7 items-center gap-1 rounded-lg bg-violet-500 px-3 text-[11px] font-semibold text-white hover:bg-violet-400 disabled:opacity-50"
+                >
+                  {deliveryBusy ? <Loader2 className="h-3 w-3 animate-spin" /> : <Package className="h-3 w-3" />}
+                  {deliveryBusy ? "打包中..." : "生成交付包 ZIP"}
+                </button>
+              </div>
+              {deliveryResult && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-violet-500/30 bg-[#101217] px-3 py-2 text-[11px]">
+                  <span className="font-mono text-zinc-200">
+                    {deliveryResult.filename} ({(deliveryResult.size_bytes / 1024 / 1024).toFixed(2)} MB)
+                  </span>
+                  <a
+                    href={deliveryResult.download_path}
+                    download
+                    className="inline-flex items-center gap-1 rounded bg-emerald-500 px-2.5 py-1 text-[11px] font-semibold text-zinc-950 hover:bg-emerald-400"
+                  >
+                    <Download className="h-3 w-3" /> 下载 ZIP
+                  </a>
+                </div>
+              )}
+            </div>
+
+            {/* Episode Render History */}
+            {renderHistory.filter((r) => r.status === "succeeded" && r.media_asset).length > 0 && (
+              <div className="space-y-2">
+                <div className="flex items-center justify-between text-[11px] font-medium text-zinc-400">
+                  <span>本集渲染历史 ({renderHistory.filter((r) => r.status === "succeeded" && r.media_asset).length})</span>
+                  <Link href="/assets" className="text-sky-400 hover:underline">
+                    前往资产库管理全部成片 →
+                  </Link>
+                </div>
+                <div className="max-h-40 space-y-1.5 overflow-y-auto pr-1">
+                  {renderHistory
+                    .filter((r) => r.status === "succeeded" && r.media_asset)
+                    .map((rec) => {
+                      const asset = rec.media_asset!;
+                      return (
+                        <div
+                          key={rec.render_id}
+                          className="flex items-center justify-between gap-2 rounded-lg border border-[#242832] bg-[#101217] px-3 py-1.5 text-[11px]"
+                        >
+                          <div className="min-w-0">
+                            <div className="truncate text-zinc-200">{asset.name}</div>
+                            <div className="font-mono text-[10px] text-zinc-500">
+                              {new Date(rec.created_at).toLocaleString("zh-CN")} · {(asset.duration_ms / 1000).toFixed(1)}s
+                              {rec.report ? ` · ${rec.report.integrated_lufs.toFixed(1)} LUFS` : ""}
+                            </div>
+                          </div>
+                          <a
+                            href={rec.wav_download_path || mediaDownloadUrl(asset.media_asset_id, "wav")}
+                            download
+                            className="shrink-0 rounded bg-[#1f232c] px-2 py-1 font-mono text-[10px] text-emerald-300 transition hover:bg-emerald-500/20"
+                          >
+                            WAV
+                          </a>
+                        </div>
+                      );
+                    })}
+                </div>
+              </div>
+            )}
+
+            {!renderResult && !busy && !dawResult && (
+              <div className="rounded-xl border border-[#242832] bg-[#101217] p-6 text-center text-xs text-zinc-400">
+                当前剧集尚无渲染成片，请点击右上角「渲染成片」开始生成。
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Right-Click Context Menu */}
+      {ctxMenu && activeCtxClip && (
+        <div
+          style={{ position: "fixed", left: Math.min(window.innerWidth - 220, ctxMenu.x), top: Math.min(window.innerHeight - 250, ctxMenu.y) }}
+          onClick={(e) => e.stopPropagation()}
+          className="z-50 w-52 rounded-xl border border-[#2a2f3b] bg-[#181b21] p-1.5 text-xs shadow-2xl"
+        >
+          <button type="button" onClick={() => { setCtxMenu(null); handleJumpToCanvasNode(activeCtxClip); }} className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-violet-200 hover:bg-[#252934]">
+            <Compass className="h-3.5 w-3.5" /> 回到画布定位重新抽卡
+          </button>
+          {activeCtxClip.linked_line_id && (takeCountMap[activeCtxClip.linked_line_id] ?? 0) > 1 && (
+            <button type="button" onClick={() => { setTakeMenu({ trackId: ctxMenu.trackId, clipId: ctxMenu.clipId, lineId: activeCtxClip.linked_line_id!, x: ctxMenu.x, y: ctxMenu.y }); setCtxMenu(null); }} className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-emerald-200 hover:bg-[#252934]">
+              <Layers className="h-3.5 w-3.5" /> 原地切换 Take
+            </button>
+          )}
+          <button type="button" onClick={() => { setCtxMenu(null); setBottomDrawer("fx"); }} className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-purple-200 hover:bg-[#252934]">
+            <Sparkles className="h-3.5 w-3.5" /> 打开 FX 效果链
+          </button>
+          <button type="button" onClick={() => { setCtxMenu(null); splitAtPlayhead(); }} className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-zinc-200 hover:bg-[#252934]">
+            <Scissors className="h-3.5 w-3.5" /> 在播放头切分
+          </button>
+          <button type="button" onClick={() => { setCtxMenu(null); groupSelected(); }} className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-zinc-200 hover:bg-[#252934]">
+            <Group className="h-3.5 w-3.5" /> 编组选中片段 (Ctrl+G)
+          </button>
+          <button type="button" onClick={() => { setCtxMenu(null); patchSelectedClip({ pan: 0, playback_rate: 1, volume_envelope: [], pan_envelope: [] }, true); }} className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-zinc-200 hover:bg-[#252934]">
+            <RotateCcw className="h-3.5 w-3.5" /> 重置声像/变速/包络
+          </button>
+          <button type="button" onClick={() => { setCtxMenu(null); deleteSelectedClip(); }} className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-rose-300 hover:bg-rose-500/20">
+            <Trash2 className="h-3.5 w-3.5" /> 删除片段
+          </button>
+        </div>
+      )}
     </div>
   );
 }

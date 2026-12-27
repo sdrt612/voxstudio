@@ -5,50 +5,50 @@
 @layer base {
   html,
   body {
-    background-color: #090d14;
-    color: #e2e8f0;
+    background-color: #0e0f12;
+    color: #f4f4f5;
     color-scheme: dark;
   }
 
   * {
-    border-color: #233046;
+    border-color: #252934;
   }
 }
 
 .studio-card {
-  @apply rounded-xl border border-studio-border bg-studio-panel/90 shadow-lg shadow-black/20;
+  @apply rounded-xl border border-studio-border bg-studio-panel/95 shadow-lg shadow-black/25;
 }
 
 .studio-input {
-  @apply rounded-lg border border-studio-border bg-studio-bg px-3 py-2 text-sm text-slate-100 placeholder-slate-500 outline-none transition focus:border-studio-accent;
+  @apply rounded-lg border border-studio-border bg-studio-bg px-3 py-2 text-sm text-zinc-100 placeholder-zinc-500 outline-none transition focus:border-studio-accent;
 }
 
 .studio-btn-primary {
-  @apply inline-flex items-center justify-center gap-1.5 rounded-lg bg-studio-accent px-3.5 py-2 text-sm font-medium text-slate-950 transition hover:bg-sky-300 disabled:cursor-not-allowed disabled:opacity-50;
+  @apply inline-flex items-center justify-center gap-1.5 rounded-lg bg-studio-accent px-3.5 py-2 text-sm font-medium text-zinc-950 transition hover:bg-sky-300 disabled:cursor-not-allowed disabled:opacity-50;
 }
 
 .studio-btn-secondary {
-  @apply inline-flex items-center justify-center gap-1.5 rounded-lg border border-studio-border bg-studio-surface px-3 py-2 text-sm font-medium text-slate-200 transition hover:border-slate-500 hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50;
+  @apply inline-flex items-center justify-center gap-1.5 rounded-lg border border-studio-border bg-studio-surface px-3 py-2 text-sm font-medium text-zinc-200 transition hover:border-zinc-500 hover:bg-[#232732] disabled:cursor-not-allowed disabled:opacity-50;
 }
 
 /* React Flow Dark Mode Overrides */
 .react-flow__controls {
-  background: #0f172a;
-  border: 1px solid #233046;
+  background: #14161b;
+  border: 1px solid #252934;
   border-radius: 10px;
   overflow: hidden;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
 }
 
 .react-flow__controls-button {
-  background: #0f172a !important;
-  border-bottom: 1px solid #1e293b !important;
-  fill: #cbd5e1 !important;
-  color: #cbd5e1 !important;
+  background: #14161b !important;
+  border-bottom: 1px solid #22252f !important;
+  fill: #d4d4d8 !important;
+  color: #d4d4d8 !important;
 }
 
 .react-flow__controls-button:hover {
-  background: #1e293b !important;
+  background: #1e2129 !important;
   fill: #38bdf8 !important;
 }
 
@@ -57,30 +57,49 @@
 }
 
 .react-flow__minimap {
-  background: #0c1320 !important;
-  border: 1px solid #233046 !important;
+  background: #111317 !important;
+  border: 1px solid #252934 !important;
   border-radius: 10px !important;
   overflow: hidden;
 }
 
 .react-flow__edge-textbg {
-  fill: #0f172a !important;
+  fill: #14161b !important;
   rx: 4;
   ry: 4;
 }
 
 .react-flow__edge-text {
-  fill: #cbd5e1 !important;
+  fill: #d4d4d8 !important;
   font-size: 10px;
   font-weight: 500;
 }
 
 .react-flow__attribution {
-  background: rgba(9, 13, 20, 0.72) !important;
-  color: #64748b !important;
+  background: rgba(14, 15, 18, 0.72) !important;
+  color: #71717a !important;
   border-radius: 4px 0 0 0;
 }
 
 .react-flow__attribution a {
-  color: #64748b !important;
+  color: #71717a !important;
+}
+
+/* Studio DAW neutral graphite thin scrollbars */
+.daw-scroll::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+.daw-scroll::-webkit-scrollbar-track {
+  background: #0e0f12;
+}
+
+.daw-scroll::-webkit-scrollbar-thumb {
+  background: #2a2e39;
+  border-radius: 999px;
+}
+
+.daw-scroll::-webkit-scrollbar-thumb:hover {
+  background: #3d4352;
 }

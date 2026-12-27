@@ -29,6 +29,22 @@ async def init_db(engine: AsyncEngine) -> None:
         if conn.dialect.name == "postgresql":
             await conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
         await conn.run_sync(SQLModel.metadata.create_all)
+        # Idempotent column additions for existing deployments
+        if conn.dialect.name == "postgresql":
+            await conn.execute(text("ALTER TABLE projects ADD COLUMN IF NOT EXISTS cover_s3_key VARCHAR(512)"))
+            await conn.execute(text("ALTER TABLE projects ADD COLUMN IF NOT EXISTS cover_preset VARCHAR(64)"))
+            await conn.execute(text("ALTER TABLE projects ADD COLUMN IF NOT EXISTS radio_config_json JSONB"))
+        elif conn.dialect.name == "sqlite":
+            cols = {
+                row[1]
+                for row in (await conn.execute(text("PRAGMA table_info(projects)"))).fetchall()
+            }
+            if "cover_s3_key" not in cols:
+                await conn.execute(text("ALTER TABLE projects ADD COLUMN cover_s3_key VARCHAR(512)"))
+            if "cover_preset" not in cols:
+                await conn.execute(text("ALTER TABLE projects ADD COLUMN cover_preset VARCHAR(64)"))
+            if "radio_config_json" not in cols:
+                await conn.execute(text("ALTER TABLE projects ADD COLUMN radio_config_json JSON"))
 
 
 async def check_db_health(engine: AsyncEngine) -> dict[str, Any]:

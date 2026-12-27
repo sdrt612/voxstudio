@@ -1,12 +1,65 @@
 "use client";
 
-import type { ScriptIR, TimelineJSON } from "@voxstudio/contracts";
+import type { Project, ScriptIR, TimelineJSON } from "@voxstudio/contracts";
 import { create } from "zustand";
+
+export const ACTIVE_SELECTION_STORAGE_KEY = "voxstudio.active.selection";
+
+export interface StoredActiveSelection {
+  projectId: string | null;
+  episodeId: string | null;
+}
+
+export function readStoredActiveSelection(): StoredActiveSelection {
+  if (typeof window === "undefined") return { projectId: null, episodeId: null };
+  try {
+    const raw = window.localStorage.getItem(ACTIVE_SELECTION_STORAGE_KEY);
+    if (!raw) return { projectId: null, episodeId: null };
+    const parsed = JSON.parse(raw) as Partial<StoredActiveSelection>;
+    return {
+      projectId: typeof parsed.projectId === "string" && parsed.projectId ? parsed.projectId : null,
+      episodeId: typeof parsed.episodeId === "string" && parsed.episodeId ? parsed.episodeId : null,
+    };
+  } catch {
+    return { projectId: null, episodeId: null };
+  }
+}
+
+export function resolveActiveProjectAndEpisode(
+  projects: Project[],
+  urlProjectId?: string | null,
+  urlEpisodeId?: string | null,
+  storedProjectId?: string | null,
+  storedEpisodeId?: string | null,
+): { projectId: string; episodeId: string; project: Project | null } {
+  if (projects.length === 0) {
+    return { projectId: "", episodeId: "", project: null };
+  }
+  const urlProj = urlProjectId ? projects.find((p) => p.project_id === urlProjectId) : undefined;
+  const storedProj = storedProjectId
+    ? projects.find((p) => p.project_id === storedProjectId)
+    : undefined;
+  const chosenProj = urlProj ?? storedProj ?? projects[0]!;
+  const eps = chosenProj.episodes ?? [];
+  if (eps.length === 0) {
+    return { projectId: chosenProj.project_id, episodeId: "", project: chosenProj };
+  }
+  const allowUrlEp = Boolean(urlEpisodeId && (!urlProjectId || urlProj));
+  const urlEp = allowUrlEp ? eps.find((e) => e.episode_id === urlEpisodeId) : undefined;
+  const storedEp = storedEpisodeId ? eps.find((e) => e.episode_id === storedEpisodeId) : undefined;
+  const chosenEp = urlEp ?? (urlProj && !urlEpisodeId ? eps[0]! : storedEp ?? eps[0]!);
+  return {
+    projectId: chosenProj.project_id,
+    episodeId: chosenEp.episode_id,
+    project: chosenProj,
+  };
+}
 
 interface VoxStudioState {
   activeProjectId: string | null;
   activeEpisodeId: string | null;
   setActiveSelection: (projectId: string | null, episodeId: string | null) => void;
+  hydrateActiveSelection: () => void;
 
   // Global Opus preview audition player
   playingAssetId: string | null;
@@ -31,8 +84,11 @@ interface VoxStudioState {
   timelinePast: TimelineJSON[];
   timelineFuture: TimelineJSON[];
   selectedClipId: string | null;
+  selectedClipIds: string[];
   selectedTrackId: string | null;
   setSelectedClip: (trackId: string | null, clipId: string | null) => void;
+  setSelectedClips: (trackId: string | null, clipIds: string[]) => void;
+  toggleClipSelection: (trackId: string, clipId: string) => void;
   resetTimelineHistory: (timeline: TimelineJSON | null) => void;
   setTimeline: (timeline: TimelineJSON, pushHistory?: boolean) => void;
   pushTimelineHistory: (beforeSnapshot: TimelineJSON) => void;
@@ -45,8 +101,26 @@ const MAX_HISTORY = 30;
 export const useVoxStore = create<VoxStudioState>((set) => ({
   activeProjectId: null,
   activeEpisodeId: null,
-  setActiveSelection: (projectId, episodeId) =>
-    set({ activeProjectId: projectId, activeEpisodeId: episodeId }),
+  setActiveSelection: (projectId, episodeId) => {
+    if (typeof window !== "undefined") {
+      try {
+        window.localStorage.setItem(
+          ACTIVE_SELECTION_STORAGE_KEY,
+          JSON.stringify({ projectId, episodeId }),
+        );
+      } catch {
+        // Ignore storage write errors in restricted contexts
+      }
+    }
+    set({ activeProjectId: projectId, activeEpisodeId: episodeId });
+  },
+  hydrateActiveSelection: () => {
+    const stored = readStoredActiveSelection();
+    set((state) => ({
+      activeProjectId: state.activeProjectId ?? stored.projectId,
+      activeEpisodeId: state.activeEpisodeId ?? stored.episodeId,
+    }));
+  },
 
   playingAssetId: null,
   playingTitle: null,
@@ -103,15 +177,39 @@ export const useVoxStore = create<VoxStudioState>((set) => ({
   timelinePast: [],
   timelineFuture: [],
   selectedClipId: null,
+  selectedClipIds: [],
   selectedTrackId: null,
   setSelectedClip: (trackId, clipId) =>
-    set({ selectedTrackId: trackId, selectedClipId: clipId }),
+    set({
+      selectedTrackId: trackId,
+      selectedClipId: clipId,
+      selectedClipIds: clipId ? [clipId] : [],
+    }),
+  setSelectedClips: (trackId, clipIds) =>
+    set({
+      selectedTrackId: trackId,
+      selectedClipId: clipIds[0] ?? null,
+      selectedClipIds: Array.from(new Set(clipIds)),
+    }),
+  toggleClipSelection: (trackId, clipId) =>
+    set((state) => {
+      const exists = state.selectedClipIds.includes(clipId);
+      const next = exists
+        ? state.selectedClipIds.filter((id) => id !== clipId)
+        : [...state.selectedClipIds, clipId];
+      return {
+        selectedTrackId: exists ? state.selectedTrackId : trackId,
+        selectedClipIds: next,
+        selectedClipId: next[0] ?? null,
+      };
+    }),
   resetTimelineHistory: (timeline) =>
     set({
       timelinePresent: timeline,
       timelinePast: [],
       timelineFuture: [],
       selectedClipId: null,
+      selectedClipIds: [],
       selectedTrackId: null,
     }),
   setTimeline: (timeline, pushHistory = true) =>

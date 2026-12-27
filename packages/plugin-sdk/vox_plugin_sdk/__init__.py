@@ -16,6 +16,16 @@ from .http_adapter import (
     HttpPluginClient,
     HttpTTSPlugin,
 )
+from .minimax import (
+    MINIMAX_CN_API_BASE,
+    MINIMAX_LLM_DEFAULT_ENDPOINT,
+    MINIMAX_LLM_DEFAULT_MODEL,
+    MINIMAX_TTS_DEFAULT_ENDPOINT,
+    MINIMAX_TTS_DEFAULT_MODEL,
+    MINIMAX_TTS_DEFAULT_VOICE,
+    MiniMaxLLMPlugin,
+    MiniMaxTTSPlugin,
+)
 from .mocks import (
     MockASRQAPlugin,
     MockAudioFXPlugin,
@@ -42,6 +52,14 @@ __all__ = [
     "HttpLLMPlugin",
     "HttpMediaSearchPlugin",
     "HttpAudioFXPlugin",
+    "MiniMaxLLMPlugin",
+    "MiniMaxTTSPlugin",
+    "MINIMAX_CN_API_BASE",
+    "MINIMAX_LLM_DEFAULT_ENDPOINT",
+    "MINIMAX_TTS_DEFAULT_ENDPOINT",
+    "MINIMAX_LLM_DEFAULT_MODEL",
+    "MINIMAX_TTS_DEFAULT_MODEL",
+    "MINIMAX_TTS_DEFAULT_VOICE",
     "MockTTSPlugin",
     "MockAudioProcessPlugin",
     "MockASRQAPlugin",

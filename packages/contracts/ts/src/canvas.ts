@@ -16,6 +16,9 @@ export interface CanvasNode {
   type: CanvasNodeType;
   position: XYPosition;
   data: Record<string, unknown>;
+  parent_id?: string | null;
+  generated_by?: "ai_agent" | "human";
+  locked?: boolean;
 }
 
 export interface CanvasEdge {

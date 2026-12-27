@@ -13,6 +13,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from vox_contracts import ReviewAnnotation, ReviewStage, ReviewStatus, TimelineJSON
 
 from ..core.database import yield_session
+from ..core.security import (
+    AuthenticatedUser,
+    ensure_stage_advance_permission,
+    get_optional_user,
+    record_audit_log,
+)
 from ..models.tables import EpisodeRow, PluginUsageLogRow, ReviewAnnotationRow
 
 router = APIRouter(prefix="/api/v1/review", tags=["review"])
@@ -118,6 +124,7 @@ async def create_annotation(
     episode_id: str,
     payload: AnnotationCreateRequest,
     session: AsyncSession = Depends(get_db_session),
+    user: AuthenticatedUser | None = Depends(get_optional_user),
 ) -> ReviewAnnotation:
     ep = await session.get(EpisodeRow, episode_id)
     if ep is None:
@@ -135,8 +142,8 @@ async def create_annotation(
     row = ReviewAnnotationRow(
         annotation_id=f"ann-{uuid.uuid4().hex[:10]}",
         episode_id=episode_id,
-        reviewer_id=payload.reviewer_id,
-        reviewer_name=payload.reviewer_name,
+        reviewer_id=user.user_id if user else payload.reviewer_id,
+        reviewer_name=user.display_name if user else payload.reviewer_name,
         stage=payload.stage.value,
         timestamp_ms=payload.timestamp_ms,
         linked_line_id=line_id,
@@ -147,6 +154,14 @@ async def create_annotation(
         resolved_at=None,
     )
     session.add(row)
+    record_audit_log(
+        session,
+        user=user,
+        action="review.annotation.create",
+        resource_type="episode",
+        resource_id=episode_id,
+        detail={"annotation_id": row.annotation_id, "stage": row.stage},
+    )
     await session.commit()
     await session.refresh(row)
     return _row_to_dto(row)
@@ -206,6 +221,7 @@ async def advance_review_stage(
     episode_id: str,
     payload: AdvanceStageRequest,
     session: AsyncSession = Depends(get_db_session),
+    user: AuthenticatedUser | None = Depends(get_optional_user),
 ) -> dict[str, Any]:
     ep = await session.get(EpisodeRow, episode_id)
     if ep is None:
@@ -217,6 +233,8 @@ async def advance_review_stage(
         next_stage = payload.target_stage
     else:
         next_stage = _STAGE_ORDER[min(len(_STAGE_ORDER) - 1, cur_idx + 1)]
+
+    ensure_stage_advance_permission(user, next_stage.value)
 
     next_idx = _STAGE_ORDER.index(next_stage)
     is_forward = next_idx > cur_idx
@@ -238,6 +256,14 @@ async def advance_review_stage(
     ep.review_stage = next_stage.value
     ep.updated_at = _utc_now()
     session.add(ep)
+    record_audit_log(
+        session,
+        user=user,
+        action="review.stage.advance",
+        resource_type="episode",
+        resource_id=episode_id,
+        detail={"from": cur_stage.value, "to": ep.review_stage},
+    )
     await session.commit()
     await session.refresh(ep)
     return {

@@ -1,12 +1,19 @@
 from __future__ import annotations
 
 import json
+import re
+import time
 import uuid
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
+from urllib.parse import quote
+
+import httpx
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile, status
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -23,12 +30,16 @@ from vox_contracts import (
 from vox_media_worker import ingest_audio_asset
 
 from ..core.database import yield_session
-from ..models.tables import MediaAssetRow
+from ..core.security import decrypt_secret, validate_external_url
+from ..models.tables import MediaAssetRow, PluginConfigRow, PluginUsageLogRow
 from ..plugins.pipeline import media_row_to_dto, persist_media_asset_row, pull_audio_bytes
 from ..plugins.registry import PluginNotFoundError, PluginRegistryService
+from ..services.embeddings import persist_asset_embedding, search_media_semantic
 from ..services.storage import StorageBackend
 
 router = APIRouter(prefix="/api/v1/media", tags=["media"])
+
+_RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
 
 
 async def get_db_session(request: Request) -> AsyncIterator[AsyncSession]:
@@ -90,6 +101,29 @@ def _matches_query(row: MediaAssetRow, q: str) -> bool:
     return False
 
 
+def _parse_http_range(range_header: str, total_size: int) -> tuple[int, int] | None:
+    if total_size <= 0:
+        return None
+    m = _RANGE_RE.match(range_header.strip())
+    if not m:
+        return None
+    start_s, end_s = m.group(1), m.group(2)
+    if not start_s and not end_s:
+        return None
+    if not start_s:
+        suffix = int(end_s)
+        if suffix <= 0:
+            return None
+        start = max(0, total_size - suffix)
+        end = total_size - 1
+        return start, end
+    start = int(start_s)
+    end = int(end_s) if end_s else total_size - 1
+    if start >= total_size or start > end:
+        return None
+    return start, min(end, total_size - 1)
+
+
 @router.get("", response_model=list[MediaAsset])
 async def list_media_assets(
     kind: AssetKind | None = Query(default=None),
@@ -118,16 +152,17 @@ async def search_media_unified(
 ) -> dict[str, Any]:
     local_assets: list[dict[str, Any]] = []
     if payload.include_local:
-        stmt = select(MediaAssetRow)
-        if payload.kinds:
-            stmt = stmt.where(MediaAssetRow.kind.in_([k.value for k in payload.kinds]))
-        if payload.project_id is not None:
-            stmt = stmt.where(MediaAssetRow.project_id == payload.project_id)
-        stmt = stmt.order_by(MediaAssetRow.created_at.desc())
-        rows = (await session.execute(stmt)).scalars().all()
-        if payload.query.strip():
-            rows = [r for r in rows if _matches_query(r, payload.query)]
-        local_assets = [media_row_to_dto(r).model_dump(mode="json") for r in rows[: payload.limit]]
+        scored = await search_media_semantic(
+            session,
+            payload.query,
+            kinds=[k.value for k in payload.kinds] if payload.kinds else None,
+            project_id=payload.project_id,
+            limit=payload.limit,
+        )
+        local_assets = [
+            {**media_row_to_dto(r).model_dump(mode="json"), "similarity_score": score}
+            for r, score in scored
+        ]
 
     plugin_hits: list[dict[str, Any]] = []
     selected_plugin_id: str | None = None
@@ -161,11 +196,18 @@ async def search_media_unified(
 @router.post("/ingest", response_model=MediaAsset, status_code=status.HTTP_201_CREATED)
 async def ingest_media(
     payload: MediaIngestRequest,
+    request: Request,
     session: AsyncSession = Depends(get_db_session),
     storage: StorageBackend = Depends(get_storage),
 ) -> MediaAsset:
     try:
-        raw = await pull_audio_bytes(audio_url=payload.audio_url, audio_b64=payload.audio_b64)
+        cfg = request.app.state.settings
+        raw = await pull_audio_bytes(
+            audio_url=payload.audio_url,
+            audio_b64=payload.audio_b64,
+            allow_private_urls=cfg.allow_private_plugin_urls,
+            allowed_hosts=cfg.ssrf_allowlist(),
+        )
         asset_id = f"asset-{uuid.uuid4().hex[:12]}"
         asset = await ingest_audio_asset(
             raw,
@@ -250,22 +292,169 @@ async def ingest_video_upload(
     return asset
 
 
+class GenerateMusicMediaRequest(BaseModel):
+    prompt: str = Field(min_length=1, max_length=4000)
+    duration_s: int = Field(default=60, ge=30, le=360)
+    name: str | None = None
+    project_id: str | None = None
+    episode_id: str | None = None
+    plugin_id: str = "jimeng-seed-music"
+    credit_ceiling: int | None = Field(default=None, ge=1)
+
+
+@router.post("/generate-music", response_model=MediaAsset, status_code=status.HTTP_201_CREATED)
+async def generate_music_media(
+    payload: GenerateMusicMediaRequest,
+    request: Request,
+    session: AsyncSession = Depends(get_db_session),
+    storage: StorageBackend = Depends(get_storage),
+    registry: PluginRegistryService = Depends(get_registry),
+) -> MediaAsset:
+    """Invoke SeedMusic 1.0 Preview via Jimeng CLI bridge and ingest dual-stream BGM into RustFS."""
+    await registry.seed_builtin_presets(session)
+    plugin_row = await session.get(PluginConfigRow, payload.plugin_id)
+    if plugin_row is None or not plugin_row.endpoint_url:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Music generation plugin '{payload.plugin_id}' not configured",
+        )
+    if not plugin_row.enabled:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Music generation plugin '{payload.plugin_id}' is disabled; enable it in /plugins first",
+        )
+
+    cfg = request.app.state.settings
+    try:
+        endpoint = validate_external_url(
+            plugin_row.endpoint_url,
+            allow_private=cfg.allow_private_plugin_urls,
+            allowed_hosts=cfg.ssrf_allowlist(),
+        ).rstrip("/")
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    headers: dict[str, str] = {"Content-Type": "application/json"}
+    if plugin_row.api_key:
+        token = decrypt_secret(plugin_row.api_key, cfg.plugin_secret_key)
+        if token:
+            headers[plugin_row.auth_header or "Authorization"] = (
+                f"Bearer {token}"
+                if (plugin_row.auth_header or "Authorization").lower() == "authorization"
+                and not token.lower().startswith("bearer ")
+                else token
+            )
+
+    extra = dict(plugin_row.extra_config_json or {})
+    ceiling = payload.credit_ceiling or int(extra.get("max_credits_music") or 100)
+    t0 = time.monotonic()
+    try:
+        async with httpx.AsyncClient(timeout=max(60.0, float(plugin_row.timeout_s or 360.0))) as client:
+            resp = await client.post(
+                f"{endpoint}/generate-music",
+                json={
+                    "prompt": payload.prompt.strip(),
+                    "duration_s": max(30, min(360, int(payload.duration_s))),
+                    "title": payload.name or f"SeedMusic {payload.duration_s}s",
+                    "credit_ceiling": ceiling,
+                },
+                headers=headers,
+            )
+            if resp.status_code >= 400:
+                raise HTTPException(status_code=resp.status_code, detail=resp.text[:500])
+            data = resp.json()
+    except HTTPException:
+        raise
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+
+    raw = await pull_audio_bytes(
+        audio_url=data.get("audio_url"),
+        audio_b64=data.get("audio_b64"),
+        allow_private_urls=cfg.allow_private_plugin_urls,
+        allowed_hosts=cfg.ssrf_allowlist(),
+    )
+    asset_id = f"asset-{uuid.uuid4().hex[:12]}"
+    asset = await ingest_audio_asset(
+        raw,
+        storage,
+        asset_id=asset_id,
+        name=payload.name or f"SeedMusic_{payload.duration_s}s_{asset_id[-4:]}",
+        kind=AssetKind.BGM,
+        project_id=payload.project_id,
+        input_ext=".wav",
+        copyright=CopyrightMetadata(
+            source=payload.plugin_id,
+            license_type="ai_generated",
+            attribution="Jimeng SeedMusic 1.0 Preview",
+            commercial_allowed=True,
+            tags=["seed_music_1.0", "bgm"],
+        ),
+    )
+    await persist_media_asset_row(session, asset)
+
+    session.add(
+        PluginUsageLogRow(
+            plugin_id=payload.plugin_id,
+            capability=PluginCapability.MEDIA_SEARCH.value,
+            project_id=payload.project_id,
+            duration_ms=int((time.monotonic() - t0) * 1000),
+            audio_duration_ms=int(asset.duration_ms or 0),
+            estimated_cost_usd=0.0,
+            status="succeeded",
+            created_at=datetime.now(UTC),
+        )
+    )
+    await session.commit()
+    return asset
+
+
 @router.get("/{asset_id}/stream/video")
 async def stream_media_video(
     asset_id: str,
+    request: Request,
     session: AsyncSession = Depends(get_db_session),
     storage: StorageBackend = Depends(get_storage),
 ) -> Response:
+    """Stream reference video using true HTTP 206 Partial Content Range requests."""
     row = await session.get(MediaAssetRow, asset_id)
     if row is None or row.kind != AssetKind.VIDEO.value:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Video '{asset_id}' not found")
-    data = await storage.download_bytes(row.master_s3_key)
+
+    meta = await storage.head_object(row.master_s3_key)
+    total_size = int(meta["size"])
     media_type = "video/webm" if row.master_s3_key.lower().endswith(".webm") else "video/mp4"
-    return Response(
-        content=data,
+    range_header = request.headers.get("range") or request.headers.get("Range")
+
+    if range_header:
+        parsed = _parse_http_range(range_header, total_size)
+        if parsed is None:
+            return Response(
+                status_code=status.HTTP_416_RANGE_NOT_SATISFIABLE,
+                headers={"Content-Range": f"bytes */{total_size}", "Accept-Ranges": "bytes"},
+            )
+        start, end = parsed
+        length = end - start + 1
+        return StreamingResponse(
+            storage.stream_byte_range(row.master_s3_key, start, end),
+            status_code=status.HTTP_206_PARTIAL_CONTENT,
+            media_type=media_type,
+            headers={
+                "Accept-Ranges": "bytes",
+                "Content-Range": f"bytes {start}-{end}/{total_size}",
+                "Content-Length": str(length),
+                "Cache-Control": "public, max-age=3600",
+            },
+        )
+
+    end_all = max(0, total_size - 1)
+    return StreamingResponse(
+        storage.stream_byte_range(row.master_s3_key, 0, end_all),
+        status_code=status.HTTP_200_OK,
         media_type=media_type,
         headers={
             "Accept-Ranges": "bytes",
+            "Content-Length": str(total_size),
             "Cache-Control": "public, max-age=3600",
         },
     )
@@ -303,6 +492,8 @@ async def update_media_asset(
             payload.copyright.model_dump(mode="json") if payload.copyright is not None else None
         )
     session.add(row)
+    await session.flush()
+    await persist_asset_embedding(session, row)
     await session.commit()
     await session.refresh(row)
     return media_row_to_dto(row)
@@ -363,6 +554,64 @@ async def get_media_peaks(
     return PeaksData.model_validate(json.loads(raw.decode("utf-8")))
 
 
+@router.get("/{asset_id}/download")
+async def download_media_asset(
+    asset_id: str,
+    format: Literal["wav", "opus"] = Query(default="wav"),
+    session: AsyncSession = Depends(get_db_session),
+    storage: StorageBackend = Depends(get_storage),
+) -> Response:
+    """Stream lossless master.wav or lightweight preview.opus as a downloadable attachment."""
+    row = await session.get(MediaAssetRow, asset_id)
+    if row is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Asset '{asset_id}' not found")
+
+    if format == "wav":
+        key = row.master_s3_key
+        ext = ".wav"
+        media_type = "audio/wav"
+    else:
+        key = row.preview_s3_key
+        ext = ".opus"
+        media_type = "audio/ogg"
+
+    if not key:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Requested format '{format}' not available for asset '{asset_id}'",
+        )
+
+    raw_stem = re.sub(r'[\\/:*?"<>|\r\n]+', "_", (row.name or asset_id)).strip() or asset_id
+    if raw_stem.lower().endswith(ext):
+        raw_stem = raw_stem[: -len(ext)]
+    utf8_filename = f"{raw_stem}{ext}"
+    ascii_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_stem).strip("._") or asset_id
+    ascii_filename = f"{ascii_stem}{ext}"
+    disposition = (
+        f'attachment; filename="{ascii_filename}"; '
+        f"filename*=UTF-8''{quote(utf8_filename, safe='')}"
+    )
+
+    meta = await storage.head_object(key)
+    total_size = int(meta.get("size", 0))
+    headers = {
+        "Content-Disposition": disposition,
+        "Content-Length": str(total_size),
+        "Cache-Control": "private, max-age=300",
+    }
+    if total_size == 0:
+        data = await storage.download_bytes(key)
+        headers["Content-Length"] = str(len(data))
+        return Response(content=data, media_type=media_type, headers=headers)
+
+    return StreamingResponse(
+        storage.stream_byte_range(key, 0, total_size - 1),
+        status_code=status.HTTP_200_OK,
+        media_type=media_type,
+        headers=headers,
+    )
+
+
 @router.get("/{asset_id}/urls")
 async def get_media_urls(
     asset_id: str,
@@ -382,6 +631,10 @@ async def get_media_urls(
             else None
         ),
         "preview_stream_path": f"/api/v1/media/{asset_id}/stream/preview" if row.preview_s3_key else None,
+        "wav_download_path": f"/api/v1/media/{asset_id}/download?format=wav",
+        "opus_download_path": (
+            f"/api/v1/media/{asset_id}/download?format=opus" if row.preview_s3_key else None
+        ),
         "peaks_url": (
             await storage.generate_presigned_url(row.peaks_s3_key, expires_in_s=expires_in_s)
             if row.peaks_s3_key

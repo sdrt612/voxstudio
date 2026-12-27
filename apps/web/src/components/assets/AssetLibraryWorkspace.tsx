@@ -3,6 +3,7 @@
 import type { AssetKind, MediaAsset, MediaSearchHit } from "@voxstudio/contracts";
 import {
   Download,
+  FileAudio,
   Music,
   Search,
   ShieldCheck,
@@ -13,7 +14,7 @@ import {
 import { useCallback, useEffect, useState } from "react";
 
 import { MiniWaveformPlayer } from "@/components/audio/MiniWaveformPlayer";
-import { api } from "@/lib/api";
+import { api, mediaDownloadUrl } from "@/lib/api";
 
 const KIND_LABELS: Partial<Record<AssetKind, string>> = {
   voice_master: "声音母带",
@@ -25,7 +26,7 @@ const KIND_LABELS: Partial<Record<AssetKind, string>> = {
 };
 
 export function AssetLibraryWorkspace() {
-  const [tab, setTab] = useState<"voices" | "music">("voices");
+  const [tab, setTab] = useState<"voices" | "music" | "masters">("voices");
   const [assets, setAssets] = useState<MediaAsset[]>([]);
   const [searchQuery, setSearchQuery] = useState("");
   const [musicKind, setMusicKind] = useState<AssetKind | "all">("all");
@@ -38,7 +39,7 @@ export function AssetLibraryWorkspace() {
   const [rightsEditing, setRightsEditing] = useState<MediaAsset | null>(null);
   const [licensor, setLicensor] = useState("");
   const [validUntil, setValidUntil] = useState("");
-  const [allowedPrograms, setAllowedPrograms] = useState("audiobook,radio_drama");
+  const [allowedPrograms, setAllowedPrograms] = useState("audiobook,radio_drama,radio_program");
   const [rightsNotes, setRightsNotes] = useState("");
 
   const flash = (msg: string) => {
@@ -53,6 +54,15 @@ export function AssetLibraryWorkspace() {
       setAssets([...list, ...takes]);
     } catch (err) {
       setError(err instanceof Error ? err.message : "加载声音资产失败");
+    }
+  }, []);
+
+  const reloadMasters = useCallback(async () => {
+    try {
+      const list = await api.listMedia({ kind: "export_master" });
+      setAssets(list);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "加载混音成片失败");
     }
   }, []);
 
@@ -77,10 +87,12 @@ export function AssetLibraryWorkspace() {
     setError(null);
     if (tab === "voices") {
       void reloadVoices();
+    } else if (tab === "masters") {
+      void reloadMasters();
     } else {
       void runMusicSearch();
     }
-  }, [tab, reloadVoices, runMusicSearch]);
+  }, [tab, reloadVoices, reloadMasters, runMusicSearch]);
 
   const handleUpload = async (e: React.ChangeEvent<HTMLInputElement>, targetKind: AssetKind) => {
     const file = e.target.files?.[0];
@@ -198,6 +210,7 @@ export function AssetLibraryWorkspace() {
       await api.deleteMedia(assetId);
       flash("已删除媒资");
       if (tab === "voices") await reloadVoices();
+      else if (tab === "masters") await reloadMasters();
       else await runMusicSearch();
     } catch (err) {
       setError(err instanceof Error ? err.message : "删除失败");
@@ -252,6 +265,18 @@ export function AssetLibraryWorkspace() {
           <Music className="h-4 w-4" />
           曲库 / 音效 / 环境底噪
         </button>
+        <button
+          type="button"
+          onClick={() => setTab("masters")}
+          className={`inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-sm font-medium ${
+            tab === "masters"
+              ? "bg-studio-accent text-slate-950"
+              : "bg-studio-panel text-slate-300 hover:bg-studio-surface"
+          }`}
+        >
+          <FileAudio className="h-4 w-4" />
+          混音成片
+        </button>
       </div>
 
       {tab === "voices" ? (
@@ -293,13 +318,23 @@ export function AssetLibraryWorkspace() {
                       {asset.lufs !== null && <span>{asset.lufs.toFixed(1)} LUFS</span>}
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => void handleDelete(asset.media_asset_id)}
-                    className="rounded p-1 text-slate-500 hover:bg-rose-500/20 hover:text-rose-300"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
+                  <div className="flex items-center gap-1">
+                    <a
+                      href={mediaDownloadUrl(asset.media_asset_id, "wav")}
+                      download
+                      title="下载 WAV 母带"
+                      className="rounded p-1 text-slate-400 hover:bg-emerald-500/20 hover:text-emerald-300"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                    </a>
+                    <button
+                      type="button"
+                      onClick={() => void handleDelete(asset.media_asset_id)}
+                      className="rounded p-1 text-slate-500 hover:bg-rose-500/20 hover:text-rose-300"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
                 </div>
 
                 <MiniWaveformPlayer
@@ -331,6 +366,84 @@ export function AssetLibraryWorkspace() {
               </div>
             ))}
           </div>
+        </div>
+      ) : tab === "masters" ? (
+        <div className="space-y-4">
+          <div className="studio-card flex flex-wrap items-center justify-between gap-3 p-4 text-xs text-slate-400">
+            <span>共 {assets.length} 份已渲染广播级混音成片（48kHz / 24-bit 立体声母带 + Opus 预览流）。</span>
+            <button
+              type="button"
+              onClick={() => void reloadMasters()}
+              className="studio-btn-secondary py-1.5 text-xs"
+            >
+              刷新成片列表
+            </button>
+          </div>
+          {assets.length === 0 ? (
+            <div className="studio-card p-8 text-center text-sm text-slate-400">
+              暂无已渲染的混音成片，请先在「多轨时间轴」点击右上角「渲染成片」。
+            </div>
+          ) : (
+            <div className="grid gap-4 md:grid-cols-2">
+              {assets.map((asset) => (
+                <div key={asset.media_asset_id} className="studio-card space-y-3 p-4">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="truncate font-medium text-white">{asset.name}</div>
+                      <div className="mt-1 flex flex-wrap gap-1.5 text-[11px] text-slate-400">
+                        <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-emerald-300">
+                          {KIND_LABELS[asset.kind] ?? asset.kind}
+                        </span>
+                        <span>{asset.sample_rate}Hz/{asset.bit_depth}bit</span>
+                        {asset.lufs !== null && <span>{asset.lufs.toFixed(1)} LUFS</span>}
+                        {asset.true_peak_dbtp !== null && (
+                          <span>{asset.true_peak_dbtp.toFixed(1)} dBTP</span>
+                        )}
+                      </div>
+                      <div className="mt-1 font-mono text-[10px] text-slate-500">
+                        {asset.media_asset_id} · {new Date(asset.created_at).toLocaleString("zh-CN")}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void handleDelete(asset.media_asset_id)}
+                      className="rounded p-1 text-slate-500 hover:bg-rose-500/20 hover:text-rose-300"
+                      title="删除成片"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+
+                  <MiniWaveformPlayer
+                    assetId={asset.media_asset_id}
+                    title={asset.name}
+                    durationMs={asset.duration_ms}
+                  />
+
+                  <div className="flex flex-wrap items-center gap-2 border-t border-studio-border/60 pt-2.5">
+                    <a
+                      href={mediaDownloadUrl(asset.media_asset_id, "wav")}
+                      download
+                      className="studio-btn-primary inline-flex items-center gap-1.5 px-3 py-1.5 text-xs"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      下载 WAV 母带
+                    </a>
+                    {asset.preview_s3_key && (
+                      <a
+                        href={mediaDownloadUrl(asset.media_asset_id, "opus")}
+                        download
+                        className="studio-btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 text-xs"
+                      >
+                        <Download className="h-3.5 w-3.5" />
+                        Opus
+                      </a>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       ) : (
         <div className="space-y-5">
@@ -380,11 +493,21 @@ export function AssetLibraryWorkspace() {
             <div className="grid gap-3 md:grid-cols-2">
               {assets.map((asset) => (
                 <div key={asset.media_asset_id} className="studio-card space-y-2.5 p-4">
-                  <div className="flex items-center justify-between">
-                    <span className="font-medium text-white">{asset.name}</span>
-                    <span className="rounded bg-studio-surface px-2 py-0.5 text-[11px] text-studio-amber">
-                      {KIND_LABELS[asset.kind] ?? asset.kind}
-                    </span>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="truncate font-medium text-white">{asset.name}</span>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <span className="rounded bg-studio-surface px-2 py-0.5 text-[11px] text-studio-amber">
+                        {KIND_LABELS[asset.kind] ?? asset.kind}
+                      </span>
+                      <a
+                        href={mediaDownloadUrl(asset.media_asset_id, "wav")}
+                        download
+                        title="下载 WAV"
+                        className="rounded p-1 text-slate-400 hover:bg-emerald-500/20 hover:text-emerald-300"
+                      >
+                        <Download className="h-3.5 w-3.5" />
+                      </a>
+                    </div>
                   </div>
                   <MiniWaveformPlayer
                     assetId={asset.media_asset_id}

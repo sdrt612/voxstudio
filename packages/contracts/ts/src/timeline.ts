@@ -2,6 +2,8 @@ import type { EffectTier, LoudnessPreset, TrackType } from "./common";
 
 export type ParameterValue = number | string | boolean;
 
+export type FadeCurve = "linear" | "s_curve" | "exponential";
+
 export interface EffectParameterSpec {
   name: string;
   label: string;
@@ -28,6 +30,11 @@ export interface VolumeEnvelopePoint {
   gain_db: number;
 }
 
+export interface PanEnvelopePoint {
+  offset_ms: number;
+  pan: number;
+}
+
 export interface AutoDuckingConfig {
   enabled: boolean;
   trigger_track_ids: string[];
@@ -40,15 +47,24 @@ export interface AutoDuckingConfig {
 export interface AudioClip {
   clip_id: string;
   media_asset_id: string;
+  display_label?: string | null;
   linked_line_id: string | null;
   start_ms: number;
   duration_ms: number;
   source_offset_ms: number;
   gain_db: number;
+  pan?: number;
+  playback_rate?: number;
   fade_in_ms: number;
   fade_out_ms: number;
+  fade_in_curve?: FadeCurve;
+  fade_out_curve?: FadeCurve;
   volume_envelope: VolumeEnvelopePoint[];
+  pan_envelope?: PanEnvelopePoint[];
   effect_chain: EffectChainNode[];
+  anchor_clip_id?: string | null;
+  source_node_id?: string | null;
+  group_id?: string | null;
 }
 
 export interface TimelineTrack {
@@ -58,6 +74,8 @@ export interface TimelineTrack {
   muted: boolean;
   solo: boolean;
   gain_db: number;
+  pan?: number;
+  collapsed?: boolean;
   auto_ducking: AutoDuckingConfig | null;
   clips: AudioClip[];
   effect_chain: EffectChainNode[];

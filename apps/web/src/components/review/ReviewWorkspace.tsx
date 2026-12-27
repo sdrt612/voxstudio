@@ -27,12 +27,18 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   api,
   getVideoStreamUrl,
+  type AsyncJobDTO,
   type BroadcastQAReport,
   type EditingAdviceReport,
   type MeteringResponse,
   type MusicRecommendReport,
 } from "@/lib/api";
 import { webAudioEngine } from "@/lib/audio-engine/WebAudioEngine";
+import {
+  readStoredActiveSelection,
+  resolveActiveProjectAndEpisode,
+  useVoxStore,
+} from "@/lib/store";
 
 const STAGES: Array<{ key: ReviewStage; label: string }> = [
   { key: "draft", label: "草稿" },
@@ -53,11 +59,14 @@ export function ReviewWorkspace() {
   const [metering, setMetering] = useState<MeteringResponse | null>(null);
 
   const [qaReport, setQaReport] = useState<BroadcastQAReport | null>(null);
+  const [qaJob, setQaJob] = useState<AsyncJobDTO | null>(null);
+  const [checkRawMix, setCheckRawMix] = useState(false);
   const [editingReport, setEditingReport] = useState<EditingAdviceReport | null>(null);
   const [musicReport, setMusicReport] = useState<MusicRecommendReport | null>(null);
 
   const [playheadMs, setPlayheadMs] = useState(0);
   const [playing, setPlaying] = useState(false);
+  const [playbackRate, setPlaybackRate] = useState(1.0);
   const [comment, setComment] = useState("");
   const [reviewerName, setReviewerName] = useState("审片员");
   const [busy, setBusy] = useState(false);
@@ -73,12 +82,23 @@ export function ReviewWorkspace() {
   const loadProjects = useCallback(async (focusProj?: string, focusEp?: string) => {
     const list = await api.listProjects();
     setProjects(list);
-    const chosenProj = list.find((p) => p.project_id === focusProj) ?? list[0] ?? null;
-    if (chosenProj) {
-      setProjectId((prev) => focusProj || prev || chosenProj.project_id);
-      const chosenEp =
-        chosenProj.episodes.find((e) => e.episode_id === focusEp) ?? chosenProj.episodes[0] ?? null;
-      if (chosenEp) setEpisodeId((prev) => focusEp || prev || chosenEp.episode_id);
+    const stored = readStoredActiveSelection();
+    const {
+      activeProjectId: memProj,
+      activeEpisodeId: memEp,
+      setActiveSelection,
+    } = useVoxStore.getState();
+    const resolved = resolveActiveProjectAndEpisode(
+      list,
+      focusProj ?? null,
+      focusEp ?? null,
+      memProj ?? stored.projectId,
+      memEp ?? stored.episodeId,
+    );
+    if (resolved.projectId) {
+      setProjectId(resolved.projectId);
+      setEpisodeId(resolved.episodeId);
+      setActiveSelection(resolved.projectId, resolved.episodeId || null);
     }
   }, []);
 
@@ -112,8 +132,22 @@ export function ReviewWorkspace() {
   }, [projectId]);
 
   useEffect(() => {
+    webAudioEngine.stop();
+    webAudioEngine.clearCache();
+    setPlaying(false);
+    setPlayheadMs(0);
     void reloadEpisode();
   }, [reloadEpisode]);
+
+  useEffect(() => {
+    if (videoRef.current) videoRef.current.playbackRate = playbackRate;
+  }, [playbackRate]);
+
+  useEffect(() => {
+    return () => {
+      webAudioEngine.stop();
+    };
+  }, []);
 
   useEffect(() => {
     if (tab === "metering") void reloadMetering();
@@ -137,6 +171,7 @@ export function ReviewWorkspace() {
     }
     setPlaying(true);
     if (videoRef.current) {
+      videoRef.current.playbackRate = playbackRate;
       videoRef.current.currentTime = playheadMs / 1000;
       void videoRef.current.play().catch(() => undefined);
     }
@@ -154,10 +189,38 @@ export function ReviewWorkspace() {
           setPlaying(false);
           videoRef.current?.pause();
         },
+        { playbackRate },
       );
     } catch (err) {
       setPlaying(false);
       setError(err instanceof Error ? err.message : "播放失败");
+    }
+  };
+
+  const handlePlaybackRateChange = (nextRate: number) => {
+    setPlaybackRate(nextRate);
+    if (videoRef.current) videoRef.current.playbackRate = nextRate;
+    if (playing && timeline) {
+      void webAudioEngine
+        .play(
+          timeline,
+          playheadMs,
+          (ms) => {
+            setPlayheadMs(ms);
+            if (videoRef.current && Math.abs(videoRef.current.currentTime - ms / 1000) > 0.1) {
+              videoRef.current.currentTime = ms / 1000;
+            }
+          },
+          () => {
+            setPlaying(false);
+            videoRef.current?.pause();
+          },
+          { playbackRate: nextRate },
+        )
+        .catch((err) => {
+          setPlaying(false);
+          setError(err instanceof Error ? err.message : "倍速播放失败");
+        });
     }
   };
 
@@ -206,9 +269,17 @@ export function ReviewWorkspace() {
     if (!episodeId) return;
     setBusy(true);
     setError(null);
+    setQaJob(null);
     try {
-      setQaReport(await api.runBroadcastQaAgent(episodeId, true));
-      flash("已完成全剧广播质检（ASR + 响度 + 防爆音）");
+      const job = await api.submitBroadcastQaJob(episodeId, true, checkRawMix);
+      setQaJob(job);
+      const done = await api.waitForJob(job.job_id, (updated) => setQaJob(updated));
+      setQaReport(done.result as unknown as BroadcastQAReport);
+      flash(
+        checkRawMix
+          ? "已完成原始混音未拉平响度与 ASR 质检"
+          : "已完成全剧广播质检（优先检测最新成片母带响度）",
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : "质检 Agent 执行失败");
     } finally {
@@ -261,8 +332,10 @@ export function ReviewWorkspace() {
             value={projectId}
             onChange={(e) => {
               const p = projects.find((item) => item.project_id === e.target.value);
+              const nextEpId = p?.episodes[0]?.episode_id ?? "";
               setProjectId(e.target.value);
-              setEpisodeId(p?.episodes[0]?.episode_id ?? "");
+              setEpisodeId(nextEpId);
+              useVoxStore.getState().setActiveSelection(e.target.value, nextEpId || null);
             }}
           >
             {projects.map((p) => (
@@ -274,7 +347,10 @@ export function ReviewWorkspace() {
           <select
             className="studio-input py-1.5 text-xs"
             value={episodeId}
-            onChange={(e) => setEpisodeId(e.target.value)}
+            onChange={(e) => {
+              setEpisodeId(e.target.value);
+              useVoxStore.getState().setActiveSelection(projectId || null, e.target.value || null);
+            }}
           >
             {(currentProject?.episodes ?? []).map((ep) => (
               <option key={ep.episode_id} value={ep.episode_id}>
@@ -381,6 +457,17 @@ export function ReviewWorkspace() {
               <span className="font-mono text-xs text-studio-accent">
                 {(playheadMs / 1000).toFixed(2)}s / {(totalDurationMs / 1000).toFixed(2)}s
               </span>
+              <select
+                aria-label="审听倍速"
+                className="studio-input py-1 font-mono text-xs"
+                value={playbackRate}
+                onChange={(e) => handlePlaybackRateChange(Number(e.target.value))}
+              >
+                <option value={1}>1.0x</option>
+                <option value={1.25}>1.25x</option>
+                <option value={1.5}>1.5x</option>
+                <option value={2}>2.0x</option>
+              </select>
               {timeline?.video_asset_id && (
                 <video
                   ref={videoRef}
@@ -512,14 +599,39 @@ export function ReviewWorkspace() {
       {tab === "agents" && (
         <div className="grid gap-4 lg:grid-cols-2">
           <div className="studio-card space-y-3 p-5">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="flex items-center gap-2 font-semibold text-white">
                 <ShieldCheck className="h-4 w-4 text-studio-emerald" /> 广播质检报告 Agent
               </h2>
-              <button type="button" disabled={busy} onClick={() => void runQa()} className="studio-btn-primary py-1.5 text-xs">
-                运行全剧质检
-              </button>
+              <div className="flex items-center gap-2">
+                <label className="flex cursor-pointer items-center gap-1 text-[11px] text-slate-400">
+                  <input
+                    type="checkbox"
+                    checked={checkRawMix}
+                    onChange={(e) => setCheckRawMix(e.target.checked)}
+                    className="accent-sky-400"
+                  />
+                  测原始未拉平混音
+                </label>
+                <button type="button" disabled={busy} onClick={() => void runQa()} className="studio-btn-primary py-1.5 text-xs">
+                  运行全剧质检
+                </button>
+              </div>
             </div>
+            {qaJob && (
+              <div className="space-y-1 rounded bg-studio-bg p-2 text-[11px]">
+                <div className="flex justify-between text-slate-300">
+                  <span>{qaJob.message}</span>
+                  <span className="font-mono text-studio-accent">{qaJob.progress_pct}%</span>
+                </div>
+                <div className="h-1.5 overflow-hidden rounded-full bg-studio-surface">
+                  <div
+                    className="h-full bg-sky-400 transition-all"
+                    style={{ width: `${qaJob.progress_pct}%` }}
+                  />
+                </div>
+              </div>
+            )}
             {qaReport && (
               <div className="space-y-2 text-xs">
                 <div className="flex items-center justify-between rounded bg-studio-bg p-3">
@@ -530,7 +642,20 @@ export function ReviewWorkspace() {
                 </div>
                 {qaReport.loudness && (
                   <div className="rounded bg-studio-bg p-2.5 text-slate-300">
-                    响度实测：<code>{qaReport.loudness.measured_lufs} LUFS</code>（目标 {qaReport.loudness.target_lufs}）/ 真峰值：<code>{qaReport.loudness.measured_true_peak_dbtp} dBTP</code>
+                    <div>
+                      响度实测：<code>{qaReport.loudness.measured_lufs} LUFS</code>（目标 {qaReport.loudness.target_lufs}）/ 真峰值：<code>{qaReport.loudness.measured_true_peak_dbtp} dBTP</code>
+                      {qaReport.loudness.source && (
+                        <span className="ml-2 rounded bg-studio-surface px-1.5 py-0.5 font-mono text-[10px] text-sky-300">
+                          {qaReport.loudness.source}
+                        </span>
+                      )}
+                    </div>
+                    {qaReport.loudness.raw_mix_lufs != null && (
+                      <div className="mt-1 text-[11px] text-slate-400">
+                        原始未标准化混音：<code>{qaReport.loudness.raw_mix_lufs} LUFS</code> /{" "}
+                        <code>{qaReport.loudness.raw_mix_true_peak_dbtp} dBTP</code>
+                      </div>
+                    )}
                   </div>
                 )}
                 <div className="text-slate-400">
@@ -582,9 +707,31 @@ export function ReviewWorkspace() {
             {musicReport && (
               <div className="grid gap-3 md:grid-cols-2">
                 {musicReport.scenes.map((sc) => (
-                  <div key={sc.scene_id} className="rounded-lg border border-studio-border bg-studio-bg p-3 text-xs">
-                    <div className="font-medium text-white">{sc.scene_title}（关键词：{sc.query}）</div>
-                    <div className="mt-1.5 space-y-1 text-slate-300">
+                  <div key={sc.scene_id} className="space-y-2 rounded-lg border border-studio-border bg-studio-bg p-3 text-xs">
+                    <div className="font-medium text-white">{sc.scene_title}</div>
+                    <div className="text-[11px] text-slate-400">
+                      原始词：<code>{sc.query}</code>
+                      {sc.expanded_query && sc.expanded_query !== sc.query && (
+                        <>
+                          {" "}→ LLM 扩展：<code className="text-sky-300">{sc.expanded_query}</code>
+                        </>
+                      )}
+                    </div>
+                    {sc.local_semantic_hits && sc.local_semantic_hits.length > 0 && (
+                      <div className="space-y-1 border-t border-studio-border/50 pt-1.5">
+                        <div className="text-[10px] font-medium text-emerald-300">本地 pgvector 语义匹配</div>
+                        {sc.local_semantic_hits.map((lh) => (
+                          <div key={lh.media_asset_id} className="flex justify-between text-slate-300">
+                            <span>{lh.name}</span>
+                            <span className="font-mono text-emerald-300">
+                              {lh.similarity_score != null ? `${(lh.similarity_score * 100).toFixed(0)}%` : lh.kind}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    <div className="space-y-1 border-t border-studio-border/50 pt-1.5 text-slate-300">
+                      <div className="text-[10px] font-medium text-studio-accent">插件库检索 ({sc.search_plugin_id})</div>
                       {sc.hits.map((h) => (
                         <div key={h.asset_id} className="flex justify-between">
                           <span>{h.title}</span>
@@ -603,7 +750,7 @@ export function ReviewWorkspace() {
       {/* Tab 3: Metering Dashboard */}
       {tab === "metering" && metering && (
         <div className="space-y-4">
-          <div className="grid gap-3 sm:grid-cols-4">
+          <div className="grid gap-3 sm:grid-cols-5">
             <div className="studio-card p-4">
               <div className="text-xs text-slate-400">总调用次数</div>
               <div className="mt-1 text-2xl font-semibold text-white">{metering.totals.total_calls}</div>
@@ -628,6 +775,12 @@ export function ReviewWorkspace() {
                 {(metering.totals.total_audio_duration_ms / 1000).toFixed(1)} s
               </div>
             </div>
+            <div className="studio-card p-4">
+              <div className="text-xs text-slate-400">估算成本 (USD)</div>
+              <div className="mt-1 text-2xl font-semibold text-sky-300">
+                ${metering.totals.estimated_cost_usd.toFixed(4)}
+              </div>
+            </div>
           </div>
 
           <div className="studio-card overflow-x-auto p-4">
@@ -640,6 +793,7 @@ export function ReviewWorkspace() {
                   <th className="py-2">调用数</th>
                   <th className="py-2">平均延迟</th>
                   <th className="py-2">音频时长</th>
+                  <th className="py-2">估算成本</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-studio-border/50 text-slate-200">
@@ -650,6 +804,7 @@ export function ReviewWorkspace() {
                     <td className="py-2">{row.call_count}</td>
                     <td className="py-2">{row.avg_latency_ms} ms</td>
                     <td className="py-2">{(row.total_audio_duration_ms / 1000).toFixed(1)} s</td>
+                    <td className="py-2 font-mono text-sky-300">${row.estimated_cost_usd.toFixed(4)}</td>
                   </tr>
                 ))}
               </tbody>

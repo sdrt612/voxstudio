@@ -64,8 +64,12 @@ async def test_health_and_plugin_registry_crud_and_secret_redaction(tmp_path: Pa
             listing = await client.get("/api/v1/plugins")
             assert listing.status_code == 200
             plugins = listing.json()
-            assert len(plugins) == 6
-            assert {p["capability"] for p in plugins} == {c.value for c in PluginCapability}
+            mocks = [p for p in plugins if p["provider_type"] == "mock"]
+            presets = [p for p in plugins if p["extra_config"].get("builtin_preset")]
+            assert len(mocks) == 6
+            assert {p["capability"] for p in mocks} == {c.value for c in PluginCapability}
+            assert {p["plugin_id"] for p in presets} == {"minimax-llm", "minimax-tts"}
+            assert all(p["enabled"] is False and p["has_api_key"] is False for p in presets)
 
             created = await client.post(
                 "/api/v1/plugins",

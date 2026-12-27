@@ -231,7 +231,8 @@ async def test_builtin_agents_editing_qa_and_music(tmp_path: Path) -> None:
             assert len(music["scenes"][0]["hits"]) >= 1
 
 
-async def test_external_reference_adapters_contract_compliance() -> None:
+async def test_external_reference_adapters_contract_compliance(monkeypatch) -> None:
+    monkeypatch.setenv("DRY_RUN", "true")
     seed_app = _load_adapter_app("adapters/seed-audio-adapter/server.py", "seed_adapter")
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=seed_app), base_url="http://seed"

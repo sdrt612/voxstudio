@@ -4,21 +4,37 @@ import base64
 import uuid
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 
 from pathlib import Path
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from vox_contracts import AssetKind, EffectChainNode, PluginCapability, TimelineJSON
+from vox_contracts import (
+    AssetKind,
+    EffectChainNode,
+    PluginCapability,
+    ReviewAnnotation,
+    ScriptIR,
+    TimelineJSON,
+)
 from vox_media_worker import ingest_audio_asset, render_timeline
 
 from ..core.database import yield_session
-from ..models.tables import MediaAssetRow, RenderJobRow
-from ..plugins.pipeline import persist_media_asset_row, pull_audio_bytes
+from ..core.security import AuthenticatedUser, get_optional_user
+from ..models.tables import EpisodeRow, MediaAssetRow, ProjectRow, RenderJobRow, ReviewAnnotationRow
+from ..plugins.pipeline import media_row_to_dto, persist_media_asset_row, pull_audio_bytes
 from ..plugins.registry import PluginRegistryService
 from ..services.daw_export import export_daw_bundle_zip
+from ..services.delivery_package import (
+    apply_clock_fit_strategy,
+    build_delivery_package_zip,
+    compute_clock_fit_plan,
+)
+from ..services.jobs import AsyncJobService
 from ..services.storage import StorageBackend
 
 router = APIRouter(prefix="/api/v1/render", tags=["render"])
@@ -37,11 +53,17 @@ def get_registry(request: Request) -> PluginRegistryService:
     return request.app.state.plugin_registry
 
 
+def get_job_service(request: Request) -> AsyncJobService:
+    return request.app.state.job_service
+
+
 class RenderTimelineRequest(BaseModel):
     timeline: TimelineJSON
     project_id: str | None = None
     output_name: str = "rendered_master"
     isolate_dsp: bool = False
+    skip_loudness_norm: bool = False
+    async_mode: bool = False
 
 
 class ExportDAWRequest(BaseModel):
@@ -49,6 +71,7 @@ class ExportDAWRequest(BaseModel):
     project_title: str = "VoxStudio Project"
     project_id: str | None = None
     formats: list[str] = Field(default_factory=lambda: ["rpp", "sesx"])
+    async_mode: bool = False
 
 
 async def _collect_asset_keys(session: AsyncSession, timeline: TimelineJSON) -> dict[str, str]:
@@ -71,13 +94,30 @@ async def _collect_asset_keys(session: AsyncSession, timeline: TimelineJSON) -> 
 @router.post("/timeline", status_code=status.HTTP_201_CREATED)
 async def render_timeline_endpoint(
     payload: RenderTimelineRequest,
+    request: Request,
     session: AsyncSession = Depends(get_db_session),
     storage: StorageBackend = Depends(get_storage),
     registry: PluginRegistryService = Depends(get_registry),
-) -> dict[str, Any]:
+    job_service: AsyncJobService = Depends(get_job_service),
+    user: AuthenticatedUser | None = Depends(get_optional_user),
+) -> Any:
     asset_keys = await _collect_asset_keys(session, payload.timeline)
+    if payload.async_mode:
+        job_dto = await job_service.dispatch_render_job(
+            session,
+            timeline=payload.timeline,
+            asset_keys=asset_keys,
+            project_id=payload.project_id,
+            output_name=payload.output_name,
+            isolate_dsp=payload.isolate_dsp,
+            skip_loudness_norm=payload.skip_loudness_norm,
+            created_by=user.user_id if user else None,
+        )
+        return JSONResponse(status_code=status.HTTP_202_ACCEPTED, content=job_dto)
+
     render_id = f"rnd-{uuid.uuid4().hex[:12]}"
     now = datetime.now(UTC)
+    cfg = request.app.state.settings
 
     job = RenderJobRow(
         render_id=render_id,
@@ -111,6 +151,8 @@ async def render_timeline_endpoint(
         return await pull_audio_bytes(
             audio_url=fx_res.get("output_audio_url"),
             audio_b64=fx_res.get("output_audio_b64"),
+            allow_private_urls=cfg.allow_private_plugin_urls,
+            allowed_hosts=cfg.ssrf_allowlist(),
         )
 
     try:
@@ -119,6 +161,7 @@ async def render_timeline_endpoint(
             _asset_loader,
             external_fx_resolver=_external_fx_resolver,
             isolate_dsp=payload.isolate_dsp,
+            skip_loudness_norm=payload.skip_loudness_norm,
         )
         output_asset_id = f"asset-{uuid.uuid4().hex[:12]}"
         media_asset = await ingest_audio_asset(
@@ -142,6 +185,12 @@ async def render_timeline_endpoint(
             "render_id": render_id,
             "media_asset": media_asset.model_dump(mode="json"),
             "report": report.model_dump(mode="json"),
+            "wav_download_path": f"/api/v1/media/{media_asset.media_asset_id}/download?format=wav",
+            "opus_download_path": (
+                f"/api/v1/media/{media_asset.media_asset_id}/download?format=opus"
+                if media_asset.preview_s3_key
+                else None
+            ),
         }
     except Exception as exc:
         job.status = "failed"
@@ -152,13 +201,77 @@ async def render_timeline_endpoint(
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc)) from exc
 
 
+@router.get("/episodes/{episode_id}/renders")
+async def list_episode_renders(
+    episode_id: str,
+    session: AsyncSession = Depends(get_db_session),
+) -> list[dict[str, Any]]:
+    """Return the 20 most recent render records for an episode with direct download paths."""
+    stmt = (
+        select(RenderJobRow)
+        .where(RenderJobRow.episode_id == episode_id)
+        .order_by(RenderJobRow.created_at.desc())
+        .limit(20)
+    )
+    rows = (await session.execute(stmt)).scalars().all()
+    results: list[dict[str, Any]] = []
+    for row in rows:
+        asset_row = (
+            await session.get(MediaAssetRow, row.output_media_asset_id)
+            if row.output_media_asset_id
+            else None
+        )
+        aid = asset_row.media_asset_id if asset_row is not None else None
+        has_preview = bool(asset_row and asset_row.preview_s3_key)
+        results.append(
+            {
+                "render_id": row.render_id,
+                "episode_id": row.episode_id,
+                "project_id": row.project_id,
+                "loudness_preset": row.loudness_preset,
+                "status": row.status,
+                "created_at": row.created_at.isoformat(),
+                "updated_at": row.updated_at.isoformat(),
+                "error_message": row.error_message,
+                "report": row.report_json,
+                "media_asset": (
+                    media_row_to_dto(asset_row).model_dump(mode="json")
+                    if asset_row is not None
+                    else None
+                ),
+                "wav_download_path": f"/api/v1/media/{aid}/download?format=wav" if aid else None,
+                "opus_download_path": (
+                    f"/api/v1/media/{aid}/download?format=opus" if aid and has_preview else None
+                ),
+                "preview_stream_path": (
+                    f"/api/v1/media/{aid}/stream/preview" if aid and has_preview else None
+                ),
+            }
+        )
+    return results
+
+
 @router.post("/export-daw")
 async def export_daw_endpoint(
     payload: ExportDAWRequest,
     session: AsyncSession = Depends(get_db_session),
     storage: StorageBackend = Depends(get_storage),
-) -> dict[str, Any]:
+    job_service: AsyncJobService = Depends(get_job_service),
+    user: AuthenticatedUser | None = Depends(get_optional_user),
+) -> Any:
     asset_keys = await _collect_asset_keys(session, payload.timeline)
+    if payload.async_mode:
+        job_dto = await job_service.dispatch_export_daw_job(
+            session,
+            timeline=payload.timeline,
+            asset_keys=asset_keys,
+            project_title=payload.project_title,
+            project_id=payload.project_id,
+            formats=payload.formats,
+            created_by=user.user_id if user else None,
+        )
+        return JSONResponse(status_code=status.HTTP_202_ACCEPTED, content=job_dto)
+
     include_rpp = "rpp" in {f.lower() for f in payload.formats}
     include_sesx = "sesx" in {f.lower() for f in payload.formats}
 
@@ -229,3 +342,164 @@ async def download_export_artifact(
         media_type=media_types[suffix],
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+
+
+class ClockFitRequest(BaseModel):
+    target_duration_s: float = Field(gt=0.0, le=86400.0)
+    apply: bool = False
+    strategy: Literal["auto", "adjust_gaps", "trim_bed_outro", "rate_stretch"] = "auto"
+
+
+@router.post("/episodes/{episode_id}/delivery-package")
+async def build_delivery_package_endpoint(
+    episode_id: str,
+    session: AsyncSession = Depends(get_db_session),
+    storage: StorageBackend = Depends(get_storage),
+) -> dict[str, Any]:
+    """Build one-click Broadcast & Podcast compliance delivery ZIP (-23 LUFS WAV + -16 LUFS M4A + SRT/LRC + PDF/HTML QA report)."""
+    ep = await session.get(EpisodeRow, episode_id)
+    if ep is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Episode '{episode_id}' not found")
+    proj = await session.get(ProjectRow, ep.project_id)
+    if not ep.timeline_json:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="该剧集尚未生成多轨时间轴，请先推送入轨")
+
+    timeline = TimelineJSON.model_validate(ep.timeline_json)
+    script_ir = ScriptIR.model_validate(ep.script_ir_json) if ep.script_ir_json else None
+
+    # Use latest succeeded rendered master WAV when available; otherwise render fresh
+    rnd_stmt = (
+        select(RenderJobRow)
+        .where(
+            RenderJobRow.episode_id == episode_id,
+            RenderJobRow.status == "succeeded",
+            RenderJobRow.output_media_asset_id.is_not(None),
+        )
+        .order_by(RenderJobRow.created_at.desc())
+        .limit(1)
+    )
+    latest_render = (await session.execute(rnd_stmt)).scalars().first()
+    master_wav: bytes | None = None
+    if latest_render and latest_render.output_media_asset_id:
+        master_row = await session.get(MediaAssetRow, latest_render.output_media_asset_id)
+        if master_row and master_row.master_s3_key:
+            try:
+                master_wav = await storage.download_bytes(master_row.master_s3_key)
+            except Exception:
+                master_wav = None
+
+    if master_wav is None:
+        asset_keys = await _collect_asset_keys(session, timeline)
+
+        async def _asset_loader(aid: str) -> bytes:
+            return await storage.download_bytes(asset_keys[aid])
+
+        master_wav, _ = await render_timeline(timeline, _asset_loader)
+
+    cover_bytes: bytes | None = None
+    if proj and proj.cover_s3_key:
+        try:
+            cover_bytes = await storage.download_bytes(proj.cover_s3_key)
+        except Exception:
+            cover_bytes = None
+
+    ann_rows = (
+        await session.execute(
+            select(ReviewAnnotationRow)
+            .where(ReviewAnnotationRow.episode_id == episode_id)
+            .order_by(ReviewAnnotationRow.timestamp_ms.asc())
+        )
+    ).scalars().all()
+    annotations = [
+        ReviewAnnotation(
+            annotation_id=a.annotation_id,
+            episode_id=a.episode_id,
+            reviewer_id=a.reviewer_id,
+            reviewer_name=a.reviewer_name,
+            stage=a.stage,  # type: ignore[arg-type]
+            timestamp_ms=a.timestamp_ms,
+            linked_line_id=a.linked_line_id,
+            linked_clip_id=a.linked_clip_id,
+            comment=a.comment,
+            status=a.status,  # type: ignore[arg-type]
+            created_at=a.created_at,
+            resolved_at=a.resolved_at,
+        )
+        for a in ann_rows
+    ]
+
+    zip_bytes, manifest = build_delivery_package_zip(
+        master_wav=master_wav,
+        timeline=timeline,
+        script_ir=script_ir,
+        project_title=proj.title if proj else "VoxStudio Project",
+        episode_title=ep.title,
+        review_stage=ep.review_stage,
+        cover_bytes=cover_bytes,
+        annotations=annotations,
+    )
+
+    delivery_id = f"dlv-{uuid.uuid4().hex[:10]}"
+    zip_key = f"exports/{episode_id}/{delivery_id}.zip"
+    await storage.upload_bytes(zip_key, zip_bytes, content_type="application/zip")
+    filename = f"voxstudio_delivery_{episode_id}_{delivery_id}.zip"
+    return {
+        "delivery_id": delivery_id,
+        "filename": filename,
+        "size_bytes": len(zip_bytes),
+        "manifest": manifest,
+        "download_path": f"/api/v1/render/episodes/{episode_id}/delivery-package/{delivery_id}",
+    }
+
+
+@router.get("/episodes/{episode_id}/delivery-package/{delivery_id}")
+async def download_delivery_package(
+    episode_id: str,
+    delivery_id: str,
+    storage: StorageBackend = Depends(get_storage),
+) -> Response:
+    if ".." in episode_id or ".." in delivery_id or "/" in delivery_id:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid delivery id")
+    zip_key = f"exports/{episode_id}/{delivery_id}.zip"
+    try:
+        data = await storage.download_bytes(zip_key)
+    except Exception as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Delivery package not found") from exc
+    filename = f"voxstudio_delivery_{episode_id}_{delivery_id}.zip"
+    return Response(
+        content=data,
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@router.post("/episodes/{episode_id}/clock-fit")
+async def clock_fit_episode_endpoint(
+    episode_id: str,
+    payload: ClockFitRequest,
+    session: AsyncSession = Depends(get_db_session),
+) -> dict[str, Any]:
+    """Analyze or apply non-destructive smart clock-fit adjustments to hit broadcast target duration."""
+    ep = await session.get(EpisodeRow, episode_id)
+    if ep is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Episode '{episode_id}' not found")
+    if not ep.timeline_json:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="该剧集尚未生成多轨时间轴")
+
+    timeline = TimelineJSON.model_validate(ep.timeline_json)
+    plan = compute_clock_fit_plan(timeline, payload.target_duration_s)
+    if not payload.apply:
+        return {"plan": plan, "applied": False}
+
+    new_tl, outcome = apply_clock_fit_strategy(timeline, payload.target_duration_s, payload.strategy)
+    ep.timeline_json = dict(new_tl.model_dump(mode="json"))
+    ep.updated_at = datetime.now(UTC)
+    session.add(ep)
+    await session.commit()
+    return {
+        "plan": plan,
+        "applied": True,
+        "outcome": outcome,
+        "new_duration_s": outcome["new_duration_s"],
+        "timeline": new_tl.model_dump(mode="json"),
+    }

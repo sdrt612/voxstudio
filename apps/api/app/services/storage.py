@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from abc import ABC, abstractmethod
+from collections.abc import AsyncIterator
 from typing import Any
 
 import boto3
@@ -20,6 +21,20 @@ class StorageBackend(ABC):
 
     @abstractmethod
     async def download_bytes(self, key: str) -> bytes:
+        raise NotImplementedError
+
+    @abstractmethod
+    async def head_object(self, key: str) -> dict[str, Any]:
+        raise NotImplementedError
+
+    @abstractmethod
+    def stream_byte_range(
+        self,
+        key: str,
+        start: int,
+        end: int,
+        chunk_size: int = 262144,
+    ) -> AsyncIterator[bytes]:
         raise NotImplementedError
 
     @abstractmethod
@@ -94,6 +109,38 @@ class RustFSStorageService(StorageBackend):
 
         return await asyncio.to_thread(_get)
 
+    async def head_object(self, key: str) -> dict[str, Any]:
+        resp = await asyncio.to_thread(self.s3.head_object, Bucket=self.bucket, Key=key)
+        return {
+            "size": int(resp.get("ContentLength", 0)),
+            "content_type": str(resp.get("ContentType", "application/octet-stream")),
+        }
+
+    async def stream_byte_range(
+        self,
+        key: str,
+        start: int,
+        end: int,
+        chunk_size: int = 262144,
+    ) -> AsyncIterator[bytes]:
+        def _open_body():
+            resp = self.s3.get_object(
+                Bucket=self.bucket,
+                Key=key,
+                Range=f"bytes={start}-{end}",
+            )
+            return resp["Body"]
+
+        body = await asyncio.to_thread(_open_body)
+        try:
+            while True:
+                chunk = await asyncio.to_thread(body.read, chunk_size)
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            await asyncio.to_thread(body.close)
+
     async def delete_object(self, key: str) -> None:
         await asyncio.to_thread(self.s3.delete_object, Bucket=self.bucket, Key=key)
 
@@ -136,6 +183,25 @@ class InMemoryStorageService(StorageBackend):
         if key not in self._objects:
             raise KeyError(f"Object not found: {key}")
         return self._objects[key][0]
+
+    async def head_object(self, key: str) -> dict[str, Any]:
+        if key not in self._objects:
+            raise KeyError(f"Object not found: {key}")
+        data, ct = self._objects[key]
+        return {"size": len(data), "content_type": ct}
+
+    async def stream_byte_range(
+        self,
+        key: str,
+        start: int,
+        end: int,
+        chunk_size: int = 262144,
+    ) -> AsyncIterator[bytes]:
+        if key not in self._objects:
+            raise KeyError(f"Object not found: {key}")
+        data = self._objects[key][0][start : end + 1]
+        for offset in range(0, len(data), chunk_size):
+            yield data[offset : offset + chunk_size]
 
     async def delete_object(self, key: str) -> None:
         self._objects.pop(key, None)

@@ -3,6 +3,7 @@ export const CONTRACT_VERSION = "0.1.0" as const;
 export const PROJECT_MODES = [
   "audiobook",
   "radio_drama",
+  "radio_program",
   "video_dubbing",
 ] as const;
 export type ProjectMode = (typeof PROJECT_MODES)[number];
@@ -80,6 +81,7 @@ export type TrackType = (typeof TRACK_TYPES)[number];
 
 export const CANVAS_NODE_TYPES = [
   "script_node",
+  "scene_group_node",
   "character_voice_node",
   "take_compare_node",
   "audio_fx_node",
