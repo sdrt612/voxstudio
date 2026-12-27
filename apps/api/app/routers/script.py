@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from typing import Any, Literal
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from sqlalchemy import select
@@ -26,8 +26,18 @@ from vox_contracts import (
 )
 
 from ..core.database import yield_session
-from ..core.security import AuthenticatedUser, get_optional_user
+from ..core.security import (
+    PROJECT_EDIT_ROLES,
+    AuthenticatedUser,
+    get_optional_user,
+    get_user_group_ids,
+    is_system_admin,
+    record_audit_log,
+    require_project_access,
+)
 from ..models.tables import CharacterBibleRow, EpisodeRow, MediaAssetRow, ProjectRow
+from ..agents.canvas_director_agent import generate_ai_director_canvas
+from ..services.canvas_compiler import CompileCanvasRequest, compile_canvas_graph
 from ..services.jobs import AsyncJobService
 from ..services.storage import StorageBackend
 from ..plugins.limiter import ConcurrencyLimitExceeded
@@ -70,6 +80,53 @@ class SegmentScriptRequest(BaseModel):
     auto_create_characters: bool = True
     production_mode: Literal["per_line", "seed_audio_omni"] = "per_line"
     skill_ids: list[str] | None = None
+    style_preset: Literal["auto", "radio_drama", "radio_program", "audiobook", "video_dubbing"] = "auto"
+
+
+class PushToTimelineRequest(BaseModel):
+    apply_broadcast_packaging: bool = True
+    auto_synthesize_missing: bool = False
+
+
+_DEFAULT_FEMALE_VOICES = ("female-chengshu", "female-shaonv", "female-yujie", "audiobook_female_1")
+_DEFAULT_MALE_VOICES = ("male-qn-jingying", "male-qn-qingse", "audiobook_male_1", "male-qn-badao")
+_FEMALE_NAME_HINTS = ("女", "夏", "清", "姐", "母", "妈", "芳", "琳", "晓", "婷", "雪", "薇", "娜", "小美", "阿姨")
+_ELDER_NAME_HINTS = ("爷", "老", "伯", "叔", "翁", "苍老", "怀安", "大师", "祖")
+
+
+async def assign_default_sensory_voices(
+    session: AsyncSession,
+    project_id: str,
+) -> list[CharacterBibleRow]:
+    """Ensure every character in the project has a sensible sensory voice_id or voice master."""
+    char_rows = await _load_project_characters(session, project_id)
+    f_idx = 0
+    m_idx = 0
+    changed = False
+    for row in char_rows:
+        params = dict(row.default_params_json or {})
+        if row.voice_asset_id or str(params.get("voice_id") or "").strip():
+            continue
+        name = row.name or ""
+        if any(h in name for h in _ELDER_NAME_HINTS):
+            voice_id = "audiobook_male_2"
+        elif any(h in name for h in _FEMALE_NAME_HINTS):
+            voice_id = _DEFAULT_FEMALE_VOICES[f_idx % len(_DEFAULT_FEMALE_VOICES)]
+            f_idx += 1
+        elif "旁白" in name or "报幕" in name:
+            voice_id = "audiobook_male_1"
+        else:
+            voice_id = _DEFAULT_MALE_VOICES[m_idx % len(_DEFAULT_MALE_VOICES)]
+            m_idx += 1
+        params["voice_id"] = voice_id
+        row.default_params_json = params
+        session.add(row)
+        changed = True
+    if changed:
+        await session.commit()
+        for row in char_rows:
+            await session.refresh(row)
+    return char_rows
 
 
 class SynthesizeSceneOmniRequest(BaseModel):
@@ -147,9 +204,11 @@ def _find_line(ir: ScriptIR, line_id: str) -> ScriptLine | None:
 @router.get("", response_model=ScriptIR)
 async def get_script(
     episode_id: str,
+    response: Response,
     session: AsyncSession = Depends(get_db_session),
 ) -> ScriptIR:
     ep = await _get_episode_or_404(session, episode_id)
+    response.headers["X-Episode-Version"] = str(int(ep.version or 1))
     return await _load_script_ir(session, ep)
 
 
@@ -157,33 +216,49 @@ async def get_script(
 async def save_script(
     episode_id: str,
     payload: ScriptIR,
+    request: Request,
+    response: Response,
     session: AsyncSession = Depends(get_db_session),
+    user: AuthenticatedUser | None = Depends(get_optional_user),
 ) -> ScriptIR:
     ep = await _get_episode_or_404(session, episode_id)
+    if user is not None:
+        await require_project_access(session, ep.project_id, user, allowed_roles=PROJECT_EDIT_ROLES)
+    raw_exp = request.headers.get("x-expected-version")
+    if raw_exp and raw_exp.strip().isdigit() and int(raw_exp.strip()) != int(ep.version or 1):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"剧集已被其他协作者更新（当前版本 v{ep.version}），请刷新后再保存",
+        )
     ir = payload.model_copy(update={"episode_id": episode_id})
     ep.script_ir_json = dict(ir.model_dump(mode="json"))
+    ep.version = int(ep.version or 1) + 1
     ep.updated_at = _utc_now()
     session.add(ep)
     await session.commit()
     await session.refresh(ep)
+    response.headers["X-Episode-Version"] = str(int(ep.version))
     return ir
 
 
-@router.post("/segment")
-async def segment_script(
-    episode_id: str,
+async def run_script_segmentation(
+    session: AsyncSession,
+    registry: PluginRegistryService,
+    ep: EpisodeRow,
     payload: SegmentScriptRequest,
-    session: AsyncSession = Depends(get_db_session),
-    registry: PluginRegistryService = Depends(get_registry),
 ) -> dict[str, Any]:
-    ep = await _get_episode_or_404(session, episode_id)
+    episode_id = ep.episode_id
     if not payload.raw_text.strip():
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="raw_text cannot be empty")
+        raise ValueError("raw_text cannot be empty")
 
     await seed_builtin_prompts_and_skills(session)
     proj = await session.get(ProjectRow, ep.project_id)
-    proj_mode = proj.mode if proj is not None else ProjectMode.RADIO_DRAMA.value
-    is_radio_program = proj_mode == ProjectMode.RADIO_PROGRAM.value
+    effective_mode = (
+        payload.style_preset
+        if payload.style_preset != "auto"
+        else (proj.mode if proj is not None else ProjectMode.RADIO_DRAMA.value)
+    )
+    is_radio_program = effective_mode == ProjectMode.RADIO_PROGRAM.value
     rcfg = dict((proj.radio_config_json if proj is not None else None) or {})
     db_chars_init = await _load_project_characters(session, ep.project_id)
     char_names_str = "、".join(c.name for c in db_chars_init) or "待自动识别"
@@ -197,7 +272,7 @@ async def segment_script(
         if is_radio_program
         else (
             "script_segment_radio_drama"
-            if proj_mode == ProjectMode.RADIO_DRAMA.value
+            if effective_mode == ProjectMode.RADIO_DRAMA.value
             else "script_segment_audiobook"
         )
     )
@@ -205,7 +280,7 @@ async def segment_script(
         session,
         prompt_key,
         {
-            "program_type": str(rcfg.get("program_format") or proj_mode),
+            "program_type": str(rcfg.get("program_format") or effective_mode),
             "characters": char_names_str,
             "production_mode_note": mode_note,
         },
@@ -220,30 +295,21 @@ async def segment_script(
         if skills:
             system_prompt += "\n\n【已挂载创作规范（Skills）】\n" + format_skills_context(skills)
 
-    try:
-        llm_plugin_id, llm_res = await registry.invoke(
-            session=session,
-            capability=PluginCapability.LLM,
-            payload={
-                "messages": [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": payload.raw_text},
-                ],
-                "temperature": 0.1,
-                "response_schema": {"type": "object"},
-                "params": {"max_tokens": 8192},
-            },
-            plugin_id=payload.llm_plugin_id,
-            project_id=ep.project_id,
-        )
-    except ConcurrencyLimitExceeded as exc:
-        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(exc)) from exc
-    except PluginNotFoundError as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
-    except (PluginCapabilityMismatchError, ValueError) as exc:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
-    except (RuntimeError, httpx.HTTPError) as exc:
-        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+    llm_plugin_id, llm_res = await registry.invoke(
+        session=session,
+        capability=PluginCapability.LLM,
+        payload={
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": payload.raw_text},
+            ],
+            "temperature": 0.1,
+            "response_schema": {"type": "object"},
+            "params": {"max_tokens": 8192},
+        },
+        plugin_id=payload.llm_plugin_id,
+        project_id=ep.project_id,
+    )
 
     parsed = llm_res.get("parsed_json")
     if parsed is None:
@@ -346,6 +412,74 @@ async def segment_script(
         "script_ir": ir.model_dump(mode="json"),
         "llm_plugin_id": llm_plugin_id,
         "editing_suggestions": editing_suggestions,
+        "characters": [_char_row_to_dto(r).model_dump(mode="json") for r in char_rows],
+    }
+
+
+@router.post("/segment")
+async def segment_script(
+    episode_id: str,
+    payload: SegmentScriptRequest,
+    session: AsyncSession = Depends(get_db_session),
+    registry: PluginRegistryService = Depends(get_registry),
+) -> dict[str, Any]:
+    ep = await _get_episode_or_404(session, episode_id)
+    try:
+        res = await run_script_segmentation(session, registry, ep, payload)
+    except ConcurrencyLimitExceeded as exc:
+        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(exc)) from exc
+    except PluginNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except (PluginCapabilityMismatchError, ValueError) as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except (RuntimeError, httpx.HTTPError) as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+    return {
+        "script_ir": res["script_ir"],
+        "llm_plugin_id": res["llm_plugin_id"],
+        "editing_suggestions": res["editing_suggestions"],
+    }
+
+
+@router.post("/push-to-timeline")
+async def push_script_to_timeline(
+    episode_id: str,
+    payload: PushToTimelineRequest | None = None,
+    session: AsyncSession = Depends(get_db_session),
+    registry: PluginRegistryService = Depends(get_registry),
+    pipeline: PluginPipelineService = Depends(get_pipeline),
+) -> dict[str, Any]:
+    """Direct ① -> ③ shortcut: sync ScriptIR into CanvasGraph and incrementally compile to TimelineJSON."""
+    opts = payload or PushToTimelineRequest()
+    ep = await _get_episode_or_404(session, episode_id)
+    ir = await _load_script_ir(session, ep)
+    has_omni = any(s.production_mode == "seed_audio_omni" for s in ir.scenes)
+    gen_mode: Literal["per_line", "hybrid"] = "hybrid" if has_omni else "per_line"
+
+    await generate_ai_director_canvas(
+        session,
+        registry,
+        episode_id,
+        preserve_locked=True,
+        auto_bind_assets=True,
+        generation_mode=gen_mode,
+    )
+    await session.refresh(ep)
+    tl = await compile_canvas_graph(
+        session,
+        pipeline,
+        ep,
+        CompileCanvasRequest(
+            mode="incremental",
+            auto_synthesize_missing=opts.auto_synthesize_missing,
+            apply_broadcast_packaging=opts.apply_broadcast_packaging,
+            sync_review_notes=True,
+        ),
+    )
+    return {
+        "timeline": tl.model_dump(mode="json"),
+        "clip_count": sum(len(t.clips) for t in tl.tracks),
+        "scene_count": len(ir.scenes),
     }
 
 
@@ -361,6 +495,7 @@ async def _synthesize_single_line(
     run_asr_qa: bool = True,
     asr_plugin_id: str | None = None,
     simulate_asr_error: bool = False,
+    current_user: AuthenticatedUser | None = None,
 ) -> dict[str, Any]:
     db_chars = await _load_project_characters(session, ep.project_id)
     char_map: dict[str, CharacterBible] = {c.character_id: c for c in ir.characters}
@@ -374,6 +509,31 @@ async def _synthesize_single_line(
         else None
     )
     chosen_voice = voice_asset_id or default_voice_param or (char.voice_asset_id if char else None)
+
+    # Voice-rights isolation check when using a stored voice_master asset
+    if chosen_voice and current_user is not None and not is_system_admin(current_user):
+        asset_row = await session.get(MediaAssetRow, chosen_voice)
+        if asset_row is not None and asset_row.visibility == "private" and asset_row.owner_id and asset_row.owner_id != current_user.user_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="该克隆音色已设为「仅本人可用」，无权调用",
+            )
+        if asset_row is not None and asset_row.visibility == "group" and asset_row.group_id:
+            gids = set(await get_user_group_ids(session, current_user.user_id))
+            if asset_row.owner_id != current_user.user_id and asset_row.group_id not in gids:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="该克隆音色仅限所属部门/制作组使用",
+                )
+    if chosen_voice and current_user is not None:
+        record_audit_log(
+            session,
+            user=current_user,
+            action="voice.synthesize",
+            resource_type="episode",
+            resource_id=ep.episode_id,
+            detail={"line_id": line.line_id, "voice_ref": chosen_voice},
+        )
 
     tts_req = TTSRequest(
         text=line.text,
@@ -418,8 +578,11 @@ async def synthesize_script_line(
     payload: SynthesizeLineRequest,
     session: AsyncSession = Depends(get_db_session),
     pipeline: PluginPipelineService = Depends(get_pipeline),
+    current_user: AuthenticatedUser | None = Depends(get_optional_user),
 ) -> dict[str, Any]:
     ep = await _get_episode_or_404(session, episode_id)
+    if current_user is not None:
+        await require_project_access(session, ep.project_id, current_user, allowed_roles=PROJECT_EDIT_ROLES)
     ir = await _load_script_ir(session, ep)
     line = _find_line(ir, line_id)
     if line is None:
@@ -437,6 +600,7 @@ async def synthesize_script_line(
             run_asr_qa=payload.run_asr_qa,
             asr_plugin_id=payload.asr_plugin_id,
             simulate_asr_error=payload.simulate_asr_error,
+            current_user=current_user,
         )
     except ConcurrencyLimitExceeded as exc:
         raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(exc)) from exc

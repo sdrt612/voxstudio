@@ -30,21 +30,70 @@ async def init_db(engine: AsyncEngine) -> None:
             await conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
         await conn.run_sync(SQLModel.metadata.create_all)
         # Idempotent column additions for existing deployments
+        pg_alters = [
+            "ALTER TABLE projects ADD COLUMN IF NOT EXISTS cover_s3_key VARCHAR(512)",
+            "ALTER TABLE projects ADD COLUMN IF NOT EXISTS cover_preset VARCHAR(64)",
+            "ALTER TABLE projects ADD COLUMN IF NOT EXISTS radio_config_json JSONB",
+            "ALTER TABLE projects ADD COLUMN IF NOT EXISTS group_id VARCHAR(128)",
+            "ALTER TABLE projects ADD COLUMN IF NOT EXISTS owner_id VARCHAR(128)",
+            "ALTER TABLE projects ADD COLUMN IF NOT EXISTS is_shared BOOLEAN NOT NULL DEFAULT FALSE",
+            "ALTER TABLE episodes ADD COLUMN IF NOT EXISTS version INTEGER NOT NULL DEFAULT 1",
+            "ALTER TABLE media_assets ADD COLUMN IF NOT EXISTS owner_id VARCHAR(128)",
+            "ALTER TABLE media_assets ADD COLUMN IF NOT EXISTS group_id VARCHAR(128)",
+            "ALTER TABLE media_assets ADD COLUMN IF NOT EXISTS visibility VARCHAR(32) NOT NULL DEFAULT 'group'",
+            "ALTER TABLE plugin_usage_logs ADD COLUMN IF NOT EXISTS user_id VARCHAR(128)",
+            "ALTER TABLE plugin_usage_logs ADD COLUMN IF NOT EXISTS group_id VARCHAR(128)",
+            "ALTER TABLE creation_skills ADD COLUMN IF NOT EXISTS scope_type VARCHAR(32) NOT NULL DEFAULT 'system'",
+            "ALTER TABLE creation_skills ADD COLUMN IF NOT EXISTS scope_id VARCHAR(128)",
+            "ALTER TABLE creation_skills ADD COLUMN IF NOT EXISTS created_by VARCHAR(128)",
+            "ALTER TABLE quick_prompt_templates ADD COLUMN IF NOT EXISTS scope_type VARCHAR(32) NOT NULL DEFAULT 'system'",
+            "ALTER TABLE quick_prompt_templates ADD COLUMN IF NOT EXISTS scope_id VARCHAR(128)",
+            "ALTER TABLE quick_prompt_templates ADD COLUMN IF NOT EXISTS created_by VARCHAR(128)",
+        ]
+        sqlite_alters: dict[str, list[tuple[str, str]]] = {
+            "projects": [
+                ("cover_s3_key", "VARCHAR(512)"),
+                ("cover_preset", "VARCHAR(64)"),
+                ("radio_config_json", "JSON"),
+                ("group_id", "VARCHAR(128)"),
+                ("owner_id", "VARCHAR(128)"),
+                ("is_shared", "BOOLEAN NOT NULL DEFAULT 0"),
+            ],
+            "episodes": [
+                ("version", "INTEGER NOT NULL DEFAULT 1"),
+            ],
+            "media_assets": [
+                ("owner_id", "VARCHAR(128)"),
+                ("group_id", "VARCHAR(128)"),
+                ("visibility", "VARCHAR(32) NOT NULL DEFAULT 'group'"),
+            ],
+            "plugin_usage_logs": [
+                ("user_id", "VARCHAR(128)"),
+                ("group_id", "VARCHAR(128)"),
+            ],
+            "creation_skills": [
+                ("scope_type", "VARCHAR(32) NOT NULL DEFAULT 'system'"),
+                ("scope_id", "VARCHAR(128)"),
+                ("created_by", "VARCHAR(128)"),
+            ],
+            "quick_prompt_templates": [
+                ("scope_type", "VARCHAR(32) NOT NULL DEFAULT 'system'"),
+                ("scope_id", "VARCHAR(128)"),
+                ("created_by", "VARCHAR(128)"),
+            ],
+        }
         if conn.dialect.name == "postgresql":
-            await conn.execute(text("ALTER TABLE projects ADD COLUMN IF NOT EXISTS cover_s3_key VARCHAR(512)"))
-            await conn.execute(text("ALTER TABLE projects ADD COLUMN IF NOT EXISTS cover_preset VARCHAR(64)"))
-            await conn.execute(text("ALTER TABLE projects ADD COLUMN IF NOT EXISTS radio_config_json JSONB"))
+            for stmt in pg_alters:
+                await conn.execute(text(stmt))
         elif conn.dialect.name == "sqlite":
-            cols = {
-                row[1]
-                for row in (await conn.execute(text("PRAGMA table_info(projects)"))).fetchall()
-            }
-            if "cover_s3_key" not in cols:
-                await conn.execute(text("ALTER TABLE projects ADD COLUMN cover_s3_key VARCHAR(512)"))
-            if "cover_preset" not in cols:
-                await conn.execute(text("ALTER TABLE projects ADD COLUMN cover_preset VARCHAR(64)"))
-            if "radio_config_json" not in cols:
-                await conn.execute(text("ALTER TABLE projects ADD COLUMN radio_config_json JSON"))
+            for tbl, col_defs in sqlite_alters.items():
+                cols = {
+                    row[1]
+                    for row in (await conn.execute(text(f"PRAGMA table_info({tbl})"))).fetchall()
+                }
+                for col_name, col_type in col_defs:
+                    if col_name not in cols:
+                        await conn.execute(text(f"ALTER TABLE {tbl} ADD COLUMN {col_name} {col_type}"))
 
 
 async def check_db_health(engine: AsyncEngine) -> dict[str, Any]:

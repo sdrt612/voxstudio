@@ -33,11 +33,12 @@ import {
   Trash2,
   Users,
   Workflow,
+  X,
 } from "lucide-react";
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import { api } from "@/lib/api";
+import { api, type AuthUserDTO, type ProjectMemberDTO } from "@/lib/api";
 import { readStoredActiveSelection, useVoxStore } from "@/lib/store";
 
 import { ProjectCoverArt, resolveCoverPreset } from "./ProjectCoverArt";
@@ -113,6 +114,26 @@ export function ProjectsWorkspace() {
   const [modalOpen, setModalOpen] = useState(false);
   const [editingProject, setEditingProject] = useState<Project | null>(null);
   const [openMenuProjectId, setOpenMenuProjectId] = useState<string | null>(null);
+  const [membersModalOpen, setMembersModalOpen] = useState(false);
+  const [projMembers, setProjMembers] = useState<ProjectMemberDTO[]>([]);
+  const [allUsers, setAllUsers] = useState<AuthUserDTO[]>([]);
+  const [addMemberUserId, setAddMemberUserId] = useState("");
+  const [addMemberRole, setAddMemberRole] = useState("editor");
+
+  const openMembersModal = async (projId: string) => {
+    setMembersModalOpen(true);
+    try {
+      const [pm, ul] = await Promise.all([
+        api.listProjectMembers(projId),
+        api.listUsers().catch(() => [] as AuthUserDTO[]),
+      ]);
+      setProjMembers(pm);
+      setAllUsers(ul);
+      if (ul.length > 0 && !addMemberUserId) setAddMemberUserId(ul[0]!.user_id);
+    } catch {
+      setProjMembers([]);
+    }
+  };
   const [openSnapshotEpIds, setOpenSnapshotEpIds] = useState<Record<string, boolean>>({});
   const [castList, setCastList] = useState<CharacterBible[]>([]);
   const [loadingCast, setLoadingCast] = useState(false);
@@ -680,6 +701,14 @@ export function ProjectsWorkspace() {
                       <div className="flex shrink-0 items-center gap-2">
                         <button
                           type="button"
+                          onClick={() => void openMembersModal(selected.project_id)}
+                          className="inline-flex h-8 items-center gap-1 rounded-lg border border-white/10 bg-black/30 px-2.5 text-xs text-zinc-300 transition hover:border-sky-400/50 hover:text-white"
+                          title="管理本项目成员与三审三校角色"
+                        >
+                          <Users className="h-3 w-3 text-sky-400" /> + 成员
+                        </button>
+                        <button
+                          type="button"
                           onClick={() => {
                             setEditingProject(selected);
                             setModalOpen(true);
@@ -1244,6 +1273,116 @@ export function ProjectsWorkspace() {
         }}
         onSubmit={handleModalSubmit}
       />
+
+      {/* Project Members & 3-Stage Review Roles Modal */}
+      {membersModalOpen && selected && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-lg space-y-4 rounded-2xl border border-[#2a2f3c] bg-[#14171e] p-5 shadow-2xl">
+            <div className="flex items-center justify-between border-b border-[#252934] pb-3">
+              <div>
+                <h3 className="text-sm font-semibold text-white">协作成员 · {selected.title}</h3>
+                <p className="text-[11px] text-zinc-400">按制作与广电三审三校角色分配项目权限</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setMembersModalOpen(false)}
+                className="rounded p-1 text-zinc-400 hover:bg-[#222630] hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (!addMemberUserId) return;
+                void api
+                  .upsertProjectMember(selected.project_id, addMemberUserId, addMemberRole)
+                  .then(() => openMembersModal(selected.project_id))
+                  .catch((err) => setError(err instanceof Error ? err.message : "添加成员失败"));
+              }}
+              className="flex flex-wrap gap-2"
+            >
+              <select
+                className="studio-input min-w-0 flex-1 py-1.5 text-xs"
+                value={addMemberUserId}
+                onChange={(e) => setAddMemberUserId(e.target.value)}
+              >
+                {allUsers.map((u) => (
+                  <option key={u.user_id} value={u.user_id}>
+                    {u.display_name} ({u.username})
+                  </option>
+                ))}
+              </select>
+              <select
+                className="studio-input py-1.5 text-xs"
+                value={addMemberRole}
+                onChange={(e) => setAddMemberRole(e.target.value)}
+              >
+                <option value="producer">制片人</option>
+                <option value="editor">制作 / 剪辑</option>
+                <option value="reviewer_1">初审</option>
+                <option value="reviewer_2">复审</option>
+                <option value="reviewer_3">终审</option>
+                <option value="viewer">旁听 / 嘉宾</option>
+              </select>
+              <button type="submit" className="studio-btn-primary py-1.5 text-xs">
+                <Plus className="h-3.5 w-3.5" /> 添加
+              </button>
+            </form>
+
+            <div className="max-h-64 space-y-1.5 overflow-y-auto">
+              {projMembers.length === 0 ? (
+                <div className="py-6 text-center text-xs text-zinc-500">
+                  暂无独立成员记录（创建者与所属部门成员默认可协作）
+                </div>
+              ) : (
+                projMembers.map((pm) => (
+                  <div
+                    key={pm.user_id}
+                    className="flex items-center justify-between rounded-lg border border-[#252934] bg-[#0e1015] px-3 py-2 text-xs"
+                  >
+                    <div>
+                      <span className="font-medium text-white">{pm.display_name}</span>
+                      <span className="ml-2 font-mono text-[10px] text-zinc-500">{pm.username}</span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <select
+                        className="rounded bg-[#1a1d24] px-2 py-0.5 text-[11px] text-zinc-200 outline-none"
+                        value={pm.project_role}
+                        onChange={(e) =>
+                          void api
+                            .upsertProjectMember(selected.project_id, pm.user_id, e.target.value)
+                            .then(() => openMembersModal(selected.project_id))
+                        }
+                      >
+                        <option value="producer">制片人</option>
+                        <option value="editor">制作 / 剪辑</option>
+                        <option value="reviewer_1">初审</option>
+                        <option value="reviewer_2">复审</option>
+                        <option value="reviewer_3">终审</option>
+                        <option value="viewer">旁听 / 嘉宾</option>
+                      </select>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void api
+                            .removeProjectMember(selected.project_id, pm.user_id)
+                            .then(() => openMembersModal(selected.project_id))
+                        }
+                        className="text-zinc-500 hover:text-rose-300"
+                        title="移出项目"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -343,6 +343,24 @@ export function AssetLibraryWorkspace() {
                   durationMs={asset.duration_ms}
                 />
 
+                <div className="flex items-center justify-between gap-2 text-[11px] text-zinc-400">
+                  <span>音色可见范围：</span>
+                  <select
+                    className="rounded border border-[#2a2f3b] bg-[#101217] px-2 py-0.5 text-[10px] text-zinc-200 outline-none focus:border-sky-400"
+                    defaultValue={String((asset as MediaAsset & { visibility?: string }).visibility ?? "group")}
+                    onChange={(e) => {
+                      const vis = e.target.value as "private" | "group" | "public";
+                      void api
+                        .updateMediaVisibility(asset.media_asset_id, { visibility: vis })
+                        .then(() => setNotice(`已更新「${asset.name}」可见范围`));
+                    }}
+                  >
+                    <option value="private">仅本人可用</option>
+                    <option value="group">本组可用</option>
+                    <option value="public">全站共享</option>
+                  </select>
+                </div>
+
                 <div className="flex items-center justify-between border-t border-studio-border/60 pt-2 text-xs">
                   <div className="text-slate-400">
                     {asset.voice_rights ? (

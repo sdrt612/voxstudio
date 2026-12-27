@@ -52,7 +52,8 @@ from vox_plugin_sdk import (
 )
 
 from ..core.security import decrypt_secret, encrypt_secret, validate_external_url
-from ..models.tables import PluginConfigRow, PluginUsageLogRow
+from ..models.tables import PluginConfigRow, PluginUsageLogRow, ProjectRow, UserGroupRow
+from sqlalchemy import func
 from .limiter import BaseConcurrencyLimiter
 
 
@@ -484,9 +485,35 @@ class PluginRegistryService:
         payload: dict[str, Any],
         plugin_id: str | None = None,
         project_id: str | None = None,
+        user_id: str | None = None,
+        group_id: str | None = None,
         wait_timeout_s: float = 0.0,
     ) -> tuple[str, dict[str, Any]]:
+        eff_group_id = group_id
+        if not eff_group_id and project_id:
+            proj = await session.get(ProjectRow, project_id)
+            if proj is not None:
+                eff_group_id = proj.group_id
         row = await self.resolve_plugin_row(session, capability, plugin_id=plugin_id)
+        if eff_group_id and row.provider_type != PluginProviderType.MOCK.value:
+            grp = await session.get(UserGroupRow, eff_group_id)
+            if grp is not None and grp.monthly_ai_quota_usd is not None:
+                month_start = datetime.now(UTC).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+                spent = float(
+                    (
+                        await session.execute(
+                            select(func.coalesce(func.sum(PluginUsageLogRow.estimated_cost_usd), 0.0)).where(
+                                PluginUsageLogRow.group_id == eff_group_id,
+                                PluginUsageLogRow.created_at >= month_start,
+                            )
+                        )
+                    ).scalar_one()
+                    or 0.0
+                )
+                if spent >= grp.monthly_ai_quota_usd:
+                    raise ConcurrencyLimitExceeded(
+                        f"用户组「{grp.name}」本月 AI 额度已达上限（${spent:.2f} / ${grp.monthly_ai_quota_usd:.2f}）"
+                    )
         plugin = self.instantiate_plugin(row)
         started = time.perf_counter()
         audio_duration_ms = 0
@@ -546,6 +573,8 @@ class PluginRegistryService:
                     plugin_id=row.plugin_id,
                     capability=capability.value,
                     project_id=project_id,
+                    user_id=user_id,
+                    group_id=eff_group_id,
                     status=status,
                     latency_ms=latency_ms,
                     audio_duration_ms=audio_duration_ms,

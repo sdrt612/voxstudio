@@ -16,6 +16,7 @@ import type {
 import {
   AlertTriangle,
   ArrowDown,
+  ArrowRight,
   ArrowUp,
   CheckCircle2,
   ChevronDown,
@@ -28,8 +29,8 @@ import {
   Music,
   Plus,
   Redo2,
-  Save,
   Scissors,
+  Settings,
   Sparkles,
   Trash2,
   Undo2,
@@ -39,11 +40,13 @@ import {
   Wand2,
   X,
 } from "lucide-react";
-import { useSearchParams } from "next/navigation";
+import Link from "next/link";
+import { useRouter, useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useMemo, useState } from "react";
 
 import { MicRecordButton } from "@/components/audio/MicRecordButton";
 import { MiniWaveformPlayer } from "@/components/audio/MiniWaveformPlayer";
+import { EpisodeWorkflowBar } from "@/components/layout/EpisodeWorkflowBar";
 import { api, type AsyncJobDTO } from "@/lib/api";
 import { splitPromptAndDialogue, stripPromptDirective } from "@/lib/audio-engine/clipEditorUtils";
 import {
@@ -51,7 +54,10 @@ import {
   resolveActiveProjectAndEpisode,
   useVoxStore,
 } from "@/lib/store";
+import { useAutoSave } from "@/lib/useAutoSave";
+import { useEpisodeLock } from "@/lib/useEpisodeLock";
 
+import { QuickProduceHero } from "./QuickProduceHero";
 import {
   addLineToScene,
   applyQuickTemplateToScene,
@@ -69,6 +75,7 @@ import {
   setSceneProductionMode,
   splitSceneAtLine,
 } from "./scriptSceneOps";
+import { VOICE_CARDS } from "./voiceCards";
 
 const SEGMENT_TYPES = [
   "开场片头",
@@ -197,6 +204,7 @@ function DiffHighlightedText({ text, qa }: { text: string; qa: QAReport }) {
 }
 
 export function ScriptStudioWorkspace() {
+  const router = useRouter();
   const searchParams = useSearchParams();
   const [projects, setProjects] = useState<Project[]>([]);
   const [projectId, setProjectId] = useState<string>("");
@@ -211,6 +219,12 @@ export function ScriptStudioWorkspace() {
   const [productionMode, setProductionMode] = useState<"per_line" | "seed_audio_omni">("per_line");
   const [busySceneId, setBusySceneId] = useState<string | null>(null);
   const [simulateAsrError, setSimulateAsrError] = useState(false);
+  const [showCharAdvanced, setShowCharAdvanced] = useState(false);
+  const [showImportAdvanced, setShowImportAdvanced] = useState(false);
+  const [quickProduceModalOpen, setQuickProduceModalOpen] = useState(false);
+  const [manualBypassHero, setManualBypassHero] = useState(false);
+  const [pushingTimeline, setPushingTimeline] = useState(false);
+  const [scriptHydratedVer, setScriptHydratedVer] = useState(0);
 
   const [rawScript, setRawScript] = useState(
     "旁白：深夜的海风吹过迷雾灯塔，远方传来低沉的汽笛声。\n陈默：快把舱门锁好，风暴比预报来得更快！",
@@ -246,6 +260,7 @@ export function ScriptStudioWorkspace() {
 
   const { scriptPresent, scriptPast, scriptFuture, resetScriptHistory, setScript, undoScript, redoScript } =
     useVoxStore();
+  const episodeLock = useEpisodeLock(episodeId);
 
   const flash = (msg: string) => {
     setNotice(msg);
@@ -306,6 +321,8 @@ export function ScriptStudioWorkspace() {
         ]);
         setCharacters(chars);
         resetScriptHistory(ir);
+        setManualBypassHero(false);
+        setScriptHydratedVer((v) => v + 1);
       } catch (err) {
         setError(err instanceof Error ? err.message : "加载剧本失败");
       }
@@ -353,6 +370,20 @@ export function ScriptStudioWorkspace() {
     }
   };
 
+  const scriptFingerprint = useCallback((ir: ScriptIR) => JSON.stringify(ir), []);
+  const handleAutoSaveScript = useCallback(async (ir: ScriptIR, targetEpId: string) => {
+    await api.saveScript(targetEpId, ir);
+  }, []);
+  const scriptAutoSave = useAutoSave<ScriptIR>({
+    enabled: Boolean(episodeId && scriptPresent),
+    resourceKey: episodeId,
+    hydratedVersion: scriptHydratedVer,
+    data: scriptPresent,
+    getFingerprint: scriptFingerprint,
+    delayMs: 800,
+    onSave: handleAutoSaveScript,
+  });
+
   const handleSegment = async () => {
     if (!episodeId || !rawScript.trim()) return;
     setBusyGlobal(true);
@@ -368,26 +399,31 @@ export function ScriptStudioWorkspace() {
       setScript(res.script_ir);
       setCharacters(res.script_ir.characters);
       setSuggestions(res.editing_suggestions);
-      flash(`已通过 ${res.llm_plugin_id} 完成画本拆解`);
+      setScriptHydratedVer((v) => v + 1);
+      flash(`AI 自动分场完成（${res.script_ir.scenes.length} 场）`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "LLM 拆解失败");
+      setError(err instanceof Error ? err.message : "AI 分场失败");
     } finally {
       setBusyGlobal(false);
     }
   };
 
-  const handleSave = async () => {
-    if (!episodeId || !scriptPresent) return;
-    setBusyGlobal(true);
+  const handlePushToTimeline = async () => {
+    if (!episodeId) return;
+    setPushingTimeline(true);
     setError(null);
     try {
-      const saved = await api.saveScript(episodeId, scriptPresent);
-      setScript(saved, false);
-      flash("剧本已保存至 PostgreSQL");
+      await scriptAutoSave.flushNow();
+      await api.pushScriptToTimeline(episodeId, {
+        apply_broadcast_packaging: true,
+        auto_synthesize_missing: false,
+      });
+      router.push(
+        `/timeline?projectId=${encodeURIComponent(projectId)}&episodeId=${encodeURIComponent(episodeId)}&compiled=1`,
+      );
     } catch (err) {
-      setError(err instanceof Error ? err.message : "保存剧本失败");
-    } finally {
-      setBusyGlobal(false);
+      setError(err instanceof Error ? err.message : "进入剪辑台失败");
+      setPushingTimeline(false);
     }
   };
 
@@ -664,86 +700,129 @@ export function ScriptStudioWorkspace() {
     );
   }
 
+  const showHeroEmpty =
+    Boolean(episodeId && scriptPresent) &&
+    (scriptPresent?.scenes.length ?? 0) === 0 &&
+    !manualBypassHero;
+
+  const quickProduceComplete = (res: { project_id?: string; episode_id?: string }) => {
+    const pid = res.project_id || projectId;
+    const eid = res.episode_id || episodeId;
+    setQuickProduceModalOpen(false);
+    router.push(
+      `/timeline?projectId=${encodeURIComponent(pid)}&episodeId=${encodeURIComponent(eid)}&fromQuickProduce=1`,
+    );
+  };
+
   return (
-    <div className="space-y-5">
-      {/* Top Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight text-white">文音联动剧本台</h1>
-          <p className="mt-0.5 text-sm text-slate-400">
-            LLM 智能拆解画本 · 全局角色圣经 · 多音字覆写 · 任意 TTS 插件合成 · ASR 错漏字标红
-          </p>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <select
-            className="studio-input py-1.5 text-xs"
-            value={projectId}
-            onChange={(e) => {
-              const p = projects.find((item) => item.project_id === e.target.value);
-              const nextEpId = p?.episodes[0]?.episode_id ?? "";
-              setProjectId(e.target.value);
-              setEpisodeId(nextEpId);
-              useVoxStore.getState().setActiveSelection(e.target.value, nextEpId || null);
-            }}
-          >
-            {projects.map((p) => (
-              <option key={p.project_id} value={p.project_id}>
-                {p.title}
-              </option>
-            ))}
-          </select>
-          <select
-            className="studio-input py-1.5 text-xs"
-            value={episodeId}
-            onChange={(e) => {
-              setEpisodeId(e.target.value);
-              useVoxStore.getState().setActiveSelection(projectId || null, e.target.value || null);
-            }}
-          >
-            {(currentProject?.episodes ?? []).map((ep) => (
-              <option key={ep.episode_id} value={ep.episode_id}>
-                EP{ep.episode_number} · {ep.title}
-              </option>
-            ))}
-          </select>
-          <button
-            type="button"
-            disabled={scriptPast.length === 0}
-            onClick={undoScript}
-            className="studio-btn-secondary py-1.5 text-xs"
-            title="撤销"
-          >
-            <Undo2 className="h-3.5 w-3.5" />
-          </button>
-          <button
-            type="button"
-            disabled={scriptFuture.length === 0}
-            onClick={redoScript}
-            className="studio-btn-secondary py-1.5 text-xs"
-            title="重做"
-          >
-            <Redo2 className="h-3.5 w-3.5" />
-          </button>
-          <button
-            type="button"
-            disabled={busyGlobal}
-            onClick={() => void handleSave()}
-            className="studio-btn-secondary py-1.5 text-xs"
-          >
-            <Save className="h-3.5 w-3.5" />
-            保存剧本
-          </button>
-          <button
-            type="button"
-            disabled={busyGlobal || !scriptPresent?.scenes.length}
-            onClick={() => void handleSynthesizeAll()}
-            className="studio-btn-primary py-1.5 text-xs"
-          >
-            <Mic className="h-3.5 w-3.5" />
-            批量合成缺失句
-          </button>
-        </div>
-      </div>
+    <div className="flex h-full min-h-0 flex-col overflow-hidden bg-[#0e0f12] text-zinc-100">
+      <EpisodeWorkflowBar
+        activeStep="script"
+        projects={projects}
+        projectId={projectId}
+        episodeId={episodeId}
+        onSelectProject={(nextProjId, nextEpId) => {
+          setProjectId(nextProjId);
+          setEpisodeId(nextEpId);
+          useVoxStore.getState().setActiveSelection(nextProjId, nextEpId || null);
+        }}
+        onSelectEpisode={(nextEpId) => {
+          setEpisodeId(nextEpId);
+          useVoxStore.getState().setActiveSelection(projectId || null, nextEpId || null);
+        }}
+        saveStatus={scriptAutoSave.status}
+        saveError={scriptAutoSave.errorMessage}
+        onRetrySave={() => void scriptAutoSave.flushNow()}
+        onBeforeNavigate={() => scriptAutoSave.flushNow()}
+        lockedByName={episodeLock.lockedByName}
+        onTakeoverLock={() => episodeLock.takeoverLock()}
+        rightSlot={
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              disabled={busyGlobal || !episodeId}
+              onClick={() => setQuickProduceModalOpen(true)}
+              className="inline-flex h-7 items-center gap-1 rounded-md border border-violet-500/40 bg-violet-500/15 px-2.5 text-[11px] font-medium text-violet-200 transition hover:bg-violet-500/25 disabled:opacity-40"
+              title="粘贴新稿件，一键自动完成分场、配音、配乐并排入时间轴"
+            >
+              <Sparkles className="h-3 w-3" />
+              <span className="hidden lg:inline">一键出初版</span>
+            </button>
+            {!showHeroEmpty && (
+              <>
+                <button
+                  type="button"
+                  disabled={scriptPast.length === 0}
+                  onClick={undoScript}
+                  className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-[#2a2f3b] bg-[#1b1e25] text-zinc-300 hover:text-white disabled:opacity-30"
+                  title="撤销"
+                >
+                  <Undo2 className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  disabled={scriptFuture.length === 0}
+                  onClick={redoScript}
+                  className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-[#2a2f3b] bg-[#1b1e25] text-zinc-300 hover:text-white disabled:opacity-30"
+                  title="重做"
+                >
+                  <Redo2 className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  disabled={busyGlobal || !scriptPresent?.scenes.length}
+                  onClick={() => void handleSynthesizeAll()}
+                  className="inline-flex h-7 items-center gap-1 rounded-md border border-[#2a2f3b] bg-[#1b1e25] px-2.5 text-[11px] font-medium text-zinc-100 transition hover:border-sky-500/50 disabled:opacity-40"
+                >
+                  <Mic className="h-3.5 w-3.5 text-sky-400" />
+                  <span>配音缺失台词</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={pushingTimeline || !scriptPresent?.scenes.length}
+                  onClick={() => void handlePushToTimeline()}
+                  className="inline-flex h-7 items-center gap-1 rounded-md bg-sky-500 px-3 text-[11px] font-semibold text-slate-950 transition hover:bg-sky-400 disabled:opacity-40"
+                  title="跳过画布，直接排入多轨时间轴试听与精剪"
+                >
+                  <span>{pushingTimeline ? "排入中…" : "直接进入剪辑台"}</span>
+                  <ArrowRight className="h-3.5 w-3.5" />
+                </button>
+              </>
+            )}
+          </div>
+        }
+      />
+
+      {quickProduceModalOpen && episodeId && (
+        <QuickProduceHero
+          isModal
+          episodeId={episodeId}
+          defaultMode={currentProject?.mode ?? "radio_drama"}
+          skillsCatalog={skillsCatalog}
+          selectedSkillIds={segmentSkillIds}
+          onChangeSkillIds={setSegmentSkillIds}
+          llmPlugins={llmPlugins}
+          ttsPlugins={ttsPlugins}
+          onClose={() => setQuickProduceModalOpen(false)}
+          onComplete={quickProduceComplete}
+        />
+      )}
+
+      <div className="daw-scroll min-h-0 flex-1 overflow-y-auto px-6 py-5">
+      {showHeroEmpty ? (
+        <QuickProduceHero
+          episodeId={episodeId}
+          defaultMode={currentProject?.mode ?? "radio_drama"}
+          skillsCatalog={skillsCatalog}
+          selectedSkillIds={segmentSkillIds}
+          onChangeSkillIds={setSegmentSkillIds}
+          llmPlugins={llmPlugins}
+          ttsPlugins={ttsPlugins}
+          onComplete={quickProduceComplete}
+          onManualStart={() => setManualBypassHero(true)}
+        />
+      ) : (
+      <div className="space-y-5">
 
       {notice && (
         <div className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-4 py-2 text-xs text-emerald-300">
@@ -774,9 +853,18 @@ export function ScriptStudioWorkspace() {
         {/* Left: Character Bible + LLM Import */}
         <aside className="space-y-4 lg:col-span-4">
           <div className="studio-card space-y-3 p-4">
-            <div className="flex items-center gap-2 text-sm font-medium text-white">
-              <Users className="h-4 w-4 text-studio-amber" />
-              <span>全局角色圣经 ({characters.length})</span>
+            <div className="flex items-center justify-between gap-2 text-sm font-medium text-white">
+              <div className="flex items-center gap-2">
+                <Users className="h-4 w-4 text-studio-amber" />
+                <span>角色音色 ({characters.length})</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowCharAdvanced((v) => !v)}
+                className="text-[10px] font-normal text-zinc-500 hover:text-zinc-200"
+              >
+                {showCharAdvanced ? "收起引擎设置" : "高级"}
+              </button>
             </div>
             <form onSubmit={handleAddCharacter} className="flex gap-2">
               <input
@@ -839,27 +927,10 @@ export function ScriptStudioWorkspace() {
                         </button>
                       </div>
                     </div>
-                    {/* Row 2: TTS plugin + unified voice/reference selector side by side */}
-                    <div className="grid grid-cols-2 gap-1.5">
+                    {/* Row 2: Sensory Voice Card picker (default) + optional TTS plugin override */}
+                    <div className={showCharAdvanced ? "grid grid-cols-2 gap-1.5" : ""}>
                       <select
-                        className="studio-input min-w-0 py-1 text-[10px]"
-                        value={ch.preferred_tts_plugin_id ?? ""}
-                        onChange={(e) =>
-                          void handleUpdateChar(ch.character_id, {
-                            preferred_tts_plugin_id: e.target.value || null,
-                          })
-                        }
-                        title="推荐 TTS 插件"
-                      >
-                        <option value="">默认引擎</option>
-                        {ttsPlugins.map((p) => (
-                          <option key={p.plugin_id} value={p.plugin_id}>
-                            {p.name}
-                          </option>
-                        ))}
-                      </select>
-                      <select
-                        className="studio-input min-w-0 py-1 text-[10px]"
+                        className="studio-input w-full min-w-0 py-1 text-[10px]"
                         value={unifiedVoiceVal}
                         onChange={(e) => {
                           const val = e.target.value;
@@ -884,11 +955,11 @@ export function ScriptStudioWorkspace() {
                             });
                           }
                         }}
-                        title="选择参考音色母带或预设音色 ID"
+                        title="按听感选择音色卡或录制参考音母带"
                       >
-                        <option value="">默认音色</option>
+                        <option value="">自动匹配音色卡</option>
                         {voiceAssets.length > 0 && (
-                          <optgroup label="参考音色母带">
+                          <optgroup label="自录/上传参考音">
                             {voiceAssets.map((v) => (
                               <option key={`asset:${v.media_asset_id}`} value={`asset:${v.media_asset_id}`}>
                                 {v.name}
@@ -896,14 +967,33 @@ export function ScriptStudioWorkspace() {
                             ))}
                           </optgroup>
                         )}
-                        <optgroup label="预设音色 ID">
-                          {PRESET_VOICE_OPTIONS.filter((v) => v.id).map((v) => (
-                            <option key={`preset:${v.id}`} value={`preset:${v.id}`}>
-                              {v.label}
+                        <optgroup label="听感音色卡">
+                          {VOICE_CARDS.map((card) => (
+                            <option key={`preset:${card.voiceId}`} value={`preset:${card.voiceId}`}>
+                              {card.label}
                             </option>
                           ))}
                         </optgroup>
                       </select>
+                      {showCharAdvanced && (
+                        <select
+                          className="studio-input min-w-0 py-1 text-[10px]"
+                          value={ch.preferred_tts_plugin_id ?? ""}
+                          onChange={(e) =>
+                            void handleUpdateChar(ch.character_id, {
+                              preferred_tts_plugin_id: e.target.value || null,
+                            })
+                          }
+                          title="指定底层语音引擎（留空则自动选择）"
+                        >
+                          <option value="">自动引擎</option>
+                          {ttsPlugins.map((p) => (
+                            <option key={p.plugin_id} value={p.plugin_id}>
+                              {p.name}
+                            </option>
+                          ))}
+                        </select>
+                      )}
                     </div>
                   </div>
                 );
@@ -915,19 +1005,16 @@ export function ScriptStudioWorkspace() {
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2 text-sm font-medium text-white">
                 <Wand2 className="h-4 w-4 text-studio-accent" />
-                <span>导入剧本 · LLM 拆解</span>
+                <span>粘贴稿件 · AI 分场</span>
               </div>
-              <select
-                className="studio-input py-1 text-[11px]"
-                value={selectedLlmId}
-                onChange={(e) => setSelectedLlmId(e.target.value)}
+              <button
+                type="button"
+                onClick={() => setShowImportAdvanced((v) => !v)}
+                className="inline-flex items-center gap-0.5 text-[10px] text-zinc-500 hover:text-zinc-200"
               >
-                {llmPlugins.map((p) => (
-                  <option key={p.plugin_id} value={p.plugin_id}>
-                    {p.plugin_id}
-                  </option>
-                ))}
-              </select>
+                {showImportAdvanced ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
+                高级引擎设置
+              </button>
             </div>
             {currentProject?.mode === "radio_program" && (
               <div className="space-y-1.5">
@@ -953,30 +1040,67 @@ export function ScriptStudioWorkspace() {
               onChange={(e) => setRawScript(e.target.value)}
               placeholder="每行格式：角色：台词"
             />
-            <div className="grid grid-cols-2 gap-1 rounded-lg border border-studio-border bg-studio-bg p-0.5 text-[11px]">
-              {([
-                ["per_line", "逐句精配 (MiniMax)"],
-                ["seed_audio_omni", "SeedAudio 1.5 场次直出"],
-              ] as const).map(([val, lbl]) => (
-                <button
-                  key={val}
-                  type="button"
-                  onClick={() => setProductionMode(val)}
-                  className={`rounded-md py-1 font-medium transition ${
-                    productionMode === val
-                      ? "bg-studio-accent/20 text-studio-accent"
-                      : "text-zinc-400 hover:text-white"
-                  }`}
-                >
-                  {lbl}
-                </button>
-              ))}
-            </div>
+            {showImportAdvanced && (
+              <div className="space-y-2 rounded-lg border border-studio-border bg-studio-bg p-2.5">
+                <div className="grid grid-cols-2 gap-1 rounded-md border border-studio-border bg-[#0b0d11] p-0.5 text-[10px]">
+                  {([
+                    ["per_line", "逐句精细配音"],
+                    ["seed_audio_omni", "多角色整场连演"],
+                  ] as const).map(([val, lbl]) => (
+                    <button
+                      key={val}
+                      type="button"
+                      onClick={() => setProductionMode(val)}
+                      className={`rounded py-1 font-medium transition ${
+                        productionMode === val
+                          ? "bg-studio-accent/20 text-studio-accent"
+                          : "text-zinc-400 hover:text-white"
+                      }`}
+                    >
+                      {lbl}
+                    </button>
+                  ))}
+                </div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <select
+                    className="studio-input min-w-0 py-1 text-[10px]"
+                    value={selectedLlmId}
+                    onChange={(e) => setSelectedLlmId(e.target.value)}
+                    title="分场模型"
+                  >
+                    {llmPlugins.map((p) => (
+                      <option key={p.plugin_id} value={p.plugin_id}>
+                        分场：{p.name}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    className="studio-input min-w-0 py-1 text-[10px]"
+                    value={selectedTtsId}
+                    onChange={(e) => setSelectedTtsId(e.target.value)}
+                    title="默认语音引擎"
+                  >
+                    {ttsPlugins.map((p) => (
+                      <option key={p.plugin_id} value={p.plugin_id}>
+                        配音：{p.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+            )}
             {/* In-place Skill Capsules & Layer-3 Template Picker */}
             <div className="space-y-1.5 rounded-lg border border-violet-500/25 bg-violet-500/[0.05] p-2">
               <div className="flex items-center justify-between gap-2">
-                <span className="text-[10px] font-medium text-violet-200">
-                  已挂载 Skill（{segmentSkillIds.length}）：
+                <span className="inline-flex items-center gap-1 text-[10px] font-medium text-violet-200">
+                  已挂载 Skill（{segmentSkillIds.length}）
+                  <Link
+                    href="/prompts"
+                    title="前往工作台设置编辑提示词与 Skill"
+                    className="text-zinc-500 hover:text-violet-200"
+                  >
+                    <Settings className="h-3 w-3" />
+                  </Link>
                 </span>
                 <select
                   className="rounded border border-[#2a2f3b] bg-[#14171e] px-1.5 py-0.5 text-[10px] text-zinc-200 outline-none"
@@ -1027,7 +1151,7 @@ export function ScriptStudioWorkspace() {
               className="studio-btn-primary w-full text-xs"
             >
               <Sparkles className="h-3.5 w-3.5" />
-              <span>{busyGlobal ? "拆解中..." : "调用 LLM 分割画本"}</span>
+              <span>{busyGlobal ? "分场中..." : "AI 自动分场"}</span>
             </button>
             {suggestions.length > 0 && (
               <div className="rounded-lg border border-studio-accent/30 bg-studio-accent/5 p-2.5 text-[11px] text-slate-300">
@@ -1044,18 +1168,6 @@ export function ScriptStudioWorkspace() {
         <section className="space-y-4 lg:col-span-8">
           <div className="studio-card flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-xs">
             <div className="flex flex-wrap items-center gap-2">
-              <span className="text-slate-400">逐句 TTS：</span>
-              <select
-                className="studio-input py-1 text-xs"
-                value={selectedTtsId}
-                onChange={(e) => setSelectedTtsId(e.target.value)}
-              >
-                {ttsPlugins.map((p) => (
-                  <option key={p.plugin_id} value={p.plugin_id}>
-                    {p.name} ({p.plugin_id})
-                  </option>
-                ))}
-              </select>
               <button
                 type="button"
                 onClick={() => {
@@ -1161,8 +1273,8 @@ export function ScriptStudioWorkspace() {
           )}
 
           {!scriptPresent || scriptPresent.scenes.length === 0 ? (
-            <div className="studio-card flex h-64 items-center justify-center text-sm text-slate-500">
-              请在左侧粘贴剧本并点击「调用 LLM 分割画本」，或点击上方「新建场次」。
+            <div className="studio-card flex h-44 items-center justify-center text-sm text-slate-500">
+              请在左侧粘贴稿件并点击「AI 自动分场」，或点击上方「新建场次」。
             </div>
           ) : (
             scriptPresent.scenes.map((scene, sceneIdx) => {
@@ -2218,6 +2330,9 @@ export function ScriptStudioWorkspace() {
             })
           )}
         </section>
+      </div>
+      </div>
+      )}
       </div>
     </div>
   );

@@ -15,7 +15,7 @@ from vox_contracts import ReviewAnnotation, ReviewStage, ReviewStatus, TimelineJ
 from ..core.database import yield_session
 from ..core.security import (
     AuthenticatedUser,
-    ensure_stage_advance_permission,
+    ensure_project_review_permission,
     get_optional_user,
     record_audit_log,
 )
@@ -234,7 +234,7 @@ async def advance_review_stage(
     else:
         next_stage = _STAGE_ORDER[min(len(_STAGE_ORDER) - 1, cur_idx + 1)]
 
-    ensure_stage_advance_permission(user, next_stage.value)
+    await ensure_project_review_permission(session, ep.project_id, user, next_stage.value)
 
     next_idx = _STAGE_ORDER.index(next_stage)
     is_forward = next_idx > cur_idx
@@ -346,6 +346,44 @@ async def get_plugin_metering(
         for r in (await session.execute(recent_stmt)).scalars().all()
     ]
 
+    by_user_stmt = select(
+        PluginUsageLogRow.user_id,
+        func.count(PluginUsageLogRow.id),
+        func.coalesce(func.sum(PluginUsageLogRow.audio_duration_ms), 0),
+        func.coalesce(func.sum(PluginUsageLogRow.estimated_cost_usd), 0.0),
+    )
+    if base_where:
+        by_user_stmt = by_user_stmt.where(*base_where)
+    by_user_stmt = by_user_stmt.group_by(PluginUsageLogRow.user_id)
+    by_user = [
+        {
+            "user_id": uid or "system",
+            "call_count": int(cnt),
+            "total_audio_duration_ms": int(dur),
+            "estimated_cost_usd": round(float(cost), 4),
+        }
+        for uid, cnt, dur, cost in (await session.execute(by_user_stmt)).all()
+    ]
+
+    by_group_stmt = select(
+        PluginUsageLogRow.group_id,
+        func.count(PluginUsageLogRow.id),
+        func.coalesce(func.sum(PluginUsageLogRow.audio_duration_ms), 0),
+        func.coalesce(func.sum(PluginUsageLogRow.estimated_cost_usd), 0.0),
+    )
+    if base_where:
+        by_group_stmt = by_group_stmt.where(*base_where)
+    by_group_stmt = by_group_stmt.group_by(PluginUsageLogRow.group_id)
+    by_group = [
+        {
+            "group_id": gid or "grp-default",
+            "call_count": int(cnt),
+            "total_audio_duration_ms": int(dur),
+            "estimated_cost_usd": round(float(cost), 4),
+        }
+        for gid, cnt, dur, cost in (await session.execute(by_group_stmt)).all()
+    ]
+
     return {
         "totals": {
             "total_calls": int(total_calls),
@@ -356,5 +394,7 @@ async def get_plugin_metering(
             "estimated_cost_usd": round(float(total_cost), 4),
         },
         "by_plugin": by_plugin,
+        "by_user": by_user,
+        "by_group": by_group,
         "recent_logs": recent_logs,
     }

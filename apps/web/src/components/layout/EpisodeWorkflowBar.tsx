@@ -1,0 +1,218 @@
+"use client";
+
+import type { Project } from "@voxstudio/contracts";
+import {
+  AlertCircle,
+  ArrowLeft,
+  Check,
+  ClipboardCheck,
+  FileText,
+  Loader2,
+  Lock,
+  SlidersHorizontal,
+  Workflow,
+} from "lucide-react";
+import { useRouter } from "next/navigation";
+
+import type { AutoSaveStatus } from "@/lib/useAutoSave";
+
+export type EpisodeStepKey = "script" | "canvas" | "timeline" | "review";
+
+interface StepDef {
+  key: EpisodeStepKey;
+  num: string;
+  label: string;
+  path: string;
+  optional?: boolean;
+  icon: typeof FileText;
+}
+
+const STEPS: StepDef[] = [
+  { key: "script", num: "①", label: "剧本与配音", path: "/script", icon: FileText },
+  { key: "canvas", num: "②", label: "导演画布", path: "/canvas", optional: true, icon: Workflow },
+  { key: "timeline", num: "③", label: "多轨精剪", path: "/timeline", icon: SlidersHorizontal },
+  { key: "review", num: "④", label: "审片与导出", path: "/review", icon: ClipboardCheck },
+];
+
+export interface EpisodeWorkflowBarProps {
+  activeStep: EpisodeStepKey;
+  projects: Project[];
+  projectId: string;
+  episodeId: string;
+  onSelectProject: (projectId: string, nextEpisodeId: string) => void;
+  onSelectEpisode: (episodeId: string) => void;
+  saveStatus?: AutoSaveStatus;
+  saveError?: string | null;
+  onRetrySave?: () => void;
+  onBeforeNavigate?: () => Promise<unknown> | unknown;
+  lockedByName?: string | null;
+  onTakeoverLock?: () => Promise<unknown> | unknown;
+  rightSlot?: React.ReactNode;
+}
+
+export function EpisodeWorkflowBar({
+  activeStep,
+  projects,
+  projectId,
+  episodeId,
+  onSelectProject,
+  onSelectEpisode,
+  saveStatus = "idle",
+  saveError,
+  onRetrySave,
+  onBeforeNavigate,
+  lockedByName,
+  onTakeoverLock,
+  rightSlot,
+}: EpisodeWorkflowBarProps) {
+  const router = useRouter();
+  const currentProject = projects.find((p) => p.project_id === projectId) ?? null;
+
+  const navigate = async (href: string) => {
+    try {
+      await onBeforeNavigate?.();
+    } catch {
+      // Allow navigation even if flush surfaced a retryable warning
+    }
+    router.push(href);
+  };
+
+  const buildStepHref = (path: string) => {
+    if (!projectId) return path;
+    const qs = new URLSearchParams();
+    qs.set("projectId", projectId);
+    if (episodeId) qs.set("episodeId", episodeId);
+    return `${path}?${qs.toString()}`;
+  };
+
+  return (
+    <header className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-[#252934] bg-[#14161b] px-3">
+      {/* Left: Back to Portfolio + Compact Project / Episode Pill */}
+      <div className="flex min-w-0 shrink-0 items-center gap-2">
+        <button
+          type="button"
+          onClick={() => void navigate("/")}
+          className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md px-2 text-[11px] font-medium text-zinc-400 transition hover:bg-[#1e2129] hover:text-zinc-100"
+          title="返回作品集"
+        >
+          <ArrowLeft className="h-3.5 w-3.5" />
+          <span className="hidden xl:inline">作品集</span>
+        </button>
+
+        {projects.length > 0 && (
+          <div className="flex min-w-0 items-center gap-1 rounded-md border border-[#252934] bg-[#0e0f12] px-1.5 py-0.5">
+            <select
+              aria-label="切换项目"
+              className="max-w-[116px] truncate bg-transparent text-[11px] font-medium text-zinc-200 outline-none"
+              value={projectId}
+              onChange={(e) => {
+                const nextProj = projects.find((item) => item.project_id === e.target.value);
+                onSelectProject(e.target.value, nextProj?.episodes[0]?.episode_id ?? "");
+              }}
+            >
+              {projects.map((p) => (
+                <option key={p.project_id} value={p.project_id} className="bg-[#14161b]">
+                  {p.title}
+                </option>
+              ))}
+            </select>
+            <span className="text-zinc-600">/</span>
+            <select
+              aria-label="切换剧集"
+              className="max-w-[112px] truncate bg-transparent text-[11px] text-zinc-400 outline-none"
+              value={episodeId}
+              onChange={(e) => onSelectEpisode(e.target.value)}
+            >
+              {(currentProject?.episodes ?? []).map((ep) => (
+                <option key={ep.episode_id} value={ep.episode_id} className="bg-[#14161b]">
+                  EP{ep.episode_number} · {ep.title}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
+      </div>
+
+      {/* Center: Single-Episode 4-Step Workflow Strip */}
+      <nav aria-label="单集创作流程" className="flex shrink-0 items-center gap-0.5 rounded-lg border border-[#252934] bg-[#0e0f12] p-0.5">
+        {STEPS.map((st, idx) => {
+          const Icon = st.icon;
+          const isActive = st.key === activeStep;
+          return (
+            <div key={st.key} className="flex items-center">
+              <button
+                type="button"
+                onClick={() => {
+                  if (!isActive) void navigate(buildStepHref(st.path));
+                }}
+                className={`inline-flex h-7 items-center gap-1 rounded-md px-2.5 text-[11px] font-medium transition whitespace-nowrap ${
+                  isActive
+                    ? "bg-sky-500/20 text-sky-300 ring-1 ring-sky-500/40"
+                    : "text-zinc-400 hover:bg-[#1a1d24] hover:text-zinc-100"
+                }`}
+              >
+                <span className={isActive ? "text-sky-300" : "text-zinc-500"}>{st.num}</span>
+                <Icon className="hidden h-3 w-3 sm:inline" />
+                <span>{st.label}</span>
+                {st.optional && (
+                  <span className="hidden rounded bg-zinc-800 px-1 py-0 text-[9px] font-normal text-zinc-400 lg:inline">
+                    可选
+                  </span>
+                )}
+              </button>
+              {idx < STEPS.length - 1 && (
+                <span className="px-0.5 text-[10px] text-zinc-700">›</span>
+              )}
+            </div>
+          );
+        })}
+      </nav>
+
+      {/* Right: Soft Lock / Subtle Auto-Save Status + Page-Specific Primary Actions */}
+      <div className="flex min-w-0 shrink-0 items-center gap-2">
+        {lockedByName && (
+          <div className="inline-flex items-center gap-1.5 rounded-md border border-amber-500/45 bg-amber-500/15 px-2 py-0.5 text-[10px] text-amber-200">
+            <Lock className="h-3 w-3 shrink-0" />
+            <span className="whitespace-nowrap">{lockedByName}正在编辑 · 只读</span>
+            {onTakeoverLock && (
+              <button
+                type="button"
+                onClick={() => void onTakeoverLock()}
+                className="rounded bg-amber-400/25 px-1.5 py-0.5 font-medium text-amber-100 hover:bg-amber-400/40"
+              >
+                申请接管
+              </button>
+            )}
+          </div>
+        )}
+        {!lockedByName && saveStatus === "saving" && (
+          <span className="hidden items-center gap-1 text-[10px] text-zinc-400 md:inline-flex">
+            <Loader2 className="h-3 w-3 animate-spin" />
+            保存中…
+          </span>
+        )}
+        {saveStatus === "dirty" && (
+          <span className="hidden text-[10px] text-zinc-500 md:inline">待保存…</span>
+        )}
+        {saveStatus === "saved" && (
+          <span className="hidden items-center gap-0.5 text-[10px] text-zinc-500 md:inline-flex">
+            <Check className="h-3 w-3 text-emerald-500/80" />
+            已保存
+          </span>
+        )}
+        {saveStatus === "error" && (
+          <button
+            type="button"
+            onClick={onRetrySave}
+            title={saveError ?? "自动保存失败，点击重试"}
+            className="inline-flex items-center gap-1 rounded border border-rose-500/40 bg-rose-500/15 px-1.5 py-0.5 text-[10px] text-rose-300 hover:bg-rose-500/25"
+          >
+            <AlertCircle className="h-3 w-3" />
+            重试保存
+          </button>
+        )}
+        {rightSlot}
+      </div>
+    </header>
+  );
+}

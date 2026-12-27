@@ -30,7 +30,15 @@ from vox_contracts import (
 from vox_media_worker import ingest_audio_asset
 
 from ..core.database import yield_session
-from ..core.security import decrypt_secret, validate_external_url
+from ..core.security import (
+    AuthenticatedUser,
+    decrypt_secret,
+    get_optional_user,
+    get_user_group_ids,
+    is_system_admin,
+    record_audit_log,
+    validate_external_url,
+)
 from ..models.tables import MediaAssetRow, PluginConfigRow, PluginUsageLogRow
 from ..plugins.pipeline import media_row_to_dto, persist_media_asset_row, pull_audio_bytes
 from ..plugins.registry import PluginNotFoundError, PluginRegistryService
@@ -124,14 +132,15 @@ def _parse_http_range(range_header: str, total_size: int) -> tuple[int, int] | N
     return start, min(end, total_size - 1)
 
 
-@router.get("", response_model=list[MediaAsset])
+@router.get("")
 async def list_media_assets(
     kind: AssetKind | None = Query(default=None),
     project_id: str | None = Query(default=None),
     q: str | None = Query(default=None),
     limit: int = Query(default=100, ge=1, le=500),
     session: AsyncSession = Depends(get_db_session),
-) -> list[MediaAsset]:
+    current_user: AuthenticatedUser | None = Depends(get_optional_user),
+) -> list[dict[str, Any]]:
     stmt = select(MediaAssetRow)
     if kind is not None:
         stmt = stmt.where(MediaAssetRow.kind == kind.value)
@@ -139,9 +148,70 @@ async def list_media_assets(
         stmt = stmt.where(MediaAssetRow.project_id == project_id)
     stmt = stmt.order_by(MediaAssetRow.created_at.desc())
     rows = (await session.execute(stmt)).scalars().all()
+    if current_user is not None and not is_system_admin(current_user):
+        gids = set(await get_user_group_ids(session, current_user.user_id))
+        visible: list[MediaAssetRow] = []
+        for r in rows:
+            vis = r.visibility or "group"
+            if vis == "public" or not r.owner_id or r.owner_id == current_user.user_id:
+                visible.append(r)
+            elif vis == "group" and (not r.group_id or r.group_id in gids):
+                visible.append(r)
+        rows = visible
     if q:
         rows = [r for r in rows if _matches_query(r, q)]
-    return [media_row_to_dto(r) for r in rows[:limit]]
+    return [
+        {
+            **media_row_to_dto(r).model_dump(mode="json"),
+            "visibility": r.visibility or "group",
+            "owner_id": r.owner_id,
+            "group_id": r.group_id,
+        }
+        for r in rows[:limit]
+    ]
+
+
+class MediaVisibilityRequest(BaseModel):
+    visibility: Literal["private", "group", "public"]
+    group_id: str | None = None
+
+
+@router.patch("/{asset_id}/visibility")
+async def update_media_visibility(
+    asset_id: str,
+    payload: MediaVisibilityRequest,
+    session: AsyncSession = Depends(get_db_session),
+    current_user: AuthenticatedUser | None = Depends(get_optional_user),
+) -> dict[str, Any]:
+    row = await session.get(MediaAssetRow, asset_id)
+    if row is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Asset '{asset_id}' not found")
+    if (
+        current_user is not None
+        and not is_system_admin(current_user)
+        and row.owner_id
+        and row.owner_id != current_user.user_id
+    ):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="仅资产所有者或平台管理员可调整可见范围")
+    row.visibility = payload.visibility
+    if payload.group_id is not None:
+        row.group_id = payload.group_id
+    session.add(row)
+    record_audit_log(
+        session,
+        user=current_user,
+        action="media.visibility.update",
+        resource_type="media_asset",
+        resource_id=asset_id,
+        detail={"visibility": row.visibility, "group_id": row.group_id},
+    )
+    await session.commit()
+    return {
+        "media_asset_id": row.media_asset_id,
+        "visibility": row.visibility,
+        "owner_id": row.owner_id,
+        "group_id": row.group_id,
+    }
 
 
 @router.post("/search")
@@ -199,6 +269,7 @@ async def ingest_media(
     request: Request,
     session: AsyncSession = Depends(get_db_session),
     storage: StorageBackend = Depends(get_storage),
+    current_user: AuthenticatedUser | None = Depends(get_optional_user),
 ) -> MediaAsset:
     try:
         cfg = request.app.state.settings
@@ -222,6 +293,13 @@ async def ingest_media(
             copyright=payload.copyright,
         )
         await persist_media_asset_row(session, asset)
+        row = await session.get(MediaAssetRow, asset_id)
+        if row is not None and current_user is not None:
+            row.owner_id = current_user.user_id
+            gids = await get_user_group_ids(session, current_user.user_id)
+            row.group_id = gids[0] if gids else "grp-default"
+            session.add(row)
+            await session.commit()
         return asset
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc

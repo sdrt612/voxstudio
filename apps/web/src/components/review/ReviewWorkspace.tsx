@@ -24,6 +24,7 @@ import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 
+import { EpisodeWorkflowBar } from "@/components/layout/EpisodeWorkflowBar";
 import {
   api,
   getVideoStreamUrl,
@@ -317,48 +318,29 @@ export function ReviewWorkspace() {
   };
 
   return (
-    <div className="space-y-5">
+    <div className="flex h-full min-h-0 flex-col overflow-hidden bg-[#0e0f12] text-zinc-100">
+      <EpisodeWorkflowBar
+        activeStep="review"
+        projects={projects}
+        projectId={projectId}
+        episodeId={episodeId}
+        onSelectProject={(nextProjId, nextEpId) => {
+          setProjectId(nextProjId);
+          setEpisodeId(nextEpId);
+          useVoxStore.getState().setActiveSelection(nextProjId, nextEpId || null);
+        }}
+        onSelectEpisode={(nextEpId) => {
+          setEpisodeId(nextEpId);
+          useVoxStore.getState().setActiveSelection(projectId || null, nextEpId || null);
+        }}
+      />
+      <div className="daw-scroll min-h-0 flex-1 space-y-5 overflow-y-auto px-6 py-5">
       {/* Header */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-semibold text-white">广电三审三校 · Agent 质检 · 插件计量</h1>
-          <p className="text-sm text-slate-400">
-            音视频同步时间轴打点闭环 · 反向定位剧本/轨道 · 内建 Agent 校验 · 外部插件用量看板
-          </p>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <select
-            className="studio-input py-1.5 text-xs"
-            value={projectId}
-            onChange={(e) => {
-              const p = projects.find((item) => item.project_id === e.target.value);
-              const nextEpId = p?.episodes[0]?.episode_id ?? "";
-              setProjectId(e.target.value);
-              setEpisodeId(nextEpId);
-              useVoxStore.getState().setActiveSelection(e.target.value, nextEpId || null);
-            }}
-          >
-            {projects.map((p) => (
-              <option key={p.project_id} value={p.project_id}>
-                {p.title}
-              </option>
-            ))}
-          </select>
-          <select
-            className="studio-input py-1.5 text-xs"
-            value={episodeId}
-            onChange={(e) => {
-              setEpisodeId(e.target.value);
-              useVoxStore.getState().setActiveSelection(projectId || null, e.target.value || null);
-            }}
-          >
-            {(currentProject?.episodes ?? []).map((ep) => (
-              <option key={ep.episode_id} value={ep.episode_id}>
-                EP{ep.episode_number} · {ep.title}
-              </option>
-            ))}
-          </select>
-        </div>
+      <div>
+        <h1 className="text-xl font-semibold text-white">审片与导出</h1>
+        <p className="text-xs text-slate-400">
+          时间轴打点审校 · 广播响度与节奏体检 · 外部服务用量统计
+        </p>
       </div>
 
       {/* 5-Stage Broadcast Stepper */}
@@ -432,7 +414,7 @@ export function ReviewWorkspace() {
             tab === "agents" ? "bg-studio-accent text-slate-950" : "bg-studio-panel text-slate-300"
           }`}
         >
-          <Bot className="h-4 w-4" /> 剪辑指导与质检 Agent
+          <Bot className="h-4 w-4" /> AI 质检与节奏建议
         </button>
         <button
           type="button"
@@ -441,7 +423,7 @@ export function ReviewWorkspace() {
             tab === "metering" ? "bg-studio-accent text-slate-950" : "bg-studio-panel text-slate-300"
           }`}
         >
-          <BarChart3 className="h-4 w-4" /> 插件调用计量看板
+          <BarChart3 className="h-4 w-4" /> 用量统计
         </button>
       </div>
 
@@ -812,6 +794,7 @@ export function ReviewWorkspace() {
           </div>
         </div>
       )}
+      </div>
     </div>
   );
 }

@@ -22,7 +22,8 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import { api } from "@/lib/api";
+import { api, type ScopedSkillDTO } from "@/lib/api";
+import { useVoxStore } from "@/lib/store";
 
 const PROMPT_CATEGORY_LABELS: Record<PromptCategory, string> = {
   script_segment: "剧本拆场与分句",
@@ -48,6 +49,8 @@ const FORMAT_OPTIONS = [
 ];
 
 export function PromptSkillCenterWorkspace() {
+  const { activeProjectId } = useVoxStore();
+  const [scopeTab, setScopeTab] = useState<"project" | "user" | "system">("system");
   const [tab, setTab] = useState<"system" | "skills" | "templates">("system");
   const [prompts, setPrompts] = useState<SystemPromptTemplate[]>([]);
   const [skills, setSkills] = useState<CreationSkill[]>([]);
@@ -468,6 +471,33 @@ export function PromptSkillCenterWorkspace() {
         </div>
       </div>
 
+      {/* Scope Switcher Bar: Project / User / System */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-1 rounded-xl border border-[#242936] bg-[#101217] p-1 text-xs">
+          {([
+            ["project", activeProjectId ? `当前项目 (${activeProjectId.slice(-6)})` : "当前项目"],
+            ["user", "我的个人配置"],
+            ["system", "系统默认"],
+          ] as const).map(([key, lbl]) => (
+            <button
+              key={key}
+              type="button"
+              onClick={() => setScopeTab(key)}
+              className={`rounded-lg px-3 py-1 font-medium transition ${
+                scopeTab === key
+                  ? "bg-violet-500/25 text-violet-100 ring-1 ring-violet-400/40"
+                  : "text-zinc-400 hover:text-zinc-200"
+              }`}
+            >
+              {lbl}
+            </button>
+          ))}
+        </div>
+        <span className="text-[11px] text-zinc-500">
+          优先级：项目专属 ＞ 个人默认 ＞ 部门默认 ＞ 系统出厂默认
+        </span>
+      </div>
+
       {/* Layer Tabs */}
       <div className="flex flex-wrap items-center gap-1 rounded-xl border border-[#242936] bg-[#13161d] p-1 text-xs w-fit">
         {([
@@ -682,6 +712,46 @@ export function PromptSkillCenterWorkspace() {
                     {isNewSkill ? "新建 / 沉淀创作 Skill" : `编辑 Skill：${activeSkill?.name ?? ""}`}
                   </h2>
                   <div className="flex items-center gap-2">
+                    {!isNewSkill && activeSkill && (
+                      <>
+                        {activeProjectId && (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() =>
+                              void api
+                                .shareSkillToProject(activeSkill.skill_id, activeProjectId)
+                                .then((cloned) => {
+                                  setSkills((prev) => [cloned, ...prev]);
+                                  flash("已共享副本到当前项目");
+                                })
+                                .catch((err) => setError(err instanceof Error ? err.message : "共享失败"))
+                            }
+                            className="inline-flex h-8 items-center gap-1 rounded-lg border border-violet-500/35 bg-violet-500/10 px-2.5 text-xs text-violet-200 hover:bg-violet-500/20"
+                            title="克隆一份共享给当前项目全体成员"
+                          >
+                            ↗ 共享到当前项目
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() =>
+                            void api
+                              .bookmarkSkillToUser(activeSkill.skill_id)
+                              .then((cloned) => {
+                                setSkills((prev) => [cloned, ...prev]);
+                                flash("已收藏至「我的私有 Skill 库」");
+                              })
+                              .catch((err) => setError(err instanceof Error ? err.message : "收藏失败"))
+                          }
+                          className="inline-flex h-8 items-center gap-1 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 text-xs text-amber-200 hover:bg-amber-500/20"
+                          title="收藏一份到个人私有库"
+                        >
+                          ★ 收藏到我的库
+                        </button>
+                      </>
+                    )}
                     {!isNewSkill && activeSkill?.is_builtin && (
                       <button
                         type="button"

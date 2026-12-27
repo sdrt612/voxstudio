@@ -920,3 +920,342 @@ class AsyncJobService:
             },
         )
         return str(ar.id)
+
+    async def dispatch_quick_produce_job(
+        self,
+        session: AsyncSession,
+        *,
+        episode_id: str,
+        project_id: str,
+        raw_text: str,
+        style_preset: str = "auto",
+        production_mode: str = "auto",
+        skill_ids: list[str] | None = None,
+        llm_plugin_id: str | None = None,
+        tts_plugin_id: str | None = None,
+        apply_broadcast_packaging: bool = True,
+        created_by: str | None = None,
+    ) -> dict[str, Any]:
+        """One-click D-gear pipeline: segment -> default voices -> AI director -> audio -> timeline."""
+        job = await self.create_job(
+            session,
+            job_type="quick_produce",
+            project_id=project_id,
+            episode_id=episode_id,
+            created_by=created_by,
+            message="正在准备一键出初版...",
+        )
+        job_id = str(job.job_id)
+        effective_mode: str = "seed_audio_omni" if production_mode == "seed_audio_omni" else "per_line"
+
+        async def _bg() -> None:
+            from ..agents.canvas_director_agent import generate_ai_director_canvas
+            from ..routers.script import (
+                SegmentScriptRequest,
+                assign_default_sensory_voices,
+                run_script_segmentation,
+            )
+            from ..services.canvas_compiler import CompileCanvasRequest, compile_canvas_graph
+
+            storage: StorageBackend = self.app_state.storage
+            registry: PluginRegistryService = self.app_state.plugin_registry
+            pipeline: PluginPipelineService = self.app_state.plugin_pipeline
+            sem = asyncio.Semaphore(4)
+
+            try:
+                # Stage 1: Segment script into scenes & characters
+                await self.update_job(
+                    job_id,
+                    status="running",
+                    progress_pct=10,
+                    message="① 正在智能分场与识别角色...",
+                    result={"stage": "segment"},
+                )
+                async with self.app_state.session_factory() as s:
+                    ep = await s.get(EpisodeRow, episode_id)
+                    if ep is None:
+                        raise ValueError(f"Episode '{episode_id}' not found")
+                    seg_res = await run_script_segmentation(
+                        s,
+                        registry,
+                        ep,
+                        SegmentScriptRequest(
+                            raw_text=raw_text,
+                            llm_plugin_id=llm_plugin_id,
+                            auto_create_characters=True,
+                            production_mode=effective_mode,  # type: ignore[arg-type]
+                            skill_ids=skill_ids,
+                            style_preset=style_preset,  # type: ignore[arg-type]
+                        ),
+                    )
+                    ir_data = seg_res["script_ir"]
+
+                # Stage 2: Assign default sensory voices
+                await self.update_job(
+                    job_id,
+                    status="running",
+                    progress_pct=24,
+                    message="② 正在为角色自动匹配音色卡...",
+                    result={"stage": "voices"},
+                )
+                async with self.app_state.session_factory() as s:
+                    await assign_default_sensory_voices(s, project_id)
+
+                # Stage 3: Build AI-directed canvas graph
+                await self.update_job(
+                    job_id,
+                    status="running",
+                    progress_pct=36,
+                    message="③ 正在编排场景氛围与配乐音效...",
+                    result={"stage": "direct"},
+                )
+                async with self.app_state.session_factory() as s:
+                    await generate_ai_director_canvas(
+                        s,
+                        registry,
+                        episode_id,
+                        llm_plugin_id=llm_plugin_id,
+                        preserve_locked=False,
+                        auto_bind_assets=True,
+                        generation_mode=effective_mode,  # type: ignore[arg-type]
+                    )
+
+                # Stage 4: Synthesize pending dialogue & bind/generate music/SFX
+                ready_audio_count = 0
+                failed_audio_count = 0
+                async with self.app_state.session_factory() as s:
+                    ep = await s.get(EpisodeRow, episode_id)
+                    if ep is None:
+                        raise ValueError(f"Episode '{episode_id}' not found")
+                    graph = (
+                        CanvasGraph.model_validate(ep.canvas_graph_json)
+                        if ep.canvas_graph_json
+                        else CanvasGraph(episode_id=episode_id)
+                    )
+                    ir = (
+                        ScriptIR.model_validate(ep.script_ir_json)
+                        if ep.script_ir_json
+                        else ScriptIR.model_validate(ir_data)
+                    )
+                    node_map = {n.id: n for n in graph.nodes}
+                    voice_nodes_for_take: dict[str, list[dict[str, Any]]] = {}
+                    for edge in graph.edges:
+                        src = node_map.get(edge.source)
+                        dst = node_map.get(edge.target)
+                        if src and dst and src.type == CanvasNodeType.CHARACTER_VOICE_NODE and dst.type == CanvasNodeType.TAKE_COMPARE_NODE:
+                            voice_nodes_for_take.setdefault(dst.id, []).append(dict(src.data))
+                        elif src and dst and dst.type == CanvasNodeType.CHARACTER_VOICE_NODE and src.type == CanvasNodeType.TAKE_COMPARE_NODE:
+                            voice_nodes_for_take.setdefault(src.id, []).append(dict(dst.data))
+
+                    pending_takes = [
+                        n
+                        for n in graph.nodes
+                        if n.type == CanvasNodeType.TAKE_COMPARE_NODE
+                        and not list(n.data.get("takes") or [])
+                        and str(n.data.get("text") or "").strip()
+                    ]
+                    pending_music = [
+                        n
+                        for n in graph.nodes
+                        if n.type == CanvasNodeType.MUSIC_SFX_NODE
+                        and not n.data.get("media_asset_id")
+                    ]
+                    total_takes = max(1, len(pending_takes))
+                    done_takes = 0
+
+                    await self.update_job(
+                        job_id,
+                        status="running",
+                        progress_pct=42,
+                        message=f"④ 正在配音 0/{len(pending_takes)}...",
+                        result={"stage": "audio", "done": 0, "total": len(pending_takes)},
+                    )
+
+                    async def _synth_one(tn) -> None:
+                        nonlocal done_takes, ready_audio_count, failed_audio_count
+                        async with sem:
+                            try:
+                                async with self.app_state.session_factory() as ws:
+                                    vlist = voice_nodes_for_take.get(tn.id, [])
+                                    vbind = vlist[0] if vlist else {}
+                                    is_omni = tn.data.get("generation_mode") == "omni_scene"
+                                    chosen_plugin = (
+                                        tts_plugin_id
+                                        or tn.data.get("preferred_tts_plugin_id")
+                                        or vbind.get("preferred_tts_plugin_id")
+                                        or None
+                                    )
+                                    voice_id = vbind.get("voice_id") or vbind.get("voice_asset_id") or None
+                                    req_params: dict[str, Any] = {}
+                                    if is_omni:
+                                        req_params["mode"] = "omni_scene"
+                                        req_params["scenario"] = str(tn.data.get("scenario") or "omni-dubbing")
+                                    req = TTSRequest(
+                                        text=str(tn.data.get("text") or "").strip(),
+                                        voice_id=str(voice_id) if voice_id else None,
+                                        emotion_tag=str(tn.data.get("emotion_tag") or "neutral"),
+                                        sample_rate=48000,
+                                        params=req_params,
+                                    )
+                                    res = await pipeline.synthesize_with_pipeline(
+                                        session=ws,
+                                        tts_request=req,
+                                        plugin_id=str(chosen_plugin) if chosen_plugin else None,
+                                        project_id=project_id,
+                                        asset_name=f"{episode_id}_{tn.data.get('line_id') or tn.id}",
+                                        run_asr_qa=False,
+                                    )
+                                    asset = res["media_asset"]
+                                    line = ensure_script_line(
+                                        ir,
+                                        line_id=str(tn.data.get("line_id") or "") or None,
+                                        character_name=str(tn.data.get("character_name") or "旁白"),
+                                        text=str(tn.data.get("text") or "").strip(),
+                                        emotion_tag=str(tn.data.get("emotion_tag") or "neutral"),
+                                    )
+                                    take = LineTake(
+                                        take_id=f"take-{uuid.uuid4().hex[:8]}",
+                                        plugin_id=res["plugin_id"],
+                                        media_asset_id=asset["media_asset_id"],
+                                        duration_ms=int(asset["duration_ms"]),
+                                        emotion_tag=line.emotion_tag,
+                                        speed_factor=line.speed_factor,
+                                        params={"voice_id": str(voice_id)} if voice_id else {},
+                                    )
+                                    line.takes.append(take)
+                                    line.active_take_id = take.take_id
+                                    tn.data["line_id"] = line.line_id
+                                    tn.data["takes"] = [t.model_dump(mode="json") for t in line.takes]
+                                    tn.data["active_take_id"] = take.take_id
+                                    tn.data["status"] = "ready"
+                                    ready_audio_count += 1
+                            except Exception as exc:
+                                tn.data["status"] = "error"
+                                tn.data["error_message"] = str(exc)
+                                failed_audio_count += 1
+                            finally:
+                                done_takes += 1
+                                pct = 42 + int((done_takes / total_takes) * 34)
+                                await self.update_job(
+                                    job_id,
+                                    status="running",
+                                    progress_pct=pct,
+                                    message=f"④ 正在配音 {done_takes}/{len(pending_takes)}...",
+                                    result={"stage": "audio", "done": done_takes, "total": len(pending_takes)},
+                                )
+
+                    await asyncio.gather(*[_synth_one(tn) for tn in pending_takes])
+
+                    await self.update_job(
+                        job_id,
+                        status="running",
+                        progress_pct=82,
+                        message="⑤ 正在铺设配乐与环境底噪...",
+                        result={"stage": "music"},
+                    )
+                    for mn in pending_music:
+                        try:
+                            tt_val = str(mn.data.get("track_type") or TrackType.BGM.value)
+                            kind = (
+                                AssetKind.BGM
+                                if tt_val == TrackType.BGM.value
+                                else AssetKind.ROOM_TONE
+                                if tt_val == TrackType.ROOM_TONE.value
+                                else AssetKind.SFX
+                            )
+                            q = str(mn.data.get("search_query") or mn.data.get("label") or kind.value)
+                            hits = await search_media_semantic(s, q, kinds=[kind.value], project_id=project_id, limit=1)
+                            if hits:
+                                row = hits[0][0]
+                                mn.data["media_asset_id"] = row.media_asset_id
+                                mn.data["media_name"] = row.name
+                                mn.data["duration_ms"] = int(row.duration_ms or 4000)
+                                mn.data["status"] = "ready"
+                                ready_audio_count += 1
+                            else:
+                                dur_ms = 4000 if kind == AssetKind.BGM else 3000 if kind == AssetKind.ROOM_TONE else 900
+                                freq = 110.0 if kind == AssetKind.BGM else 80.0 if kind == AssetKind.ROOM_TONE else 523.25
+                                amp = 0.04 if kind == AssetKind.ROOM_TONE else 0.14
+                                wav = generate_pcm24_wav_bytes(duration_ms=dur_ms, freq_hz=freq, amplitude=amp)
+                                asset_id = f"asset-{uuid.uuid4().hex[:12]}"
+                                label_name = str(mn.data.get("label") or f"{kind.value}_{asset_id[-4:]}")
+                                asset = await ingest_audio_asset(
+                                    wav,
+                                    storage,
+                                    asset_id=asset_id,
+                                    name=label_name,
+                                    kind=kind,
+                                    project_id=project_id,
+                                    input_ext=".wav",
+                                )
+                                await persist_media_asset_row(s, asset)
+                                mn.data["media_asset_id"] = asset.media_asset_id
+                                mn.data["media_name"] = asset.name
+                                mn.data["duration_ms"] = asset.duration_ms or dur_ms
+                                mn.data["status"] = "ready"
+                                ready_audio_count += 1
+                        except Exception as exc:
+                            mn.data["status"] = "error"
+                            mn.data["error_message"] = str(exc)
+                            failed_audio_count += 1
+
+                    ep.canvas_graph_json = dict(graph.model_dump(mode="json"))
+                    ep.script_ir_json = dict(ir.model_dump(mode="json"))
+                    ep.updated_at = _utc_now()
+                    s.add(ep)
+                    await s.commit()
+
+                # Stage 5: Compile into multi-track timeline
+                await self.update_job(
+                    job_id,
+                    status="running",
+                    progress_pct=92,
+                    message="⑥ 正在排入多轨时间轴...",
+                    result={"stage": "compile"},
+                )
+                async with self.app_state.session_factory() as s:
+                    ep = await s.get(EpisodeRow, episode_id)
+                    if ep is None:
+                        raise ValueError(f"Episode '{episode_id}' not found")
+                    tl = await compile_canvas_graph(
+                        s,
+                        pipeline,
+                        ep,
+                        CompileCanvasRequest(
+                            mode="incremental",
+                            auto_synthesize_missing=False,
+                            apply_broadcast_packaging=apply_broadcast_packaging,
+                            sync_review_notes=True,
+                        ),
+                    )
+                    clip_count = sum(len(t.clips) for t in tl.tracks)
+                    scene_count = len(ir.scenes)
+                    line_count = sum(len(sc.lines) for sc in ir.scenes)
+
+                await self.update_job(
+                    job_id,
+                    status="succeeded",
+                    progress_pct=100,
+                    message="初版节目已就绪，即将进入剪辑台试听",
+                    result={
+                        "stage": "done",
+                        "project_id": project_id,
+                        "episode_id": episode_id,
+                        "scene_count": scene_count,
+                        "line_count": line_count,
+                        "ready_audio_count": ready_audio_count,
+                        "failed_audio_count": failed_audio_count,
+                        "clip_count": clip_count,
+                    },
+                )
+            except Exception as exc:
+                await self.update_job(
+                    job_id,
+                    status="failed",
+                    message="一键出初版失败",
+                    error_message=str(exc),
+                    result={"stage": "error"},
+                )
+
+        self._track_task(_bg())
+        return job_row_to_dto(job)

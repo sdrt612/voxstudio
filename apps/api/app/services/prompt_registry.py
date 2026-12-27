@@ -10,7 +10,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from vox_contracts import CreationSkill, QuickPromptTemplate, SystemPromptTemplate
 
-from ..models.tables import CreationSkillRow, QuickPromptTemplateRow, SystemPromptRow
+from ..models.tables import (
+    CreationSkillRow,
+    QuickPromptTemplateRow,
+    SystemPromptOverrideRow,
+    SystemPromptRow,
+)
 
 _VAR_TOKEN_RE = re.compile(r"\{\{([a-zA-Z_][a-zA-Z0-9_]*)\}\}")
 
@@ -438,19 +443,84 @@ async def seed_builtin_prompts_and_skills(session: AsyncSession) -> None:
         await session.commit()
 
 
+async def resolve_system_prompt_detail(
+    session: AsyncSession,
+    prompt_key: str,
+    *,
+    project_id: str | None = None,
+    user_id: str | None = None,
+    group_id: str | None = None,
+) -> dict[str, Any]:
+    """Resolve effective system prompt by priority: project > user > group > system."""
+    await seed_builtin_prompts_and_skills(session)
+    base = await session.get(SystemPromptRow, prompt_key)
+    if base is None and prompt_key not in BUILTIN_SYSTEM_PROMPTS:
+        raise KeyError(f"Unknown system prompt key: {prompt_key}")
+
+    meta = BUILTIN_SYSTEM_PROMPTS.get(prompt_key, {})
+    default_content = str(meta.get("content") or (base.content if base else ""))
+    content = base.content if base is not None else default_content
+    effective_scope = "system"
+    effective_scope_id: str | None = None
+    has_override = False
+
+    candidates: list[tuple[str, str | None]] = [
+        ("project", project_id),
+        ("user", user_id),
+        ("group", group_id),
+    ]
+    for sc_type, sc_id in candidates:
+        if not sc_id:
+            continue
+        ov = (
+            await session.execute(
+                select(SystemPromptOverrideRow).where(
+                    SystemPromptOverrideRow.scope_type == sc_type,
+                    SystemPromptOverrideRow.scope_id == sc_id,
+                    SystemPromptOverrideRow.prompt_key == prompt_key,
+                )
+            )
+        ).scalars().first()
+        if ov is not None and ov.content.strip():
+            content = ov.content
+            effective_scope = sc_type
+            effective_scope_id = sc_id
+            has_override = True
+            break
+
+    return {
+        "prompt_key": prompt_key,
+        "title": base.title if base else str(meta.get("title") or prompt_key),
+        "category": base.category if base else str(meta.get("category") or "script_segment"),
+        "description": base.description if base else str(meta.get("description") or ""),
+        "content": content,
+        "default_content": default_content,
+        "variables": list(base.variables_json if base else meta.get("variables") or []),
+        "is_customized": has_override or (content.strip() != default_content.strip()),
+        "effective_scope": effective_scope,
+        "effective_scope_id": effective_scope_id,
+        "has_override": has_override,
+        "updated_at": (base.updated_at if base else _utc_now()).isoformat(),
+    }
+
+
 async def get_system_prompt(
     session: AsyncSession,
     prompt_key: str,
     variables: dict[str, str] | None = None,
+    *,
+    project_id: str | None = None,
+    user_id: str | None = None,
+    group_id: str | None = None,
 ) -> str:
-    row = await session.get(SystemPromptRow, prompt_key)
-    if row is not None and row.content.strip():
-        raw = row.content
-    elif prompt_key in BUILTIN_SYSTEM_PROMPTS:
-        raw = str(BUILTIN_SYSTEM_PROMPTS[prompt_key]["content"])
-    else:
-        raise KeyError(f"Unknown system prompt key: {prompt_key}")
-    return render_prompt_vars(raw, variables)
+    detail = await resolve_system_prompt_detail(
+        session,
+        prompt_key,
+        project_id=project_id,
+        user_id=user_id,
+        group_id=group_id,
+    )
+    return render_prompt_vars(str(detail["content"]), variables)
 
 
 async def get_skills_by_ids(session: AsyncSession, skill_ids: list[str] | None) -> list[CreationSkillRow]:

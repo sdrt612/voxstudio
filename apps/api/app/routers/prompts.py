@@ -22,7 +22,22 @@ from vox_contracts import (
 )
 
 from ..core.database import yield_session
-from ..models.tables import CreationSkillRow, QuickPromptTemplateRow, SystemPromptRow
+from ..core.security import (
+    PROJECT_EDIT_ROLES,
+    AuthenticatedUser,
+    get_optional_user,
+    get_user_group_ids,
+    is_system_admin,
+    require_project_access,
+    resolve_project_role,
+)
+from ..models.tables import (
+    CreationSkillRow,
+    ProjectRow,
+    QuickPromptTemplateRow,
+    SystemPromptOverrideRow,
+    SystemPromptRow,
+)
 from ..plugins.registry import PluginRegistryService
 from ..services.prompt_registry import (
     BUILTIN_CREATION_SKILLS,
@@ -34,6 +49,7 @@ from ..services.prompt_registry import (
     get_system_prompt,
     prompt_row_to_dto,
     quick_template_row_to_dto,
+    resolve_system_prompt_detail,
     seed_builtin_prompts_and_skills,
     skill_row_to_dto,
 )
@@ -61,6 +77,8 @@ def get_registry(request: Request) -> PluginRegistryService:
 
 class UpdateSystemPromptRequest(BaseModel):
     content: str = Field(min_length=1)
+    scope_type: Literal["system", "group", "project", "user"] = "system"
+    scope_id: str | None = None
 
 
 class CreateSkillRequest(BaseModel):
@@ -70,6 +88,8 @@ class CreateSkillRequest(BaseModel):
     description: str = ""
     content_md: str = Field(min_length=1)
     tags: list[str] = Field(default_factory=list)
+    scope_type: Literal["system", "group", "project", "user"] = "user"
+    scope_id: str | None = None
 
 
 class UpdateSkillRequest(BaseModel):
@@ -210,40 +230,159 @@ def _extract_json_dict(llm_res: dict[str, Any]) -> dict[str, Any] | None:
     return None
 
 
-@router.get("/system", response_model=list[SystemPromptTemplate])
+async def _can_edit_scoped(
+    session: AsyncSession,
+    user: AuthenticatedUser | None,
+    scope_type: str,
+    scope_id: str | None,
+    created_by: str | None = None,
+) -> bool:
+    if user is None:
+        return True
+    if scope_type == "system":
+        return is_system_admin(user)
+    if scope_type == "user":
+        return is_system_admin(user) or scope_id == user.user_id or created_by == user.user_id
+    if scope_type == "project" and scope_id:
+        role = await resolve_project_role(session, scope_id, user)
+        return is_system_admin(user) or (role in PROJECT_EDIT_ROLES)
+    if scope_type == "group" and scope_id:
+        return is_system_admin(user)
+    return is_system_admin(user)
+
+
+@router.get("/system")
 async def list_system_prompts(
+    project_id: str | None = Query(default=None),
+    group_id: str | None = Query(default=None),
     session: AsyncSession = Depends(get_db_session),
-) -> list[SystemPromptTemplate]:
+    user: AuthenticatedUser | None = Depends(get_optional_user),
+) -> list[dict[str, Any]]:
     await seed_builtin_prompts_and_skills(session)
-    rows = (await session.execute(select(SystemPromptRow))).scalars().all()
+    eff_group_id = group_id
+    if not eff_group_id and project_id:
+        proj = await session.get(ProjectRow, project_id)
+        if proj is not None:
+            eff_group_id = proj.group_id
     order = list(BUILTIN_SYSTEM_PROMPTS.keys())
-    rows_sorted = sorted(rows, key=lambda r: order.index(r.prompt_key) if r.prompt_key in order else 999)
-    return [prompt_row_to_dto(r) for r in rows_sorted]
+    rows = (await session.execute(select(SystemPromptRow))).scalars().all()
+    keys = sorted({r.prompt_key for r in rows}, key=lambda k: order.index(k) if k in order else 999)
+    return [
+        await resolve_system_prompt_detail(
+            session,
+            k,
+            project_id=project_id,
+            user_id=user.user_id if user else None,
+            group_id=eff_group_id,
+        )
+        for k in keys
+    ]
 
 
-@router.put("/system/{prompt_key}", response_model=SystemPromptTemplate)
+@router.put("/system/{prompt_key}")
 async def update_system_prompt(
     prompt_key: str,
     payload: UpdateSystemPromptRequest,
     session: AsyncSession = Depends(get_db_session),
-) -> SystemPromptTemplate:
+    user: AuthenticatedUser | None = Depends(get_optional_user),
+) -> dict[str, Any]:
     await seed_builtin_prompts_and_skills(session)
-    row = await session.get(SystemPromptRow, prompt_key)
-    if row is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"System prompt '{prompt_key}' not found")
-    row.content = payload.content.strip()
-    row.updated_at = _utc_now()
-    session.add(row)
+    scope_type = payload.scope_type
+    scope_id = payload.scope_id
+    if scope_type == "user":
+        scope_id = user.user_id if user else "usr-admin-seed"
+
+    if not await _can_edit_scoped(session, user, scope_type, scope_id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"无权编辑 {scope_type} 作用域的系统提示词",
+        )
+
+    if scope_type == "system":
+        row = await session.get(SystemPromptRow, prompt_key)
+        if row is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"System prompt '{prompt_key}' not found")
+        row.content = payload.content.strip()
+        row.updated_at = _utc_now()
+        session.add(row)
+        await session.commit()
+        await session.refresh(row)
+        return {
+            **prompt_row_to_dto(row).model_dump(mode="json"),
+            "effective_scope": "system",
+            "effective_scope_id": None,
+            "has_override": False,
+        }
+
+    if not scope_id:
+        raise HTTPException(status_code=400, detail=f"{scope_type} 作用域需要指定 scope_id")
+    ov = (
+        await session.execute(
+            select(SystemPromptOverrideRow).where(
+                SystemPromptOverrideRow.scope_type == scope_type,
+                SystemPromptOverrideRow.scope_id == scope_id,
+                SystemPromptOverrideRow.prompt_key == prompt_key,
+            )
+        )
+    ).scalars().first()
+    if ov is None:
+        ov = SystemPromptOverrideRow(
+            override_id=f"pov-{uuid.uuid4().hex[:10]}",
+            scope_type=scope_type,
+            scope_id=scope_id,
+            prompt_key=prompt_key,
+            content=payload.content.strip(),
+            created_by=user.user_id if user else None,
+            updated_at=_utc_now(),
+        )
+    else:
+        ov.content = payload.content.strip()
+        ov.updated_at = _utc_now()
+    session.add(ov)
     await session.commit()
-    await session.refresh(row)
-    return prompt_row_to_dto(row)
+    return await resolve_system_prompt_detail(
+        session,
+        prompt_key,
+        project_id=scope_id if scope_type == "project" else None,
+        user_id=scope_id if scope_type == "user" else (user.user_id if user else None),
+        group_id=scope_id if scope_type == "group" else None,
+    )
 
 
-@router.post("/system/{prompt_key}/reset", response_model=SystemPromptTemplate)
+@router.post("/system/{prompt_key}/reset")
 async def reset_system_prompt(
     prompt_key: str,
+    scope_type: Literal["system", "group", "project", "user"] = Query(default="system"),
+    scope_id: str | None = Query(default=None),
     session: AsyncSession = Depends(get_db_session),
-) -> SystemPromptTemplate:
+    user: AuthenticatedUser | None = Depends(get_optional_user),
+) -> dict[str, Any]:
+    if scope_type == "user":
+        scope_id = user.user_id if user else "usr-admin-seed"
+    if not await _can_edit_scoped(session, user, scope_type, scope_id):
+        raise HTTPException(status_code=403, detail=f"无权重置 {scope_type} 作用域的系统提示词")
+
+    if scope_type != "system" and scope_id:
+        ov = (
+            await session.execute(
+                select(SystemPromptOverrideRow).where(
+                    SystemPromptOverrideRow.scope_type == scope_type,
+                    SystemPromptOverrideRow.scope_id == scope_id,
+                    SystemPromptOverrideRow.prompt_key == prompt_key,
+                )
+            )
+        ).scalars().first()
+        if ov is not None:
+            await session.delete(ov)
+            await session.commit()
+        return await resolve_system_prompt_detail(
+            session,
+            prompt_key,
+            project_id=scope_id if scope_type == "project" else None,
+            user_id=user.user_id if user else None,
+            group_id=scope_id if scope_type == "group" else None,
+        )
+
     spec = BUILTIN_SYSTEM_PROMPTS.get(prompt_key)
     if spec is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"No builtin default for '{prompt_key}'")
@@ -264,15 +403,23 @@ async def reset_system_prompt(
     session.add(row)
     await session.commit()
     await session.refresh(row)
-    return prompt_row_to_dto(row)
+    return {
+        **prompt_row_to_dto(row).model_dump(mode="json"),
+        "effective_scope": "system",
+        "effective_scope_id": None,
+        "has_override": False,
+    }
 
 
-@router.get("/skills", response_model=list[CreationSkill])
+@router.get("/skills")
 async def list_skills(
     category: str | None = Query(default=None),
     program_format: str | None = Query(default=None),
+    project_id: str | None = Query(default=None),
+    scope: str | None = Query(default=None),
     session: AsyncSession = Depends(get_db_session),
-) -> list[CreationSkill]:
+    user: AuthenticatedUser | None = Depends(get_optional_user),
+) -> list[dict[str, Any]]:
     await seed_builtin_prompts_and_skills(session)
     stmt = select(CreationSkillRow).order_by(CreationSkillRow.is_builtin.desc(), CreationSkillRow.updated_at.desc())
     if category:
@@ -280,14 +427,50 @@ async def list_skills(
     rows = (await session.execute(stmt)).scalars().all()
     if program_format:
         rows = [r for r in rows if program_format in (r.program_formats_json or [])]
-    return [skill_row_to_dto(r) for r in rows]
+
+    gids = set(await get_user_group_ids(session, user.user_id)) if user else set()
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        st = r.scope_type or "system"
+        sid = r.scope_id
+        # Visibility filter
+        visible = False
+        if st == "system":
+            visible = True
+        elif st == "group":
+            visible = is_system_admin(user) or (sid in gids)
+        elif st == "project":
+            visible = bool(project_id and sid == project_id) or is_system_admin(user)
+            if not visible and sid and user is not None:
+                visible = (await resolve_project_role(session, sid, user)) is not None and not project_id
+        elif st == "user":
+            visible = user is None or sid == user.user_id or r.created_by == user.user_id
+        if not visible:
+            continue
+        if scope and st != scope:
+            continue
+        dto = skill_row_to_dto(r).model_dump(mode="json")
+        dto["scope_type"] = st
+        dto["scope_id"] = sid
+        dto["created_by"] = r.created_by
+        dto["can_edit"] = await _can_edit_scoped(session, user, st, sid, r.created_by)
+        out.append(dto)
+    return out
 
 
-@router.post("/skills", response_model=CreationSkill, status_code=status.HTTP_201_CREATED)
+@router.post("/skills", status_code=status.HTTP_201_CREATED)
 async def create_skill(
     payload: CreateSkillRequest,
     session: AsyncSession = Depends(get_db_session),
-) -> CreationSkill:
+    user: AuthenticatedUser | None = Depends(get_optional_user),
+) -> dict[str, Any]:
+    st = payload.scope_type
+    sid = payload.scope_id
+    if st == "user":
+        sid = user.user_id if user else "usr-admin-seed"
+    if not await _can_edit_scoped(session, user, st, sid):
+        raise HTTPException(status_code=403, detail=f"无权在 {st} 作用域创建 Skill")
+
     row = CreationSkillRow(
         skill_id=f"skill-{uuid.uuid4().hex[:10]}",
         name=payload.name.strip(),
@@ -298,12 +481,88 @@ async def create_skill(
         content_md=payload.content_md.strip(),
         tags_json=[str(t).strip() for t in payload.tags if str(t).strip()],
         is_builtin=False,
+        scope_type=st,
+        scope_id=sid,
+        created_by=user.user_id if user else None,
         updated_at=_utc_now(),
     )
     session.add(row)
     await session.commit()
     await session.refresh(row)
-    return skill_row_to_dto(row)
+    dto = skill_row_to_dto(row).model_dump(mode="json")
+    dto.update({"scope_type": st, "scope_id": sid, "created_by": row.created_by, "can_edit": True})
+    return dto
+
+
+class ShareSkillRequest(BaseModel):
+    project_id: str
+
+
+@router.post("/skills/{skill_id}/share-to-project", status_code=status.HTTP_201_CREATED)
+async def share_skill_to_project(
+    skill_id: str,
+    payload: ShareSkillRequest,
+    session: AsyncSession = Depends(get_db_session),
+    user: AuthenticatedUser | None = Depends(get_optional_user),
+) -> dict[str, Any]:
+    src = await session.get(CreationSkillRow, skill_id)
+    if src is None:
+        raise HTTPException(status_code=404, detail="Skill not found")
+    await require_project_access(session, payload.project_id, user, allowed_roles=PROJECT_EDIT_ROLES)
+    clone = CreationSkillRow(
+        skill_id=f"skill-{uuid.uuid4().hex[:10]}",
+        name=src.name,
+        slug=_slugify(src.name),
+        category=src.category,
+        program_formats_json=list(src.program_formats_json or []),
+        description=src.description,
+        content_md=src.content_md,
+        tags_json=list(src.tags_json or []),
+        is_builtin=False,
+        scope_type="project",
+        scope_id=payload.project_id,
+        created_by=user.user_id if user else None,
+        updated_at=_utc_now(),
+    )
+    session.add(clone)
+    await session.commit()
+    await session.refresh(clone)
+    dto = skill_row_to_dto(clone).model_dump(mode="json")
+    dto.update({"scope_type": "project", "scope_id": payload.project_id, "created_by": clone.created_by, "can_edit": True})
+    return dto
+
+
+@router.post("/skills/{skill_id}/bookmark", status_code=status.HTTP_201_CREATED)
+async def bookmark_skill_to_user(
+    skill_id: str,
+    session: AsyncSession = Depends(get_db_session),
+    user: AuthenticatedUser | None = Depends(get_optional_user),
+) -> dict[str, Any]:
+    src = await session.get(CreationSkillRow, skill_id)
+    if src is None:
+        raise HTTPException(status_code=404, detail="Skill not found")
+    uid = user.user_id if user else "usr-admin-seed"
+    clone = CreationSkillRow(
+        skill_id=f"skill-{uuid.uuid4().hex[:10]}",
+        name=src.name,
+        slug=_slugify(src.name),
+        category=src.category,
+        program_formats_json=list(src.program_formats_json or []),
+        description=src.description,
+        content_md=src.content_md,
+        tags_json=list(src.tags_json or []),
+        is_builtin=False,
+        scope_type="user",
+        scope_id=uid,
+        created_by=uid,
+        updated_at=_utc_now(),
+    )
+    session.add(clone)
+    await session.commit()
+    await session.refresh(clone)
+    dto = skill_row_to_dto(clone).model_dump(mode="json")
+    dto.update({"scope_type": "user", "scope_id": uid, "created_by": uid, "can_edit": True})
+    return dto
 
 
 @router.patch("/skills/{skill_id}", response_model=CreationSkill)

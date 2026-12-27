@@ -30,10 +30,17 @@ class Settings(BaseSettings):
     rustfs_region: str = "us-east-1"
 
     plugin_secret_key: str = "dev-change-me-in-production"
+    auth_mode: Literal["single_user", "strict"] = "single_user"
     require_auth: bool = False
-    jwt_expire_minutes: int = 720
+    jwt_expire_minutes: int = 30
+    access_token_expire_minutes: int = 30
+    refresh_token_expire_days: int = 14
+    auto_seed_default_admin: bool = True
     default_admin_username: str = "admin"
     default_admin_password: str = "voxstudio_admin_dev"
+    oidc_issuer_url: str = ""
+    oidc_client_id: str = ""
+    oidc_client_secret: str = ""
     allow_private_plugin_urls: bool = False
     ssrf_allowed_hosts: str = ""
 
@@ -42,6 +49,11 @@ class Settings(BaseSettings):
 
     storage_backend: Literal["rustfs", "memory"] = "rustfs"
     limiter_backend: Literal["valkey", "memory"] = "valkey"
+
+    def effective_auth_mode(self) -> Literal["single_user", "strict"]:
+        if self.require_auth or self.auth_mode == "strict":
+            return "strict"
+        return "single_user"
 
     def ssrf_allowlist(self) -> tuple[str, ...]:
         return tuple(

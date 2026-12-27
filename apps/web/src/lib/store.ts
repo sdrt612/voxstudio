@@ -3,6 +3,34 @@
 import type { Project, ScriptIR, TimelineJSON } from "@voxstudio/contracts";
 import { create } from "zustand";
 
+import {
+  resolveKeybindings,
+  type KeybindingMap,
+  type KeybindingsPresetId,
+} from "@/lib/keybindings";
+
+export interface StoreUserPreferences {
+  user_id?: string;
+  keybindings_preset: KeybindingsPresetId | string;
+  keybindings: Record<string, string>;
+  editor_prefs: {
+    sidebar_expanded?: boolean;
+    default_magnetic?: boolean;
+    default_playback_rate?: number;
+    clip_editor_height?: number;
+    [key: string]: unknown;
+  };
+}
+
+export interface StoreAuthUser {
+  user_id: string;
+  username: string;
+  display_name: string;
+  role: string;
+  is_system_admin?: boolean;
+  groups?: Array<{ group_id: string; name: string; group_role: string }>;
+}
+
 export const ACTIVE_SELECTION_STORAGE_KEY = "voxstudio.active.selection";
 
 export interface StoredActiveSelection {
@@ -61,6 +89,18 @@ interface VoxStudioState {
   setActiveSelection: (projectId: string | null, episodeId: string | null) => void;
   hydrateActiveSelection: () => void;
 
+  // Private-Cloud Auth & Cloud-Roamed Personal Preferences
+  currentUser: StoreAuthUser | null;
+  authMode: "single_user" | "strict";
+  needsSetup: boolean;
+  preferences: StoreUserPreferences;
+  keybindings: KeybindingMap;
+  setAuthSession: (
+    user: StoreAuthUser | null,
+    meta?: { authMode?: "single_user" | "strict"; needsSetup?: boolean },
+  ) => void;
+  setPreferences: (prefs: StoreUserPreferences) => void;
+
   // Global Opus preview audition player
   playingAssetId: string | null;
   playingTitle: string | null;
@@ -101,6 +141,31 @@ const MAX_HISTORY = 30;
 export const useVoxStore = create<VoxStudioState>((set) => ({
   activeProjectId: null,
   activeEpisodeId: null,
+  currentUser: null,
+  authMode: "single_user",
+  needsSetup: false,
+  preferences: {
+    keybindings_preset: "default",
+    keybindings: {},
+    editor_prefs: {
+      sidebar_expanded: false,
+      default_magnetic: true,
+      default_playback_rate: 1.0,
+      clip_editor_height: 320,
+    },
+  },
+  keybindings: resolveKeybindings("default", {}),
+  setAuthSession: (user, meta) =>
+    set((s) => ({
+      currentUser: user,
+      authMode: meta?.authMode ?? s.authMode,
+      needsSetup: meta?.needsSetup ?? s.needsSetup,
+    })),
+  setPreferences: (prefs) =>
+    set({
+      preferences: prefs,
+      keybindings: resolveKeybindings(prefs.keybindings_preset, prefs.keybindings),
+    }),
   setActiveSelection: (projectId, episodeId) => {
     if (typeof window !== "undefined") {
       try {

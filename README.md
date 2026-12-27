@@ -31,21 +31,25 @@ voxstudio/
 │   │   └── app/
 │   │       ├── agents/                # 内建 Agent 编排（AI 声音导演 canvas_director_agent / 剪辑节奏 / 广播质检 / 语义配乐）
 │   │       ├── routers/               # REST & SSE 路由（含 prompts.py 三层提示词与 Skill 中心）
-│   │       └── services/              # RustFS 存储、prompt_registry.py、canvas_compiler.py、delivery_package.py、DAW 导出
+│   │       └── services/              # RustFS 存储、edit_locks.py、prompt_registry.py、canvas_compiler.py、delivery_package.py、DAW 导出
 │   └── web/                           # Next.js 15 (App Router, PWA) 前端工作台
 │       └── src/
-│           ├── components/projects/   # 专辑级项目管理、封面/节目包装、栏目模板克隆与无损版本快照 (/)
-│           ├── components/script/     # 文音联动剧本台、HITL 场次编排与非台词音频环节 (/script)
+│           ├── app/invite/[token]/    # 内网免邮件一次性邀请链接入驻页 (/invite/[token])
+│           ├── components/layout/     # AppShell（3 项精简导航 + 工作台设置抽屉）与 EpisodeWorkflowBar 4 步条
+│           ├── components/projects/   # 专辑级项目管理、封面/节目包装、+ 成员弹窗与栏目模板克隆 (/)
+│           ├── components/script/     # QuickProduceHero 一键初版、voiceCards 听感音色卡与剧本台 (/script)
 │           ├── components/canvas/     # @xyflow/react L1/L2 两级无限画布与分镜表 (/canvas)
 │           ├── components/timeline/   # 专业全屏 Web DAW 多轨时间轴、ClipDetailEditor 单轨精修、调音台与右侧抽屉 (/timeline)
-│           ├── components/prompts/    # 三层可编辑提示词 & Skill 中心 (/prompts)
+│           ├── components/prompts/    # 三层四作用域可编辑提示词 & Skill 中心 (/prompts)
+│           ├── components/team/       # 私有云成员、邀请链接、用户组与配额、审计日志管理台 (/team)
+│           ├── components/preferences/# 个人快捷键预设与云端偏好漫游 (/preferences)
 │           ├── components/audio/      # 浏览器 48kHz WAV 麦克风直录组件 MicRecordButton
 │           ├── components/fx-rack/    # 底部横向单块效果器链（IR + 动态 VST + 5-8s Loop 试听）
 │           ├── components/audio-ui/   # 硬件级 SVG 旋钮 (RotaryKnob)、推子 (AudioFader) 与双声道真峰值/LUFS 表
 │           ├── components/review/     # 广电三审三校 / Agent / 插件计量看板 (/review)
-│           ├── components/assets/     # 声音确权与曲库音效资产库 (/assets)
+│           ├── components/assets/     # 声音确权、可见性隔离与曲库音效资产库 (/assets)
 │           ├── components/plugins/    # 插件注册中心配置台 (/plugins)
-│           └── lib/audio-engine/      # 纯 Web Audio API 多轨播放、IR Convolver 与 48kHz WAV 直录引擎
+│           └── lib/                   # api.ts（Refresh Cookie）、useAutoSave、useEpisodeLock、keybindings 与 audio-engine/
 ├── workers/
 │   └── media/                         # 纯 CPU 音频工程引擎（FFmpeg + Pedalboard + pyloudnorm + soundfile + Celery）
 ├── adapters/                          # 可选外部真实插件 HTTP 参考适配器（零 GPU 依赖）
@@ -70,7 +74,7 @@ voxstudio/
 
 | 服务 | 容器名 | 地址 | 说明 |
 | :--- | :--- | :--- | :--- |
-| Web 前端工作台 (PWA) | `voxstudio-web` | `http://localhost:3000`（冲突可设 `WEB_PORT`，本机当前为 `3100`） | `/`、`/script`、`/canvas`、`/timeline`、`/prompts`、`/review`、`/assets`、`/plugins` |
+| Web 前端工作台 (PWA) | `voxstudio-web` | `http://localhost:3000`（冲突可设 `WEB_PORT`，本机当前为 `3100`） | `/`、`/script`、`/canvas`、`/timeline`、`/prompts`、`/review`、`/assets`、`/plugins`、`/team`、`/preferences`、`/invite/[token]` |
 | FastAPI 核心服务 | `voxstudio-api` | `http://localhost:8000` | 健康检查 `/health`，Swagger 文档 `/docs` |
 | PostgreSQL 16 + pgvector | `voxstudio-postgres` | `localhost:5432` | `JSONB` 工程存储 + `vector` 扩展 |
 | RustFS S3 API | `voxstudio-rustfs` | `http://localhost:9000` | Path-Style S3 对象存储（默认桶 `voxstudio-media`） |
@@ -189,3 +193,5 @@ cd apps/api && ../../.venv/bin/alembic upgrade head
 - [x] **项目管理专辑级重构、`radio_program` 普通广播节目模式（1–6 主播）与全站选集联动**：新增封面上传/代理接口与 6 套预设渐变封面、Hero 详情头 + 分 Tab 视图（剧集/角色/节目包装 & Skill/算力计量）；扩展 `ProjectMode.RADIO_PROGRAM` 支持新闻/脱口秀/DJ 音乐/访谈及 1–6 位主播席位；`useVoxStore` 持久化选集状态并配合 URL 查询参数实现全站跨页面项目/剧集动态联动。
 - [x] **三层可编辑提示词 & Skill 中心（`/prompts`）与 HITL 自由编排剧本台**：系统级 LLM 提示词（8 条）、可插拔创作 Skill（5 条，支持 AI 总结沉淀）与第三层变量模板全面入库；剧本台解除整场直出只读锁，支持新建/重命名/拖拽排序/拆分/合并场次、脏标记提醒、同集整场直出与逐句精控混排、广播节目串联单目标时长统计及电台包装资产自动铺轨。
 - [x] **VoxStudio v2.0 生产套件**：剧本台就地嵌入已挂载 Skill 胶囊与 `套用模板` 下拉（第三层模板补齐数据库 CRUD 与恢复默认）；广播节目串联单支持非台词音频环节（歌曲/垫乐/片花/实录/连线）；新增浏览器 48kHz WAV 麦克风直录组件（`MicRecordButton`，覆盖角色参考音、音频环节、单句直录与多轨 `直录入轨`）；支持「设为栏目模板 / 从模板或上期克隆」；落地广电与新媒体一键合规交付包 ZIP（`-23 LUFS` WAV + `-16 LUFS` 含封面/章节 M4A + SRT/LRC + `%PDF-1.4`/HTML 签字报告）及智能卡时长助手。
+- [x] **v2.1 体验减法与「自动挡 + 手动挡」工作流**：空白剧集「一键生成初版节目」快车道（`/quick-produce`）、单集顶部 4 步步骤条（`EpisodeWorkflowBar`）、剧本直推剪辑台（`/script/push-to-timeline`）、全站 800ms 防抖静默自动保存（`useAutoSave`，移除全部手动保存按钮）、左侧 3 项极简主导航 + 左下角 `工作台设置` 抽屉、9 套听感音色卡、技术参数折叠与全站文案去技术化。
+- [x] **v2.1 本地私有云协作、四层配置与手感漫游**：`AUTH_MODE` 双模式（`single_user` / `strict`）、HttpOnly Refresh Cookie + 30m Access JWT、首次管理员初始化向导、免邮件一次性邀请链接（`/invite/[token]`）、OIDC 扩展口、用户组隔离与月度 AI 额度、6 档广电项目角色、Valkey 30s 软编辑锁 + 接管自动保护快照 + `EpisodeRow.version` 409 乐观锁、克隆音色可见性隔离（`private`/`group`/`public`）、四层作用域提示词/Skill（`project > user > group > system`）、个人快捷键预设与云端漫游（`/preferences`：剪映/Premiere/REAPER）以及修复侧栏跨页收起/展开一致性。

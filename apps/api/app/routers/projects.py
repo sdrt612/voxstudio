@@ -26,15 +26,26 @@ from vox_contracts import (
 )
 
 from ..core.database import yield_session
-from ..core.security import AuthenticatedUser, record_audit_log, require_roles
+from ..core.security import (
+    PROJECT_ROLES,
+    AuthenticatedUser,
+    get_optional_user,
+    get_user_group_ids,
+    is_system_admin,
+    record_audit_log,
+    require_project_access,
+    require_roles,
+)
 from ..models.tables import (
     CharacterBibleRow,
     EpisodeRow,
     EpisodeSnapshotRow,
     MediaAssetRow,
     PluginUsageLogRow,
+    ProjectMemberRow,
     ProjectRow,
     RenderJobRow,
+    UserRow,
 )
 from ..services.prompt_registry import FORMAT_DEFAULT_SKILLS
 from ..services.storage import StorageBackend
@@ -121,6 +132,8 @@ class ProjectCreateRequest(BaseModel):
     description: str = ""
     cover_preset: str | None = None
     members: list[ProjectMember] = Field(default_factory=list)
+    group_id: str | None = None
+    is_shared: bool = False
     create_initial_episode: bool = True
     initial_episode_title: str = "第 1 集"
     initial_hosts: list[str] = Field(default_factory=list, max_length=6)
@@ -352,10 +365,32 @@ def _character_row_to_dto(row: CharacterBibleRow) -> CharacterBible:
 
 @router.get("", response_model=list[Project])
 async def list_projects(
+    request: Request,
     session: AsyncSession = Depends(get_db_session),
+    current_user: AuthenticatedUser | None = Depends(get_optional_user),
 ) -> list[Project]:
     stmt = select(ProjectRow).order_by(ProjectRow.updated_at.desc())
     rows = (await session.execute(stmt)).scalars().all()
+    cfg = request.app.state.settings
+    if cfg.effective_auth_mode() == "strict" and current_user is not None and not is_system_admin(current_user):
+        gids = set(await get_user_group_ids(session, current_user.user_id))
+        pm_pids = set(
+            (
+                await session.execute(
+                    select(ProjectMemberRow.project_id).where(
+                        ProjectMemberRow.user_id == current_user.user_id
+                    )
+                )
+            ).scalars().all()
+        )
+        rows = [
+            r
+            for r in rows
+            if r.is_shared
+            or r.owner_id == current_user.user_id
+            or r.project_id in pm_pids
+            or (r.group_id and r.group_id in gids)
+        ]
     return [await _project_row_to_dto(session, r) for r in rows]
 
 
@@ -363,6 +398,7 @@ async def list_projects(
 async def create_project(
     payload: ProjectCreateRequest,
     session: AsyncSession = Depends(get_db_session),
+    current_user: AuthenticatedUser | None = Depends(get_optional_user),
 ) -> Project:
     now = _utc_now()
     project_id = f"proj-{uuid.uuid4().hex[:10]}"
@@ -385,6 +421,12 @@ async def create_project(
     if payload.broadcast_packaging is not None:
         radio_cfg["broadcast_packaging"] = payload.broadcast_packaging.model_dump(mode="json")
 
+    owner_id = current_user.user_id if current_user else None
+    group_id = payload.group_id
+    if not group_id and current_user is not None:
+        gids = await get_user_group_ids(session, current_user.user_id)
+        group_id = gids[0] if gids else "grp-default"
+
     row = ProjectRow(
         project_id=project_id,
         title=payload.title.strip(),
@@ -392,12 +434,25 @@ async def create_project(
         description=payload.description,
         cover_preset=payload.cover_preset,
         radio_config_json=radio_cfg or None,
+        group_id=group_id,
+        owner_id=owner_id,
+        is_shared=payload.is_shared,
         members_json=[m.model_dump(mode="json") for m in payload.members],
         created_at=now,
         updated_at=now,
     )
     session.add(row)
     await session.flush()
+    if owner_id and await session.get(UserRow, owner_id) is not None:
+        session.add(
+            ProjectMemberRow(
+                project_id=project_id,
+                user_id=owner_id,
+                project_role="producer",
+                added_by=owner_id,
+                created_at=now,
+            )
+        )
     if payload.create_initial_episode:
         ep_id = f"ep-{uuid.uuid4().hex[:10]}"
         session.add(
@@ -435,6 +490,123 @@ async def create_project(
     await session.commit()
     await session.refresh(row)
     return await _project_row_to_dto(session, row)
+
+
+class AddProjectMemberRequest(BaseModel):
+    user_id: str
+    project_role: str = Field(default="editor")
+
+
+@router.get("/{project_id}/members")
+async def list_project_members(
+    project_id: str,
+    session: AsyncSession = Depends(get_db_session),
+    _user: AuthenticatedUser | None = Depends(get_optional_user),
+) -> list[dict[str, Any]]:
+    if await session.get(ProjectRow, project_id) is None:
+        raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found")
+    rows = (
+        await session.execute(
+            select(ProjectMemberRow, UserRow)
+            .join(UserRow, UserRow.user_id == ProjectMemberRow.user_id)
+            .where(ProjectMemberRow.project_id == project_id)
+            .order_by(ProjectMemberRow.created_at.asc())
+        )
+    ).all()
+    return [
+        {
+            "user_id": u.user_id,
+            "username": u.username,
+            "display_name": u.display_name,
+            "system_role": u.role,
+            "project_role": pm.project_role,
+            "added_by": pm.added_by,
+            "created_at": pm.created_at.isoformat(),
+        }
+        for pm, u in rows
+    ]
+
+
+@router.post("/{project_id}/members")
+async def upsert_project_member(
+    project_id: str,
+    payload: AddProjectMemberRequest,
+    session: AsyncSession = Depends(get_db_session),
+    current_user: AuthenticatedUser | None = Depends(get_optional_user),
+) -> dict[str, Any]:
+    if await session.get(ProjectRow, project_id) is None:
+        raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found")
+    if payload.project_role not in PROJECT_ROLES:
+        raise HTTPException(status_code=400, detail=f"Invalid project_role '{payload.project_role}'")
+    await require_project_access(session, project_id, current_user, allowed_roles={"producer"})
+    target_user = await session.get(UserRow, payload.user_id)
+    if target_user is None:
+        raise HTTPException(status_code=404, detail="Target user not found")
+
+    existing = (
+        await session.execute(
+            select(ProjectMemberRow).where(
+                ProjectMemberRow.project_id == project_id,
+                ProjectMemberRow.user_id == payload.user_id,
+            )
+        )
+    ).scalars().first()
+    if existing is None:
+        existing = ProjectMemberRow(
+            project_id=project_id,
+            user_id=payload.user_id,
+            project_role=payload.project_role,
+            added_by=current_user.user_id if current_user else None,
+            created_at=_utc_now(),
+        )
+    else:
+        existing.project_role = payload.project_role
+    session.add(existing)
+    record_audit_log(
+        session,
+        user=current_user,
+        action="project.member.upsert",
+        resource_type="project",
+        resource_id=project_id,
+        detail={"target_user_id": payload.user_id, "project_role": payload.project_role},
+    )
+    await session.commit()
+    return {
+        "user_id": target_user.user_id,
+        "username": target_user.username,
+        "display_name": target_user.display_name,
+        "project_role": existing.project_role,
+    }
+
+
+@router.delete("/{project_id}/members/{user_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def remove_project_member(
+    project_id: str,
+    user_id: str,
+    session: AsyncSession = Depends(get_db_session),
+    current_user: AuthenticatedUser | None = Depends(get_optional_user),
+) -> Response:
+    await require_project_access(session, project_id, current_user, allowed_roles={"producer"})
+    existing = (
+        await session.execute(
+            select(ProjectMemberRow).where(
+                ProjectMemberRow.project_id == project_id,
+                ProjectMemberRow.user_id == user_id,
+            )
+        )
+    ).scalars().first()
+    if existing is not None:
+        await session.delete(existing)
+        record_audit_log(
+            session,
+            user=current_user,
+            action="project.member.remove",
+            resource_type="project",
+            resource_id=project_id,
+            detail={"target_user_id": user_id},
+        )
+        await session.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.get("/{project_id}", response_model=Project)

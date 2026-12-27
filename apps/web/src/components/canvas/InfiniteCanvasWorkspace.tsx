@@ -45,7 +45,6 @@ import {
   Play,
   Plus,
   Redo2,
-  Save,
   Sparkles,
   Square,
   StickyNote,
@@ -58,6 +57,7 @@ import {
 import { useRouter, useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
+import { EpisodeWorkflowBar } from "@/components/layout/EpisodeWorkflowBar";
 import { api, type AsyncJobDTO, type CanvasDiffSummary } from "@/lib/api";
 import { SCENE_PRESET_SPECS, webAudioEngine, type ScenePresetName } from "@/lib/audio-engine/WebAudioEngine";
 import {
@@ -65,6 +65,8 @@ import {
   resolveActiveProjectAndEpisode,
   useVoxStore,
 } from "@/lib/store";
+import { useAutoSave } from "@/lib/useAutoSave";
+import { useEpisodeLock } from "@/lib/useEpisodeLock";
 
 import {
   CANVAS_NODE_TYPES,
@@ -218,6 +220,8 @@ function InfiniteCanvasInner() {
   const [edges, setEdges] = useState<Edge[]>([]);
   const [nodeMeta, setNodeMeta] = useState<Record<string, NodeMeta>>({});
   const [nodeStatuses, setNodeStatuses] = useState<Record<string, string>>({});
+  const [canvasHydratedVer, setCanvasHydratedVer] = useState(0);
+  const episodeLock = useEpisodeLock(episodeId);
   const [materializeJob, setMaterializeJob] = useState<AsyncJobDTO | null>(null);
   const [highlightedNodeId, setHighlightedNodeId] = useState<string | null>(null);
   const [auditioning, setAuditioning] = useState(false);
@@ -347,6 +351,7 @@ function InfiniteCanvasInner() {
         setNodes(flow.nodes);
         setEdges(flow.edges);
         setNodeMeta(flow.nodeMeta);
+        setCanvasHydratedVer((v) => v + 1);
         setScriptIr(ir);
         setAnnotations(anns);
         const hasOmniScene = Boolean(
@@ -782,7 +787,7 @@ function InfiniteCanvasInner() {
               : [];
       const previewTl = buildPreviewTimelineFromCanvas(episodeId || "preview", nodes, edges, targetIds);
       if (!previewTl) {
-        setError("所选区域暂无已合成音频，请先抽卡或点击「一键物化」");
+        setError("所选区域暂无已合成音频，请先抽卡或点击「生成全部音频」");
         return;
       }
       setAuditioning(true);
@@ -1055,13 +1060,53 @@ function InfiniteCanvasInner() {
     ],
   );
 
+  const canvasState = useMemo(() => ({ nodes, edges, nodeMeta }), [nodes, edges, nodeMeta]);
+  const canvasFingerprint = useCallback(
+    (st: { nodes: Node[]; edges: Edge[]; nodeMeta: Record<string, NodeMeta> }) =>
+      JSON.stringify({
+        nodes: st.nodes.map((n) => ({
+          id: n.id,
+          type: n.type,
+          x: Math.round(n.position.x),
+          y: Math.round(n.position.y),
+          parentId: n.parentId ?? null,
+          data: n.data,
+        })),
+        edges: st.edges.map((e) => ({
+          id: e.id,
+          source: e.source,
+          target: e.target,
+          sourceHandle: e.sourceHandle ?? null,
+          targetHandle: e.targetHandle ?? null,
+          label: e.label ?? null,
+        })),
+        nodeMeta: st.nodeMeta,
+      }),
+    [],
+  );
+  const handleAutoSaveCanvas = useCallback(
+    async (st: { nodes: Node[]; edges: Edge[]; nodeMeta: Record<string, NodeMeta> }, targetEpId: string) => {
+      await api.saveCanvas(targetEpId, flowToGraph(targetEpId, st.nodes, st.edges, st.nodeMeta));
+    },
+    [],
+  );
+  const canvasAutoSave = useAutoSave({
+    enabled: Boolean(episodeId && canvasHydratedVer > 0),
+    resourceKey: episodeId,
+    hydratedVersion: canvasHydratedVer,
+    data: canvasState,
+    getFingerprint: canvasFingerprint,
+    delayMs: 800,
+    onSave: handleAutoSaveCanvas,
+  });
+
   const handleAiGenerate = async () => {
     if (!episodeId) return;
     setBusy(true);
     setError(null);
     pushHistory();
     try {
-      await api.saveCanvas(episodeId, flowToGraph(episodeId, nodes, edges, nodeMeta));
+      await canvasAutoSave.flushNow();
       const res = await api.aiGenerateCanvas(episodeId, {
         preserve_locked: true,
         auto_bind_assets: true,
@@ -1071,6 +1116,7 @@ function InfiniteCanvasInner() {
       setNodes(flow.nodes);
       setEdges(flow.edges);
       setNodeMeta(flow.nodeMeta);
+      setCanvasHydratedVer((v) => v + 1);
       setNodeStatuses({});
       setL2ManualPositions({});
       setActiveSceneGroupId(null);
@@ -1090,7 +1136,7 @@ function InfiniteCanvasInner() {
     setBusy(true);
     setError(null);
     try {
-      await api.saveCanvas(episodeId, flowToGraph(episodeId, nodes, edges, nodeMeta));
+      await canvasAutoSave.flushNow();
       const job = await api.submitCanvasMaterializeJob(episodeId, {
         auto_generate_music_fallback: true,
         concurrency: 4,
@@ -1107,26 +1153,13 @@ function InfiniteCanvasInner() {
         setNodes(flow.nodes);
         setEdges(flow.edges);
         setNodeMeta(flow.nodeMeta);
+        setCanvasHydratedVer((v) => v + 1);
       }
       const mediaList = await api.listMedia();
       setMediaLibrary(mediaList.filter((m) => m.kind !== "video"));
       flash(done.message);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "批量物化失败");
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleSave = async () => {
-    if (!episodeId) return;
-    setBusy(true);
-    setError(null);
-    try {
-      await api.saveCanvas(episodeId, flowToGraph(episodeId, nodes, edges, nodeMeta));
-      flash("画布已保存");
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "保存失败");
+      setError(err instanceof Error ? err.message : "生成音频失败");
     } finally {
       setBusy(false);
     }
@@ -1137,14 +1170,14 @@ function InfiniteCanvasInner() {
     setBusy(true);
     setError(null);
     try {
-      await api.saveCanvas(episodeId, flowToGraph(episodeId, nodes, edges, nodeMeta));
+      await canvasAutoSave.flushNow();
       const diff = await api.diffCanvasToTimeline(episodeId, {
         auto_synthesize_missing: false,
         ripple_on_take_change: rippleOnTakeChange,
       });
       setDiffModal(diff);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "计算增量 Diff 失败");
+      setError(err instanceof Error ? err.message : "计算同步预览失败");
     } finally {
       setBusy(false);
     }
@@ -1156,7 +1189,7 @@ function InfiniteCanvasInner() {
     setBusy(true);
     setError(null);
     try {
-      await api.saveCanvas(episodeId, flowToGraph(episodeId, nodes, edges, nodeMeta));
+      await canvasAutoSave.flushNow();
       await api.compileCanvasToTimeline(episodeId, {
         auto_synthesize_missing: autoSynthMissing,
         sync_review_notes: true,
@@ -1349,40 +1382,63 @@ function InfiniteCanvasInner() {
       detailFlow.atmosphere.sceneFx.length > 0);
 
   return (
-    <div className="flex h-screen flex-col overflow-hidden bg-[#0e0f12] text-zinc-100">
-      {/* 1) 48px Studio Primary Bar */}
-      <header className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-[#252934] bg-[#14161b] px-3">
-        {/* Left: Project / Episode + Canvas/Table Toggle */}
-        <div className="flex min-w-0 items-center gap-2">
-          <select
-            className="h-7 max-w-[140px] rounded-md border border-[#2a2f3b] bg-[#1b1e25] px-2 text-xs text-zinc-100 outline-none focus:border-sky-500"
-            value={projectId}
-            onChange={(e) => {
-              const p = projects.find((i) => i.project_id === e.target.value);
-              const nextEpId = p?.episodes[0]?.episode_id ?? "";
-              setProjectId(e.target.value);
-              setEpisodeId(nextEpId);
-              useVoxStore.getState().setActiveSelection(e.target.value, nextEpId || null);
-            }}
-          >
-            {projects.map((p) => (
-              <option key={p.project_id} value={p.project_id}>{p.title}</option>
-            ))}
-          </select>
-          <select
-            className="h-7 max-w-[160px] rounded-md border border-[#2a2f3b] bg-[#1b1e25] px-2 text-xs text-zinc-100 outline-none focus:border-sky-500"
-            value={episodeId}
-            onChange={(e) => {
-              setEpisodeId(e.target.value);
-              useVoxStore.getState().setActiveSelection(projectId || null, e.target.value || null);
-            }}
-          >
-            {(currentProject?.episodes ?? []).map((ep) => (
-              <option key={ep.episode_id} value={ep.episode_id}>EP{ep.episode_number} · {ep.title}</option>
-            ))}
-          </select>
+    <div className="flex h-dvh flex-col overflow-hidden bg-[#0e0f12] text-zinc-100">
+      <EpisodeWorkflowBar
+        activeStep="canvas"
+        projects={projects}
+        projectId={projectId}
+        episodeId={episodeId}
+        onSelectProject={(nextProjId, nextEpId) => {
+          setProjectId(nextProjId);
+          setEpisodeId(nextEpId);
+          useVoxStore.getState().setActiveSelection(nextProjId, nextEpId || null);
+        }}
+        onSelectEpisode={(nextEpId) => {
+          setEpisodeId(nextEpId);
+          useVoxStore.getState().setActiveSelection(projectId || null, nextEpId || null);
+        }}
+        saveStatus={canvasAutoSave.status}
+        saveError={canvasAutoSave.errorMessage}
+        onRetrySave={() => void canvasAutoSave.flushNow()}
+        onBeforeNavigate={() => canvasAutoSave.flushNow()}
+        lockedByName={episodeLock.lockedByName}
+        onTakeoverLock={() => episodeLock.takeoverLock()}
+        rightSlot={
+          <div className="flex items-center gap-1.5">
+            <div className="hidden items-center gap-1.5 rounded-md border border-[#252934] bg-[#0e0f12] px-2 py-1 lg:flex">
+              <div className="h-1.5 w-12 overflow-hidden rounded-full bg-[#252934]">
+                <div
+                  className={`h-full transition-all ${summary.allGreen ? "bg-emerald-400" : "bg-sky-400"}`}
+                  style={{ width: `${summary.pct}%` }}
+                />
+              </div>
+              <span className="font-mono text-[10px] text-emerald-300">
+                {summary.readyMat}/{summary.totalMat}
+              </span>
+            </div>
+            <button
+              type="button"
+              disabled={busy || !episodeId}
+              onClick={() => void handleOpenDiffModal()}
+              className={`inline-flex h-7 items-center gap-1.5 rounded-md px-3 text-[11px] font-semibold transition disabled:opacity-50 ${
+                summary.allGreen
+                  ? "bg-emerald-500 text-slate-950 shadow-[0_0_12px_rgba(16,185,129,0.45)] hover:bg-emerald-400"
+                  : "bg-sky-500 text-slate-950 hover:bg-sky-400"
+              }`}
+            >
+              <GitCompare className="h-3.5 w-3.5" />
+              <span>进入剪辑台</span>
+              <ArrowRight className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        }
+      />
 
-          <div className="ml-1 flex items-center rounded-md border border-[#2a2f3b] bg-[#0e0f12] p-0.5 text-[11px]">
+      {/* 1) Compact Canvas Actions Toolbar */}
+      <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-[#252934] bg-[#111317] px-3">
+        {/* Left: Canvas/Table Toggle */}
+        <div className="flex min-w-0 items-center gap-2">
+          <div className="flex items-center rounded-md border border-[#2a2f3b] bg-[#0e0f12] p-0.5 text-[11px]">
             <button
               type="button"
               onClick={() => setViewMode("canvas")}
@@ -1410,16 +1466,16 @@ function InfiniteCanvasInner() {
           </div>
         </div>
 
-        {/* Center: AI Director / Materialize / Transport / Undo-Redo / Blind */}
+        {/* Center: AI Director / Generate All Audio / Transport / Undo-Redo / Blind */}
         <div className="flex items-center gap-1.5">
           <select
             className="h-7 rounded-md border border-violet-500/35 bg-[#181b21] px-1.5 text-[10px] text-violet-200 outline-none focus:border-violet-400"
             value={aiGenMode}
             onChange={(e) => setAiGenMode(e.target.value as "per_line" | "seed_audio_omni" | "hybrid")}
-            title="切换 AI 声音导演编排模式：逐句精配 / 整场直出 / 混合 (按各场次设定)"
+            title="切换编排方式：逐句精细配音 / 多角色整场连演 / 混合"
           >
-            <option value="per_line">逐句 (MiniMax)</option>
-            <option value="seed_audio_omni">SeedAudio 1.5 场次直出</option>
+            <option value="per_line">逐句精细配音</option>
+            <option value="seed_audio_omni">多角色整场连演</option>
             <option value="hybrid">混合 (按场次)</option>
           </select>
           {Boolean(
@@ -1430,7 +1486,7 @@ function InfiniteCanvasInner() {
           ) && (
             <label
               className="hidden items-center gap-1 rounded-md border border-amber-500/30 bg-amber-500/10 px-1.5 py-1 text-[10px] text-amber-200 xl:inline-flex"
-              title="同步入轨时自动铺设默认片头/片尾 Jingle、转场片花与垫乐"
+              title="进入剪辑台时自动铺设默认片头/片尾、转场片花与垫乐"
             >
               <input
                 type="checkbox"
@@ -1445,10 +1501,10 @@ function InfiniteCanvasInner() {
             disabled={busy || !episodeId}
             onClick={() => void handleAiGenerate()}
             className="inline-flex h-7 items-center gap-1 rounded-md border border-violet-500/45 bg-violet-500/10 px-2.5 text-[11px] font-medium text-violet-200 transition hover:bg-violet-500/20 disabled:opacity-50"
-            title="调用 LLM + 曲库语义检索生成场次分组画布"
+            title="自动编排场景氛围、配乐与音效"
           >
             {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Bot className="h-3.5 w-3.5" />}
-            AI 导演
+            AI 自动导演
           </button>
           <button
             type="button"
@@ -1457,7 +1513,7 @@ function InfiniteCanvasInner() {
             className="inline-flex h-7 items-center gap-1 rounded-md border border-sky-500/45 bg-sky-500/10 px-2.5 text-[11px] font-medium text-sky-200 transition hover:bg-sky-500/20 disabled:opacity-50"
           >
             <Sparkles className="h-3.5 w-3.5" />
-            一键物化
+            生成全部音频
           </button>
           <button
             type="button"
@@ -1500,51 +1556,17 @@ function InfiniteCanvasInner() {
                 ? "border-emerald-400/70 bg-emerald-500/15 text-emerald-300"
                 : "border-[#2a2f3b] bg-[#1b1e25] text-zinc-300 hover:text-white"
             }`}
-            title="隐藏 Take 插件名做盲听对比"
+            title="隐藏版本来源做盲听对比"
           >
             {blindMode ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
             盲听
           </button>
         </div>
 
-        {/* Right: Readiness pill + Save + Primary Compile CTA */}
-        <div className="flex items-center gap-2">
-          <div className="hidden items-center gap-1.5 rounded-md border border-[#252934] bg-[#0e0f12] px-2 py-1 lg:flex">
-            <div className="h-1.5 w-14 overflow-hidden rounded-full bg-[#252934]">
-              <div
-                className={`h-full transition-all ${summary.allGreen ? "bg-emerald-400" : "bg-sky-400"}`}
-                style={{ width: `${summary.pct}%` }}
-              />
-            </div>
-            <span className="font-mono text-[10px] text-emerald-300">
-              {summary.readyMat}/{summary.totalMat}
-            </span>
-          </div>
-          <button
-            type="button"
-            disabled={busy || !episodeId}
-            onClick={() => void handleSave()}
-            className="inline-flex h-7 items-center gap-1 rounded-md border border-[#2a2f3b] bg-[#1b1e25] px-2.5 text-[11px] text-zinc-200 hover:border-zinc-500 hover:text-white disabled:opacity-50"
-          >
-            <Save className="h-3.5 w-3.5" />
-            保存
-          </button>
-          <button
-            type="button"
-            disabled={busy || !episodeId}
-            onClick={() => void handleOpenDiffModal()}
-            className={`inline-flex h-7 items-center gap-1.5 rounded-md px-3 text-[11px] font-semibold transition disabled:opacity-50 ${
-              summary.allGreen
-                ? "bg-emerald-500 text-slate-950 shadow-[0_0_12px_rgba(16,185,129,0.45)] hover:bg-emerald-400"
-                : "bg-sky-500 text-slate-950 hover:bg-sky-400"
-            }`}
-          >
-            <GitCompare className="h-3.5 w-3.5" />
-            <span>{summary.allGreen ? "增量入轨" : "同步入轨"}</span>
-            <ArrowRight className="h-3.5 w-3.5" />
-          </button>
+        <div className="hidden items-center text-[10px] text-zinc-500 xl:flex">
+          双击场次卡下钻精调
         </div>
-      </header>
+      </div>
 
       {/* 2) 36px Sub-Bar: L1/L2 Breadcrumb + Global Wireless Character Voice Ribbon */}
       <div className="relative flex h-9 shrink-0 items-center justify-between gap-3 border-b border-[#1e2128] bg-[#111317] px-3 text-[11px]">

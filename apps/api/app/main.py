@@ -13,7 +13,7 @@ from sqlalchemy import select
 from .core.config import Settings, get_settings
 from .core.database import build_async_engine, build_session_factory, init_db
 from .core.security import get_optional_user, hash_password
-from .models.tables import UserRow
+from .models.tables import GroupMemberRow, UserGroupRow, UserRow
 from .plugins.limiter import BaseConcurrencyLimiter, InMemoryConcurrencyLimiter, ValkeyConcurrencyLimiter
 from .plugins.pipeline import PluginPipelineService
 from .plugins.registry import PluginRegistryService
@@ -29,6 +29,7 @@ from .routers.render import router as render_router
 from .routers.review import router as review_router
 from .routers.script import router as script_router
 from .routers.workspace import router as workspace_router
+from .services.edit_locks import InMemoryEditLockManager, ValkeyEditLockManager
 from .services.jobs import AsyncJobService
 from .services.prompt_registry import seed_builtin_prompts_and_skills
 from .services.storage import InMemoryStorageService, RustFSStorageService, StorageBackend
@@ -51,24 +52,57 @@ async def _ensure_bucket_with_retry(store: StorageBackend, attempts: int = 10, d
 
 async def _seed_default_admin(session_factory, settings: Settings) -> None:
     async with session_factory() as session:
-        existing = (
-            await session.execute(
-                select(UserRow).where(UserRow.username == settings.default_admin_username.lower())
-            )
-        ).scalars().first()
-        if existing is None:
+        default_group = await session.get(UserGroupRow, "grp-default")
+        if default_group is None:
             session.add(
-                UserRow(
-                    user_id="usr-admin-seed",
-                    username=settings.default_admin_username.lower(),
-                    display_name="系统管理员",
-                    role="admin",
-                    password_hash=hash_password(settings.default_admin_password),
-                    is_active=True,
+                UserGroupRow(
+                    group_id="grp-default",
+                    name="默认制作组",
+                    description="系统自动创建的默认部门/制作组",
+                    monthly_ai_quota_usd=None,
+                    monthly_tts_chars_limit=None,
                     created_at=datetime.now(UTC),
                 )
             )
-            await session.commit()
+            await session.flush()
+
+        if settings.auto_seed_default_admin:
+            existing = (
+                await session.execute(
+                    select(UserRow).where(UserRow.username == settings.default_admin_username.lower())
+                )
+            ).scalars().first()
+            if existing is None:
+                session.add(
+                    UserRow(
+                        user_id="usr-admin-seed",
+                        username=settings.default_admin_username.lower(),
+                        display_name="系统管理员",
+                        role="admin",
+                        password_hash=hash_password(settings.default_admin_password),
+                        is_active=True,
+                        created_at=datetime.now(UTC),
+                    )
+                )
+                await session.flush()
+                gm = (
+                    await session.execute(
+                        select(GroupMemberRow).where(
+                            GroupMemberRow.group_id == "grp-default",
+                            GroupMemberRow.user_id == "usr-admin-seed",
+                        )
+                    )
+                ).scalars().first()
+                if gm is None:
+                    session.add(
+                        GroupMemberRow(
+                            group_id="grp-default",
+                            user_id="usr-admin-seed",
+                            group_role="lead",
+                            created_at=datetime.now(UTC),
+                        )
+                    )
+        await session.commit()
 
 
 def _create_storage(settings: Settings) -> StorageBackend:
@@ -102,6 +136,11 @@ def create_app(
         session_factory = build_session_factory(engine)
         store = storage or _create_storage(cfg)
         lim = limiter or _create_limiter(cfg)
+        edit_locks = (
+            InMemoryEditLockManager()
+            if cfg.limiter_backend == "memory"
+            else ValkeyEditLockManager(cfg.valkey_url)
+        )
         registry = PluginRegistryService(
             limiter=lim,
             secret_key=cfg.plugin_secret_key,
@@ -120,6 +159,7 @@ def create_app(
         app.state.session_factory = session_factory
         app.state.storage = store
         app.state.limiter = lim
+        app.state.edit_locks = edit_locks
         app.state.plugin_registry = registry
         app.state.pipeline = pipeline
         app.state.plugin_pipeline = pipeline
@@ -137,6 +177,7 @@ def create_app(
         try:
             yield
         finally:
+            await edit_locks.close()
             await lim.close()
             await engine.dispose()
 

@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Index, Integer, String, Text
+from sqlalchemy import Boolean, Column, DateTime, Float, ForeignKey, Index, Integer, String, Text
 from sqlmodel import Field, SQLModel
 
 from ..core.database import JSONBType
@@ -25,6 +25,12 @@ class ProjectRow(SQLModel, table=True):
     radio_config_json: dict[str, Any] | None = Field(
         default=None,
         sa_column=Column(JSONBType, nullable=True),
+    )
+    group_id: str | None = Field(default=None, max_length=128, index=True)
+    owner_id: str | None = Field(default=None, max_length=128, index=True)
+    is_shared: bool = Field(
+        default=False,
+        sa_column=Column(Boolean, nullable=False, server_default="false"),
     )
     members_json: list[dict[str, Any]] = Field(
         default_factory=list,
@@ -52,6 +58,10 @@ class EpisodeRow(SQLModel, table=True):
     )
     title: str = Field(max_length=255)
     episode_number: int = Field(default=1, ge=1)
+    version: int = Field(
+        default=1,
+        sa_column=Column(Integer, nullable=False, server_default="1"),
+    )
     review_stage: str = Field(default="draft", max_length=32)
     script_ir_json: dict[str, Any] | None = Field(
         default=None,
@@ -142,6 +152,9 @@ class MediaAssetRow(SQLModel, table=True):
     )
     name: str = Field(max_length=255)
     kind: str = Field(max_length=32, index=True)
+    owner_id: str | None = Field(default=None, max_length=128)
+    group_id: str | None = Field(default=None, max_length=128)
+    visibility: str = Field(default="group", max_length=32)
     master_s3_key: str = Field(max_length=512)
     preview_s3_key: str | None = Field(default=None, max_length=512)
     peaks_s3_key: str | None = Field(default=None, max_length=512)
@@ -257,6 +270,8 @@ class PluginUsageLogRow(SQLModel, table=True):
     plugin_id: str = Field(max_length=128)
     capability: str = Field(max_length=32)
     project_id: str | None = Field(default=None, max_length=128)
+    user_id: str | None = Field(default=None, max_length=128)
+    group_id: str | None = Field(default=None, max_length=128)
     status: str = Field(default="succeeded", max_length=32)
     latency_ms: int = Field(default=0, ge=0)
     audio_duration_ms: int = Field(default=0, ge=0)
@@ -434,6 +449,9 @@ class CreationSkillRow(SQLModel, table=True):
         default=False,
         sa_column=Column(Boolean, nullable=False, server_default="false"),
     )
+    scope_type: str = Field(default="system", max_length=32, index=True)
+    scope_id: str | None = Field(default=None, max_length=128, index=True)
+    created_by: str | None = Field(default=None, max_length=128)
     updated_at: datetime = Field(
         default_factory=_utc_now,
         sa_column=Column(DateTime(timezone=True), nullable=False),
@@ -455,6 +473,165 @@ class QuickPromptTemplateRow(SQLModel, table=True):
     is_builtin: bool = Field(
         default=False,
         sa_column=Column(Boolean, nullable=False, server_default="false"),
+    )
+    scope_type: str = Field(default="system", max_length=32, index=True)
+    scope_id: str | None = Field(default=None, max_length=128, index=True)
+    created_by: str | None = Field(default=None, max_length=128)
+    updated_at: datetime = Field(
+        default_factory=_utc_now,
+        sa_column=Column(DateTime(timezone=True), nullable=False),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Private-Cloud Auth, Groups, Project Members, Invites, Scoped Prompts & Prefs
+# ---------------------------------------------------------------------------
+
+
+class UserGroupRow(SQLModel, table=True):
+    __tablename__ = "user_groups"
+
+    group_id: str = Field(primary_key=True, max_length=128)
+    name: str = Field(max_length=128)
+    description: str = Field(default="", sa_column=Column(Text, nullable=False, server_default=""))
+    monthly_ai_quota_usd: float | None = Field(
+        default=None,
+        sa_column=Column(Float, nullable=True),
+    )
+    monthly_tts_chars_limit: int | None = Field(
+        default=None,
+        sa_column=Column(Integer, nullable=True),
+    )
+    created_at: datetime = Field(
+        default_factory=_utc_now,
+        sa_column=Column(DateTime(timezone=True), nullable=False),
+    )
+
+
+class GroupMemberRow(SQLModel, table=True):
+    __tablename__ = "group_members"
+    __table_args__ = (
+        Index("ix_group_members_group_user", "group_id", "user_id", unique=True),
+        Index("ix_group_members_user_id", "user_id"),
+    )
+
+    id: int | None = Field(
+        default=None,
+        sa_column=Column(Integer, primary_key=True, autoincrement=True),
+    )
+    group_id: str = Field(
+        sa_column=Column(
+            String(128),
+            ForeignKey("user_groups.group_id", ondelete="CASCADE"),
+            nullable=False,
+        )
+    )
+    user_id: str = Field(
+        sa_column=Column(
+            String(128),
+            ForeignKey("users.user_id", ondelete="CASCADE"),
+            nullable=False,
+        )
+    )
+    group_role: str = Field(default="member", max_length=32)
+    created_at: datetime = Field(
+        default_factory=_utc_now,
+        sa_column=Column(DateTime(timezone=True), nullable=False),
+    )
+
+
+class ProjectMemberRow(SQLModel, table=True):
+    __tablename__ = "project_members"
+    __table_args__ = (
+        Index("ix_project_members_project_user", "project_id", "user_id", unique=True),
+        Index("ix_project_members_user_id", "user_id"),
+    )
+
+    id: int | None = Field(
+        default=None,
+        sa_column=Column(Integer, primary_key=True, autoincrement=True),
+    )
+    project_id: str = Field(
+        sa_column=Column(
+            String(128),
+            ForeignKey("projects.project_id", ondelete="CASCADE"),
+            nullable=False,
+        )
+    )
+    user_id: str = Field(
+        sa_column=Column(
+            String(128),
+            ForeignKey("users.user_id", ondelete="CASCADE"),
+            nullable=False,
+        )
+    )
+    project_role: str = Field(default="editor", max_length=32)
+    added_by: str | None = Field(default=None, max_length=128)
+    created_at: datetime = Field(
+        default_factory=_utc_now,
+        sa_column=Column(DateTime(timezone=True), nullable=False),
+    )
+
+
+class InviteTokenRow(SQLModel, table=True):
+    __tablename__ = "invite_tokens"
+
+    token: str = Field(primary_key=True, max_length=128)
+    group_id: str | None = Field(default=None, max_length=128)
+    system_role: str = Field(default="member", max_length=32)
+    project_id: str | None = Field(default=None, max_length=128)
+    project_role: str | None = Field(default=None, max_length=32)
+    created_by: str = Field(max_length=128)
+    expires_at: datetime = Field(
+        sa_column=Column(DateTime(timezone=True), nullable=False),
+    )
+    used_by: str | None = Field(default=None, max_length=128)
+    used_at: datetime | None = Field(
+        default=None,
+        sa_column=Column(DateTime(timezone=True), nullable=True),
+    )
+    created_at: datetime = Field(
+        default_factory=_utc_now,
+        sa_column=Column(DateTime(timezone=True), nullable=False),
+    )
+
+
+class SystemPromptOverrideRow(SQLModel, table=True):
+    __tablename__ = "system_prompt_overrides"
+    __table_args__ = (
+        Index(
+            "ix_sys_prompt_override_scope_key",
+            "scope_type",
+            "scope_id",
+            "prompt_key",
+            unique=True,
+        ),
+    )
+
+    override_id: str = Field(primary_key=True, max_length=128)
+    scope_type: str = Field(max_length=32, index=True)  # group | project | user
+    scope_id: str = Field(max_length=128, index=True)
+    prompt_key: str = Field(max_length=128, index=True)
+    content: str = Field(sa_column=Column(Text, nullable=False))
+    created_by: str | None = Field(default=None, max_length=128)
+    updated_at: datetime = Field(
+        default_factory=_utc_now,
+        sa_column=Column(DateTime(timezone=True), nullable=False),
+    )
+
+
+class UserPreferenceRow(SQLModel, table=True):
+    __tablename__ = "user_preferences"
+
+    user_id: str = Field(primary_key=True, max_length=128)
+    keybindings_preset: str = Field(default="default", max_length=32)
+    keybindings_json: dict[str, str] = Field(
+        default_factory=dict,
+        sa_column=Column(JSONBType, nullable=False),
+    )
+    editor_prefs_json: dict[str, Any] = Field(
+        default_factory=dict,
+        sa_column=Column(JSONBType, nullable=False),
     )
     updated_at: datetime = Field(
         default_factory=_utc_now,

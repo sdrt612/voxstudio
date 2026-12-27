@@ -15,11 +15,17 @@ from urllib.parse import urlparse
 import jwt
 from cryptography.fernet import Fernet, InvalidToken
 from fastapi import Depends, HTTPException, Request, status
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ..models.tables import AuditLogRow
+from ..models.tables import AuditLogRow, GroupMemberRow, ProjectMemberRow, ProjectRow
+
+REFRESH_COOKIE_NAME = "vox_refresh_token"
 
 USER_ROLES: tuple[str, ...] = (
+    "super_admin",
+    "member",
+    # Legacy aliases preserved for backward compatibility
     "admin",
     "producer",
     "writer",
@@ -28,12 +34,23 @@ USER_ROLES: tuple[str, ...] = (
     "reviewer_3",
 )
 
+PROJECT_ROLES: tuple[str, ...] = (
+    "producer",
+    "editor",
+    "reviewer_1",
+    "reviewer_2",
+    "reviewer_3",
+    "viewer",
+)
+
+PROJECT_EDIT_ROLES: frozenset[str] = frozenset({"producer", "editor"})
+
 STAGE_ADVANCE_ROLES: dict[str, set[str]] = {
-    "draft": {"admin", "producer", "writer", "reviewer_1", "reviewer_2", "reviewer_3"},
-    "review_1": {"admin", "producer", "writer"},
-    "review_2": {"admin", "reviewer_1"},
-    "review_3": {"admin", "reviewer_2"},
-    "final": {"admin", "reviewer_3"},
+    "draft": {"super_admin", "admin", "producer", "editor", "writer", "reviewer_1", "reviewer_2", "reviewer_3"},
+    "review_1": {"super_admin", "admin", "producer", "editor", "writer"},
+    "review_2": {"super_admin", "admin", "producer", "reviewer_1"},
+    "review_3": {"super_admin", "admin", "producer", "reviewer_2"},
+    "final": {"super_admin", "admin", "producer", "reviewer_3"},
 }
 
 _ENC_PREFIX = "enc:v1:"
@@ -65,6 +82,10 @@ class AuthenticatedUser:
     username: str
     display_name: str
     role: str
+
+
+def is_system_admin(user: AuthenticatedUser | None) -> bool:
+    return bool(user is not None and user.role in {"super_admin", "admin"})
 
 
 # ---------------------------------------------------------------------------
@@ -211,7 +232,7 @@ def create_access_token(
     display_name: str,
     role: str,
     secret_key: str,
-    expire_minutes: int = 720,
+    expire_minutes: int = 30,
 ) -> str:
     now = datetime.now(UTC)
     payload = {
@@ -219,8 +240,31 @@ def create_access_token(
         "username": username,
         "display_name": display_name,
         "role": role,
+        "typ": "access",
         "iat": int(now.timestamp()),
         "exp": int((now + timedelta(minutes=expire_minutes)).timestamp()),
+    }
+    return jwt.encode(payload, secret_key, algorithm="HS256")
+
+
+def create_refresh_token(
+    *,
+    user_id: str,
+    username: str,
+    display_name: str,
+    role: str,
+    secret_key: str,
+    expire_days: int = 14,
+) -> str:
+    now = datetime.now(UTC)
+    payload = {
+        "sub": user_id,
+        "username": username,
+        "display_name": display_name,
+        "role": role,
+        "typ": "refresh",
+        "iat": int(now.timestamp()),
+        "exp": int((now + timedelta(days=expire_days)).timestamp()),
     }
     return jwt.encode(payload, secret_key, algorithm="HS256")
 
@@ -228,16 +272,46 @@ def create_access_token(
 def decode_access_token(token: str, secret_key: str) -> AuthenticatedUser:
     try:
         payload = jwt.decode(token, secret_key, algorithms=["HS256"])
+        if payload.get("typ") == "refresh":
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Refresh token cannot be used as Bearer access token",
+            )
         return AuthenticatedUser(
             user_id=str(payload["sub"]),
             username=str(payload["username"]),
             display_name=str(payload.get("display_name") or payload["username"]),
             role=str(payload["role"]),
         )
+    except HTTPException:
+        raise
     except jwt.PyJWTError as exc:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail=f"Invalid or expired authentication token: {exc}",
+        ) from exc
+
+
+def decode_refresh_token(token: str, secret_key: str) -> AuthenticatedUser:
+    try:
+        payload = jwt.decode(token, secret_key, algorithms=["HS256"])
+        if payload.get("typ") not in {"refresh", None}:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid refresh token type",
+            )
+        return AuthenticatedUser(
+            user_id=str(payload["sub"]),
+            username=str(payload["username"]),
+            display_name=str(payload.get("display_name") or payload["username"]),
+            role=str(payload["role"]),
+        )
+    except HTTPException:
+        raise
+    except jwt.PyJWTError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=f"Invalid or expired refresh token: {exc}",
         ) from exc
 
 
@@ -259,21 +333,38 @@ def extract_bearer_token(request: Request) -> str | None:
 
 
 async def get_optional_user(request: Request) -> AuthenticatedUser | None:
-    """Validate JWT when provided; enforce presence when settings.require_auth is True."""
+    """Validate Bearer JWT or HttpOnly refresh cookie; enforce presence in strict mode."""
     token = extract_bearer_token(request)
     settings = request.app.state.settings
     if token:
         return decode_access_token(token, settings.plugin_secret_key)
-    if settings.require_auth:
+    cookie_token = request.cookies.get(REFRESH_COOKIE_NAME)
+    if cookie_token:
+        try:
+            return decode_refresh_token(cookie_token, settings.plugin_secret_key)
+        except HTTPException:
+            pass
+    if settings.effective_auth_mode() == "strict":
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Authentication required",
         )
-    return None
+    # In single_user mode return silent default super_admin so creator tools work zero-friction
+    return AuthenticatedUser(
+        user_id="usr-admin-seed",
+        username=settings.default_admin_username.lower(),
+        display_name="系统管理员",
+        role="super_admin",
+    )
 
 
 def require_roles(*allowed_roles: str):
     allowed = set(allowed_roles)
+    # Treat super_admin as always satisfying admin checks
+    if "admin" in allowed:
+        allowed.add("super_admin")
+    if "super_admin" in allowed:
+        allowed.add("admin")
 
     async def _dep(
         request: Request,
@@ -289,16 +380,117 @@ def require_roles(*allowed_roles: str):
     return _dep
 
 
-def ensure_stage_advance_permission(user: AuthenticatedUser | None, target_stage: str) -> None:
-    """Enforce RBAC on review stage transitions whenever a user session is active."""
+def require_system_admin():
+    return require_roles("super_admin", "admin")
+
+
+async def get_user_group_ids(session: AsyncSession, user_id: str) -> list[str]:
+    rows = (
+        await session.execute(
+            select(GroupMemberRow.group_id).where(GroupMemberRow.user_id == user_id)
+        )
+    ).scalars().all()
+    return [str(g) for g in rows]
+
+
+async def resolve_project_role(
+    session: AsyncSession,
+    project_id: str,
+    user: AuthenticatedUser | None,
+) -> str | None:
+    """Resolve effective project role: super_admin -> producer, explicit ProjectMemberRow, legacy role, or group fallback."""
     if user is None:
-        return
-    allowed = STAGE_ADVANCE_ROLES.get(target_stage, {"admin"})
-    if user.role not in allowed:
+        return "producer"
+    if is_system_admin(user):
+        return "producer"
+    pm = (
+        await session.execute(
+            select(ProjectMemberRow).where(
+                ProjectMemberRow.project_id == project_id,
+                ProjectMemberRow.user_id == user.user_id,
+            )
+        )
+    ).scalars().first()
+    if pm is not None:
+        return pm.project_role
+    proj = await session.get(ProjectRow, project_id)
+    if proj is not None:
+        if proj.owner_id and proj.owner_id == user.user_id:
+            return "producer"
+        if proj.group_id:
+            gm = (
+                await session.execute(
+                    select(GroupMemberRow).where(
+                        GroupMemberRow.group_id == proj.group_id,
+                        GroupMemberRow.user_id == user.user_id,
+                    )
+                )
+            ).scalars().first()
+            if gm is not None:
+                return "editor" if user.role in {"member", "writer"} else (
+                    user.role if user.role in PROJECT_ROLES else "viewer"
+                )
+        if proj.is_shared:
+            return "viewer"
+    # Backwards compatibility for legacy system-role test users (writer/producer/reviewer_*)
+    if user.role in {"producer", "reviewer_1", "reviewer_2", "reviewer_3"}:
+        return user.role
+    if user.role == "writer":
+        return "editor"
+    return None
+
+
+async def require_project_access(
+    session: AsyncSession,
+    project_id: str,
+    user: AuthenticatedUser | None,
+    *,
+    allowed_roles: Iterable[str] | None = None,
+) -> str:
+    role = await resolve_project_role(session, project_id, user)
+    if role is None:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"Role '{user.role}' cannot advance episode to '{target_stage}'; requires {sorted(allowed)}",
+            detail="You do not have access to this project",
         )
+    if allowed_roles is not None and role not in set(allowed_roles):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Project role '{role}' is not permitted for this action; requires {sorted(set(allowed_roles))}",
+        )
+    return role
+
+
+def ensure_stage_advance_permission(
+    user: AuthenticatedUser | None,
+    target_stage: str,
+    *,
+    project_role: str | None = None,
+) -> None:
+    """Enforce RBAC on review stage transitions using project role or legacy system role."""
+    if user is None:
+        return
+    if is_system_admin(user):
+        return
+    allowed = STAGE_ADVANCE_ROLES.get(target_stage, {"super_admin", "admin"})
+    effective = project_role or user.role
+    if effective not in allowed and user.role not in allowed:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Role '{effective}' cannot advance episode to '{target_stage}'; requires {sorted(allowed)}",
+        )
+
+
+async def ensure_project_review_permission(
+    session: AsyncSession,
+    project_id: str,
+    user: AuthenticatedUser | None,
+    target_stage: str,
+) -> None:
+    if user is None or is_system_admin(user):
+        return
+    proj_role = await resolve_project_role(session, project_id, user)
+    ensure_stage_advance_permission(user, target_stage, project_role=proj_role)
 
 
 def record_audit_log(

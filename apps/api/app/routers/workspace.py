@@ -37,7 +37,21 @@ from vox_media_worker import (
 
 from ..agents.canvas_director_agent import generate_ai_director_canvas
 from ..core.database import yield_session
-from ..models.tables import AsyncJobRow, CharacterBibleRow, EffectPresetRow, EpisodeRow, MediaAssetRow
+from ..core.security import (
+    PROJECT_EDIT_ROLES,
+    AuthenticatedUser,
+    get_optional_user,
+    record_audit_log,
+    require_project_access,
+)
+from ..models.tables import (
+    AsyncJobRow,
+    CharacterBibleRow,
+    EffectPresetRow,
+    EpisodeRow,
+    EpisodeSnapshotRow,
+    MediaAssetRow,
+)
 from ..plugins.pipeline import PluginPipelineService, pull_audio_bytes
 from ..plugins.registry import PluginRegistryService
 from ..services.canvas_compiler import (
@@ -83,6 +97,148 @@ async def _get_episode_or_404(session: AsyncSession, episode_id: str) -> Episode
     return ep
 
 
+async def _check_expected_version(request: Request, ep: EpisodeRow) -> None:
+    raw = request.headers.get("x-expected-version")
+    if raw is None or raw.strip() == "":
+        return
+    try:
+        expected = int(raw.strip())
+    except ValueError:
+        return
+    if expected != int(ep.version or 1):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"剧集已被其他协作者更新（当前版本 v{ep.version}，你的版本 v{expected}），请刷新后再保存",
+        )
+
+
+# ---------------------------------------------------------------------------
+# Soft Edit Locks (Valkey 30s Lease + Takeover Safety Snapshot)
+# ---------------------------------------------------------------------------
+
+@router.get("/api/v1/episodes/{episode_id}/lock")
+async def get_episode_lock(
+    episode_id: str,
+    request: Request,
+    session: AsyncSession = Depends(get_db_session),
+) -> dict[str, Any]:
+    ep = await _get_episode_or_404(session, episode_id)
+    lock = await request.app.state.edit_locks.get_lock(episode_id)
+    return {
+        "episode_id": episode_id,
+        "version": int(ep.version or 1),
+        "locked": lock is not None,
+        "lock": lock.to_dict() if lock is not None else None,
+    }
+
+
+@router.post("/api/v1/episodes/{episode_id}/lock/acquire")
+async def acquire_episode_lock(
+    episode_id: str,
+    request: Request,
+    session: AsyncSession = Depends(get_db_session),
+    user: AuthenticatedUser | None = Depends(get_optional_user),
+) -> dict[str, Any]:
+    ep = await _get_episode_or_404(session, episode_id)
+    uid = user.user_id if user else "usr-admin-seed"
+    uname = user.username if user else "admin"
+    dname = user.display_name if user else "系统管理员"
+    role = user.role if user else "super_admin"
+    acquired, info = await request.app.state.edit_locks.acquire_or_renew(
+        episode_id,
+        user_id=uid,
+        username=uname,
+        display_name=dname,
+        role=role,
+        ttl_s=30,
+    )
+    return {
+        "acquired": acquired,
+        "is_owner": info.user_id == uid,
+        "version": int(ep.version or 1),
+        "lock": info.to_dict(),
+    }
+
+
+@router.post("/api/v1/episodes/{episode_id}/lock/release")
+async def release_episode_lock(
+    episode_id: str,
+    request: Request,
+    user: AuthenticatedUser | None = Depends(get_optional_user),
+) -> dict[str, Any]:
+    uid = user.user_id if user else "usr-admin-seed"
+    released = await request.app.state.edit_locks.release(episode_id, uid)
+    return {"released": released}
+
+
+@router.post("/api/v1/episodes/{episode_id}/lock/takeover")
+async def takeover_episode_lock(
+    episode_id: str,
+    request: Request,
+    session: AsyncSession = Depends(get_db_session),
+    user: AuthenticatedUser | None = Depends(get_optional_user),
+) -> dict[str, Any]:
+    ep = await _get_episode_or_404(session, episode_id)
+    if user is not None:
+        await require_project_access(session, ep.project_id, user, allowed_roles=PROJECT_EDIT_ROLES)
+    uid = user.user_id if user else "usr-admin-seed"
+    uname = user.username if user else "admin"
+    dname = user.display_name if user else "系统管理员"
+    role = user.role if user else "super_admin"
+
+    prev, nxt = await request.app.state.edit_locks.force_takeover(
+        episode_id,
+        user_id=uid,
+        username=uname,
+        display_name=dname,
+        role=role,
+        ttl_s=30,
+    )
+    snapshot_id: str | None = None
+    if prev is not None and prev.user_id != uid:
+        snaps = (
+            await session.execute(
+                select(EpisodeSnapshotRow)
+                .where(EpisodeSnapshotRow.episode_id == episode_id)
+                .order_by(EpisodeSnapshotRow.version_number.desc())
+                .limit(1)
+            )
+        ).scalars().first()
+        next_ver = (snaps.version_number + 1) if snaps else 1
+        snapshot_id = f"snap-{uuid.uuid4().hex[:10]}"
+        session.add(
+            EpisodeSnapshotRow(
+                snapshot_id=snapshot_id,
+                episode_id=episode_id,
+                version_number=next_ver,
+                label=f"接管前自动保护（原编辑者：{prev.display_name}）",
+                created_by=prev.display_name,
+                payload_json={
+                    "script_ir": ep.script_ir_json,
+                    "canvas_graph": ep.canvas_graph_json,
+                    "timeline_json": ep.timeline_json,
+                },
+                created_at=_utc_now(),
+            )
+        )
+        record_audit_log(
+            session,
+            user=user,
+            action="episode.lock.takeover",
+            resource_type="episode",
+            resource_id=episode_id,
+            detail={"previous_holder": prev.display_name, "snapshot_id": snapshot_id},
+        )
+        await session.commit()
+    return {
+        "acquired": True,
+        "is_owner": True,
+        "version": int(ep.version or 1),
+        "safety_snapshot_id": snapshot_id,
+        "lock": nxt.to_dict(),
+    }
+
+
 # ---------------------------------------------------------------------------
 # Canvas Endpoints
 # ---------------------------------------------------------------------------
@@ -90,9 +246,11 @@ async def _get_episode_or_404(session: AsyncSession, episode_id: str) -> Episode
 @router.get("/api/v1/episodes/{episode_id}/canvas", response_model=CanvasGraph)
 async def get_canvas(
     episode_id: str,
+    response: Response,
     session: AsyncSession = Depends(get_db_session),
 ) -> CanvasGraph:
     ep = await _get_episode_or_404(session, episode_id)
+    response.headers["X-Episode-Version"] = str(int(ep.version or 1))
     if ep.canvas_graph_json:
         return CanvasGraph.model_validate(ep.canvas_graph_json)
     return CanvasGraph(episode_id=episode_id)
@@ -102,15 +260,23 @@ async def get_canvas(
 async def save_canvas(
     episode_id: str,
     payload: CanvasGraph,
+    request: Request,
+    response: Response,
     session: AsyncSession = Depends(get_db_session),
+    user: AuthenticatedUser | None = Depends(get_optional_user),
 ) -> CanvasGraph:
     ep = await _get_episode_or_404(session, episode_id)
+    if user is not None:
+        await require_project_access(session, ep.project_id, user, allowed_roles=PROJECT_EDIT_ROLES)
+    await _check_expected_version(request, ep)
     graph = payload.model_copy(update={"episode_id": episode_id})
     ep.canvas_graph_json = dict(graph.model_dump(mode="json"))
+    ep.version = int(ep.version or 1) + 1
     ep.updated_at = _utc_now()
     session.add(ep)
     await session.commit()
     await session.refresh(ep)
+    response.headers["X-Episode-Version"] = str(int(ep.version))
     return graph
 
 
@@ -296,6 +462,56 @@ class SyncCanvasNodeRequest(BaseModel):
     ripple_following: bool = False
 
 
+class QuickProduceRequest(BaseModel):
+    raw_text: str
+    style_preset: Literal["auto", "radio_drama", "radio_program", "audiobook", "video_dubbing"] = "auto"
+    production_mode: Literal["auto", "per_line", "seed_audio_omni"] = "auto"
+    skill_ids: list[str] | None = None
+    llm_plugin_id: str | None = None
+    tts_plugin_id: str | None = None
+    apply_broadcast_packaging: bool = True
+    async_mode: bool = True
+
+
+@router.post("/api/v1/episodes/{episode_id}/quick-produce")
+async def quick_produce_episode(
+    episode_id: str,
+    payload: QuickProduceRequest,
+    request: Request,
+    response: Response,
+    session: AsyncSession = Depends(get_db_session),
+) -> dict[str, Any]:
+    """One-click creator fast lane: segment -> voice cards -> AI director -> audio -> timeline."""
+    ep = await _get_episode_or_404(session, episode_id)
+    if not payload.raw_text.strip():
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="raw_text cannot be empty")
+    job_service = request.app.state.job_service
+    job_dto = await job_service.dispatch_quick_produce_job(
+        session,
+        episode_id=episode_id,
+        project_id=ep.project_id,
+        raw_text=payload.raw_text,
+        style_preset=payload.style_preset,
+        production_mode=payload.production_mode,
+        skill_ids=payload.skill_ids,
+        llm_plugin_id=payload.llm_plugin_id,
+        tts_plugin_id=payload.tts_plugin_id,
+        apply_broadcast_packaging=payload.apply_broadcast_packaging,
+    )
+    if payload.async_mode:
+        response.status_code = status.HTTP_202_ACCEPTED
+        return job_dto
+
+    for _ in range(400):
+        cur = await session.get(AsyncJobRow, job_dto["job_id"])
+        if cur is not None:
+            await session.refresh(cur)
+            if cur.status in {"succeeded", "failed"}:
+                return job_row_to_dto(cur)
+        await asyncio.sleep(0.05)
+    return job_dto
+
+
 @router.post("/api/v1/episodes/{episode_id}/canvas/ai-generate")
 async def ai_generate_canvas(
     episode_id: str,
@@ -430,9 +646,11 @@ async def compile_canvas_to_timeline(
 @router.get("/api/v1/episodes/{episode_id}/timeline", response_model=TimelineJSON)
 async def get_timeline(
     episode_id: str,
+    response: Response,
     session: AsyncSession = Depends(get_db_session),
 ) -> TimelineJSON:
     ep = await _get_episode_or_404(session, episode_id)
+    response.headers["X-Episode-Version"] = str(int(ep.version or 1))
     if ep.timeline_json:
         return TimelineJSON.model_validate(ep.timeline_json)
     return default_timeline(episode_id)
@@ -442,15 +660,23 @@ async def get_timeline(
 async def save_timeline(
     episode_id: str,
     payload: TimelineJSON,
+    request: Request,
+    response: Response,
     session: AsyncSession = Depends(get_db_session),
+    user: AuthenticatedUser | None = Depends(get_optional_user),
 ) -> TimelineJSON:
     ep = await _get_episode_or_404(session, episode_id)
+    if user is not None:
+        await require_project_access(session, ep.project_id, user, allowed_roles=PROJECT_EDIT_ROLES)
+    await _check_expected_version(request, ep)
     tl = payload.model_copy(update={"episode_id": episode_id})
     ep.timeline_json = dict(tl.model_dump(mode="json"))
+    ep.version = int(ep.version or 1) + 1
     ep.updated_at = _utc_now()
     session.add(ep)
     await session.commit()
     await session.refresh(ep)
+    response.headers["X-Episode-Version"] = str(int(ep.version))
     return tl
 
 
