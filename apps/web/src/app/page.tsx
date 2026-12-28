@@ -1,5 +1,5 @@
-import { ProjectsWorkspace } from "@/components/projects/ProjectsWorkspace";
+import { StudioHomeWorkspace } from "@/components/home/StudioHomeWorkspace";
 
 export default function HomePage() {
-  return <ProjectsWorkspace />;
+  return <StudioHomeWorkspace />;
 }

@@ -40,6 +40,7 @@ import {
   Layers,
   LayoutGrid,
   Loader2,
+  MessageSquare,
   Music,
   PackagePlus,
   Play,
@@ -57,6 +58,7 @@ import {
 import { useRouter, useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
+import { AgentDrawer, type SelectedNodeChip } from "@/components/agent/AgentDrawer";
 import { EpisodeWorkflowBar } from "@/components/layout/EpisodeWorkflowBar";
 import { api, type AsyncJobDTO, type CanvasDiffSummary } from "@/lib/api";
 import { SCENE_PRESET_SPECS, webAudioEngine, type ScenePresetName } from "@/lib/audio-engine/WebAudioEngine";
@@ -268,6 +270,38 @@ function InfiniteCanvasInner() {
 
   // Incremental diff sync modal
   const [diffModal, setDiffModal] = useState<CanvasDiffSummary | null>(null);
+
+  // v3.0 AI Co-Director Agent Drawer
+  const agentSessionIdParam = searchParams.get("agentSessionId");
+  const [agentOpen, setAgentOpen] = useState<boolean>(() => Boolean(agentSessionIdParam));
+  const [aiHighlightIds, setAiHighlightIds] = useState<Set<string>>(() => new Set());
+  useEffect(() => {
+    if (agentSessionIdParam) setAgentOpen(true);
+  }, [agentSessionIdParam]);
+
+  const reloadCanvasInPlace = useCallback(
+    async (changedIds?: string[]) => {
+      if (!episodeId) return;
+      try {
+        const g = await api.getCanvas(episodeId);
+        const flow = graphToFlow(g);
+        setNodes(flow.nodes);
+        setEdges(flow.edges);
+        setNodeMeta(flow.nodeMeta);
+        if (changedIds && changedIds.length > 0) {
+          setAiHighlightIds(new Set(changedIds));
+          setHighlightedNodeId(changedIds[0] ?? null);
+          window.setTimeout(() => {
+            setAiHighlightIds(new Set());
+            setHighlightedNodeId(null);
+          }, 4500);
+        }
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "刷新画布失败");
+      }
+    },
+    [episodeId],
+  );
   const [rippleOnTakeChange, setRippleOnTakeChange] = useState(false);
 
   const flash = useCallback((msg: string) => {
@@ -1508,6 +1542,19 @@ function InfiniteCanvasInner() {
           </button>
           <button
             type="button"
+            onClick={() => setAgentOpen((v) => !v)}
+            className={`inline-flex h-7 items-center gap-1 rounded-md border px-2.5 text-[11px] font-medium transition ${
+              agentOpen
+                ? "border-teal-400/70 bg-teal-500/20 text-teal-200"
+                : "border-teal-500/40 bg-teal-500/10 text-teal-300 hover:bg-teal-500/20"
+            }`}
+            title="打开右侧 AI 副导演对话抽屉（框选节点局部精修）"
+          >
+            <MessageSquare className="h-3.5 w-3.5" />
+            AI 副导演
+          </button>
+          <button
+            type="button"
             disabled={busy || !episodeId}
             onClick={() => void handleMaterialize()}
             className="inline-flex h-7 items-center gap-1 rounded-md border border-sky-500/45 bg-sky-500/10 px-2.5 text-[11px] font-medium text-sky-200 transition hover:bg-sky-500/20 disabled:opacity-50"
@@ -1965,7 +2012,22 @@ function InfiniteCanvasInner() {
           ) : (
             <div className="relative min-w-0 flex-1 bg-[#0e0f12]">
               <ReactFlow
-                nodes={rfNodes}
+                nodes={
+                  aiHighlightIds.size > 0
+                    ? rfNodes.map((n) =>
+                        aiHighlightIds.has(n.id)
+                          ? {
+                              ...n,
+                              style: {
+                                ...(n.style ?? {}),
+                                boxShadow: "0 0 0 2px #2dd4bf, 0 0 18px rgba(45,212,191,0.45)",
+                                borderRadius: "10px",
+                              },
+                            }
+                          : n,
+                      )
+                    : rfNodes
+                }
                 edges={displayEdges}
                 nodeTypes={CANVAS_NODE_TYPES}
                 onNodesChange={onProjectedNodesChange}
@@ -2077,7 +2139,7 @@ function InfiniteCanvasInner() {
             </div>
           )}
 
-          {inspectorNodeId && (
+          {inspectorNodeId && !agentOpen && (
             <NodeInspectorPanel
               nodeId={inspectorNodeId}
               nodes={nodes}
@@ -2088,6 +2150,59 @@ function InfiniteCanvasInner() {
               onClose={() => {
                 setInspectorNodeId(null);
                 setHighlightFxId(null);
+              }}
+            />
+          )}
+
+          {agentOpen && (
+            <AgentDrawer
+              open={agentOpen}
+              onClose={() => setAgentOpen(false)}
+              projectId={projectId}
+              episodeId={episodeId}
+              initialSessionId={agentSessionIdParam}
+              selectedNodes={
+                (() => {
+                  const chosen = isOverviewMode
+                    ? selectedSceneCardId
+                      ? [selectedSceneCardId]
+                      : []
+                    : selectedIds.size > 0
+                      ? [...selectedIds]
+                      : inspectorNodeId
+                        ? [inspectorNodeId]
+                        : [];
+                  return chosen
+                    .map((id): SelectedNodeChip | null => {
+                      const found = nodes.find((n) => n.id === id);
+                      if (!found) return null;
+                      const d = (found.data ?? {}) as Record<string, unknown>;
+                      return {
+                        id,
+                        label: String(d.title || d.label || d.character_name || id),
+                        locked: Boolean(nodeMeta[id]?.locked),
+                      };
+                    })
+                    .filter((x): x is SelectedNodeChip => x !== null);
+                })()
+              }
+              onCanvasPatched={(changedIds, skippedLocked) => {
+                void reloadCanvasInPlace(changedIds);
+                flash(
+                  `AI 副导演已局部更新 ${changedIds.length} 张卡片` +
+                    (skippedLocked.length > 0 ? `（已跳过 ${skippedLocked.length} 张锁定卡）` : ""),
+                );
+              }}
+              onEpisodeRestored={() => reloadCanvasInPlace()}
+              onActiveJobsChange={(jobList) => {
+                const nextStatuses: Record<string, string> = {};
+                for (const j of jobList) {
+                  const stMap = (j.result?.node_statuses ?? {}) as Record<string, string>;
+                  Object.assign(nextStatuses, stMap);
+                }
+                if (Object.keys(nextStatuses).length > 0) {
+                  setNodeStatuses((prev) => ({ ...prev, ...nextStatuses }));
+                }
               }}
             />
           )}

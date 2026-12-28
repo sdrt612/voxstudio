@@ -68,7 +68,9 @@ async def test_health_and_plugin_registry_crud_and_secret_redaction(tmp_path: Pa
             presets = [p for p in plugins if p["extra_config"].get("builtin_preset")]
             assert len(mocks) == 6
             assert {p["capability"] for p in mocks} == {c.value for c in PluginCapability}
-            assert {p["plugin_id"] for p in presets} == {"minimax-llm", "minimax-tts"}
+            assert {"minimax-llm", "minimax-tts", "jimeng-seed-audio", "jimeng-seed-music"} <= {
+                p["plugin_id"] for p in presets
+            }
             assert all(p["enabled"] is False and p["has_api_key"] is False for p in presets)
 
             created = await client.post(

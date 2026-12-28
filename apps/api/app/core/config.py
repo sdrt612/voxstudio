@@ -32,6 +32,7 @@ class Settings(BaseSettings):
     plugin_secret_key: str = "dev-change-me-in-production"
     auth_mode: Literal["single_user", "strict"] = "single_user"
     require_auth: bool = False
+    cookie_secure: bool = False
     jwt_expire_minutes: int = 30
     access_token_expire_minutes: int = 30
     refresh_token_expire_days: int = 14

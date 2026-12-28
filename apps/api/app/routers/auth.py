@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..core.database import yield_session
 from ..core.security import (
+    LOGGED_OUT_COOKIE_NAME,
     PROJECT_ROLES,
     REFRESH_COOKIE_NAME,
     USER_ROLES,
@@ -160,9 +161,16 @@ def _set_auth_cookies(response: Response, request: Request, row: UserRow) -> str
         value=refresh,
         httponly=True,
         samesite="lax",
-        secure=False,
+        secure=bool(cfg.cookie_secure),
         max_age=cfg.refresh_token_expire_days * 86400,
         path="/",
+    )
+    response.delete_cookie(
+        key=LOGGED_OUT_COOKIE_NAME,
+        path="/",
+        httponly=True,
+        samesite="lax",
+        secure=bool(cfg.cookie_secure),
     )
     return access
 
@@ -405,9 +413,75 @@ async def refresh_session(
 
 
 @router.post("/logout")
-async def logout(response: Response) -> dict[str, Any]:
-    response.delete_cookie(key=REFRESH_COOKIE_NAME, path="/")
+async def logout(request: Request, response: Response) -> dict[str, Any]:
+    cfg = request.app.state.settings
+    response.delete_cookie(
+        key=REFRESH_COOKIE_NAME,
+        path="/",
+        httponly=True,
+        samesite="lax",
+        secure=bool(cfg.cookie_secure),
+    )
+    response.set_cookie(
+        key=LOGGED_OUT_COOKIE_NAME,
+        value="1",
+        httponly=True,
+        samesite="lax",
+        secure=bool(cfg.cookie_secure),
+        max_age=cfg.refresh_token_expire_days * 86400,
+        path="/",
+    )
     return {"ok": True}
+
+
+@router.post("/enter-single-user")
+async def enter_single_user(
+    request: Request,
+    response: Response,
+    session: AsyncSession = Depends(get_db_session),
+) -> dict[str, Any]:
+    cfg = request.app.state.settings
+    if cfg.effective_auth_mode() != "single_user":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="仅单人模式支持免密进入",
+        )
+    response.delete_cookie(
+        key=LOGGED_OUT_COOKIE_NAME,
+        path="/",
+        httponly=True,
+        samesite="lax",
+        secure=bool(cfg.cookie_secure),
+    )
+    user = AuthenticatedUser(
+        user_id="usr-admin-seed",
+        username=cfg.default_admin_username.lower(),
+        display_name="系统管理员",
+        role="super_admin",
+    )
+    row = await session.get(UserRow, user.user_id)
+    groups = await _load_user_groups(session, user.user_id)
+    prefs = await session.get(UserPreferenceRow, user.user_id)
+    base = (
+        _user_dto(row)
+        if row is not None
+        else {
+            "user_id": user.user_id,
+            "username": user.username,
+            "display_name": user.display_name,
+            "role": user.role,
+            "is_system_admin": True,
+            "is_active": True,
+        }
+    )
+    return {
+        "ok": True,
+        "user": {
+            **base,
+            "groups": groups,
+            "preferences": _prefs_dto(user.user_id, prefs),
+        },
+    }
 
 
 @router.get("/me")
@@ -422,7 +496,10 @@ async def get_me(
         user = decode_access_token(token, cfg.plugin_secret_key)
     elif request.cookies.get(REFRESH_COOKIE_NAME):
         user = decode_refresh_token(request.cookies[REFRESH_COOKIE_NAME], cfg.plugin_secret_key)
-    elif cfg.effective_auth_mode() == "single_user":
+    elif (
+        cfg.effective_auth_mode() == "single_user"
+        and request.cookies.get(LOGGED_OUT_COOKIE_NAME) != "1"
+    ):
         user = AuthenticatedUser(
             user_id="usr-admin-seed",
             username=cfg.default_admin_username.lower(),

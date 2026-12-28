@@ -61,11 +61,13 @@ const DEFAULT_HOST_LABELS = ["主播1", "主播2", "主播3", "主播4", "主播
 export function ProjectCreateModal({
   open,
   editingProject,
+  defaultMode,
   onClose,
   onSubmit,
 }: {
   open: boolean;
   editingProject?: Project | null;
+  defaultMode?: ProjectMode;
   onClose: () => void;
   onSubmit: (data: {
     title: string;
@@ -120,7 +122,7 @@ export function ProjectCreateModal({
       setPreviewUrl(editingProject.cover_url ?? null);
     } else {
       setTitle("");
-      setMode("radio_drama");
+      setMode(defaultMode ?? "radio_drama");
       setDescription("");
       setInitialEpTitle("第 1 集");
       setProgramFormatId("news");
@@ -138,7 +140,7 @@ export function ProjectCreateModal({
         })
         .catch(() => setAvailableSkills([]));
     }
-  }, [open, editingProject]);
+  }, [open, editingProject, defaultMode]);
 
   useEffect(() => {
     return () => {

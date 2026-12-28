@@ -17,12 +17,14 @@ from .models.tables import GroupMemberRow, UserGroupRow, UserRow
 from .plugins.limiter import BaseConcurrencyLimiter, InMemoryConcurrencyLimiter, ValkeyConcurrencyLimiter
 from .plugins.pipeline import PluginPipelineService
 from .plugins.registry import PluginRegistryService
+from .harness.context import AgentRunController
+from .routers.agent_chat import router as agent_chat_router
 from .routers.agents import router as agents_router
 from .routers.auth import router as auth_router
 from .routers.health import router as health_router
 from .routers.jobs import router as jobs_router
 from .routers.media import router as media_router
-from .routers.plugins import router as plugins_router
+from .routers.plugins import router as plugins_router, webhook_router as plugins_webhook_router
 from .routers.projects import router as projects_router
 from .routers.prompts import router as prompts_router
 from .routers.render import router as render_router
@@ -129,6 +131,15 @@ def create_app(
     limiter: BaseConcurrencyLimiter | None = None,
 ) -> FastAPI:
     cfg = settings or get_settings()
+    if (
+        cfg.effective_auth_mode() == "strict"
+        and cfg.app_env != "test"
+        and cfg.plugin_secret_key.strip() in {"", "dev-change-me-in-production"}
+    ):
+        raise RuntimeError(
+            "Refusing to start in strict auth mode with default/empty PLUGIN_SECRET_KEY. "
+            "Set a strong PLUGIN_SECRET_KEY in .env."
+        )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -164,6 +175,7 @@ def create_app(
         app.state.pipeline = pipeline
         app.state.plugin_pipeline = pipeline
         app.state.job_service = AsyncJobService(app.state)
+        app.state.agent_run_controller = AgentRunController()
 
         await init_db(engine)
         await _ensure_bucket_with_retry(store)
@@ -198,6 +210,7 @@ def create_app(
     auth_deps = [Depends(get_optional_user)]
     app.include_router(health_router)
     app.include_router(auth_router)
+    app.include_router(plugins_webhook_router)
     app.include_router(jobs_router, dependencies=auth_deps)
     app.include_router(plugins_router, dependencies=auth_deps)
     app.include_router(prompts_router, dependencies=auth_deps)
@@ -208,6 +221,7 @@ def create_app(
     app.include_router(workspace_router, dependencies=auth_deps)
     app.include_router(review_router, dependencies=auth_deps)
     app.include_router(agents_router, dependencies=auth_deps)
+    app.include_router(agent_chat_router, dependencies=auth_deps)
     return app
 
 

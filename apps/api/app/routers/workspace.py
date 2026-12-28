@@ -42,6 +42,7 @@ from ..core.security import (
     AuthenticatedUser,
     get_optional_user,
     record_audit_log,
+    require_creator_role,
     require_project_access,
 )
 from ..models.tables import (
@@ -121,8 +122,10 @@ async def get_episode_lock(
     episode_id: str,
     request: Request,
     session: AsyncSession = Depends(get_db_session),
+    user: AuthenticatedUser | None = Depends(get_optional_user),
 ) -> dict[str, Any]:
     ep = await _get_episode_or_404(session, episode_id)
+    await require_project_access(session, ep.project_id, user)
     lock = await request.app.state.edit_locks.get_lock(episode_id)
     return {
         "episode_id": episode_id,
@@ -248,8 +251,10 @@ async def get_canvas(
     episode_id: str,
     response: Response,
     session: AsyncSession = Depends(get_db_session),
+    user: AuthenticatedUser | None = Depends(get_optional_user),
 ) -> CanvasGraph:
     ep = await _get_episode_or_404(session, episode_id)
+    await require_project_access(session, ep.project_id, user)
     response.headers["X-Episode-Version"] = str(int(ep.version or 1))
     if ep.canvas_graph_json:
         return CanvasGraph.model_validate(ep.canvas_graph_json)
@@ -284,8 +289,10 @@ async def save_canvas(
 async def seed_canvas_from_script(
     episode_id: str,
     session: AsyncSession = Depends(get_db_session),
+    user: AuthenticatedUser | None = Depends(require_creator_role()),
 ) -> CanvasGraph:
     ep = await _get_episode_or_404(session, episode_id)
+    await require_project_access(session, ep.project_id, user, allowed_roles=PROJECT_EDIT_ROLES)
     ir = (
         ScriptIR.model_validate(ep.script_ir_json)
         if ep.script_ir_json
@@ -434,8 +441,10 @@ async def synthesize_canvas_node(
     session: AsyncSession = Depends(get_db_session),
     pipeline: PluginPipelineService = Depends(get_pipeline),
     storage: StorageBackend = Depends(get_storage),
+    user: AuthenticatedUser | None = Depends(require_creator_role()),
 ) -> dict[str, Any]:
     ep = await _get_episode_or_404(session, episode_id)
+    await require_project_access(session, ep.project_id, user, allowed_roles=PROJECT_EDIT_ROLES)
     try:
         return await synthesize_node_and_persist(session, pipeline, ep, payload, storage=storage)
     except ValueError as exc:
@@ -480,9 +489,11 @@ async def quick_produce_episode(
     request: Request,
     response: Response,
     session: AsyncSession = Depends(get_db_session),
+    user: AuthenticatedUser | None = Depends(require_creator_role()),
 ) -> dict[str, Any]:
     """One-click creator fast lane: segment -> voice cards -> AI director -> audio -> timeline."""
     ep = await _get_episode_or_404(session, episode_id)
+    await require_project_access(session, ep.project_id, user, allowed_roles=PROJECT_EDIT_ROLES)
     if not payload.raw_text.strip():
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="raw_text cannot be empty")
     job_service = request.app.state.job_service
@@ -518,8 +529,11 @@ async def ai_generate_canvas(
     payload: AIGenerateCanvasRequest | None = Body(default=None),
     session: AsyncSession = Depends(get_db_session),
     registry: PluginRegistryService = Depends(get_registry),
+    user: AuthenticatedUser | None = Depends(require_creator_role()),
 ) -> dict[str, Any]:
     """AI Sound Director Agent: build scene-grouped CanvasGraph from ScriptIR."""
+    ep = await _get_episode_or_404(session, episode_id)
+    await require_project_access(session, ep.project_id, user, allowed_roles=PROJECT_EDIT_ROLES)
     opts = payload or AIGenerateCanvasRequest()
     try:
         return await generate_ai_director_canvas(
@@ -543,9 +557,11 @@ async def materialize_canvas_assets(
     response: Response,
     payload: MaterializeCanvasRequest | None = Body(default=None),
     session: AsyncSession = Depends(get_db_session),
+    user: AuthenticatedUser | None = Depends(require_creator_role()),
 ) -> dict[str, Any]:
     """Batch-synthesize missing dialogue takes & bind/generate missing BGM/SFX nodes."""
     ep = await _get_episode_or_404(session, episode_id)
+    await require_project_access(session, ep.project_id, user, allowed_roles=PROJECT_EDIT_ROLES)
     opts = payload or MaterializeCanvasRequest()
     job_service = request.app.state.job_service
     job_dto = await job_service.dispatch_canvas_materialize_job(
@@ -577,9 +593,11 @@ async def preview_canvas_timeline_diff(
     payload: CompileCanvasRequest | None = Body(default=None),
     session: AsyncSession = Depends(get_db_session),
     pipeline: PluginPipelineService = Depends(get_pipeline),
+    user: AuthenticatedUser | None = Depends(get_optional_user),
 ) -> dict[str, Any]:
     """Preview incremental diff between current CanvasGraph and existing TimelineJSON without mutating timeline."""
     ep = await _get_episode_or_404(session, episode_id)
+    await require_project_access(session, ep.project_id, user)
     opts = payload or CompileCanvasRequest(mode="incremental")
     existing_tl = TimelineJSON.model_validate(ep.timeline_json) if ep.timeline_json else default_timeline(episode_id)
 
@@ -608,9 +626,11 @@ async def sync_canvas_node_to_timeline(
     node_id: str,
     payload: SyncCanvasNodeRequest | None = Body(default=None),
     session: AsyncSession = Depends(get_db_session),
+    user: AuthenticatedUser | None = Depends(require_creator_role()),
 ) -> dict[str, Any]:
     """Hot-update a single canvas node's active Take / FX back into the timeline in place."""
     ep = await _get_episode_or_404(session, episode_id)
+    await require_project_access(session, ep.project_id, user, allowed_roles=PROJECT_EDIT_ROLES)
     opts = payload or SyncCanvasNodeRequest()
     try:
         return await sync_single_node_to_timeline(
@@ -634,8 +654,10 @@ async def compile_canvas_to_timeline(
     payload: CompileCanvasRequest | None = Body(default=None),
     session: AsyncSession = Depends(get_db_session),
     pipeline: PluginPipelineService = Depends(get_pipeline),
+    user: AuthenticatedUser | None = Depends(require_creator_role()),
 ) -> TimelineJSON:
     ep = await _get_episode_or_404(session, episode_id)
+    await require_project_access(session, ep.project_id, user, allowed_roles=PROJECT_EDIT_ROLES)
     return await compile_canvas_graph(session, pipeline, ep, payload or CompileCanvasRequest())
 
 
@@ -648,8 +670,10 @@ async def get_timeline(
     episode_id: str,
     response: Response,
     session: AsyncSession = Depends(get_db_session),
+    user: AuthenticatedUser | None = Depends(get_optional_user),
 ) -> TimelineJSON:
     ep = await _get_episode_or_404(session, episode_id)
+    await require_project_access(session, ep.project_id, user)
     response.headers["X-Episode-Version"] = str(int(ep.version or 1))
     if ep.timeline_json:
         return TimelineJSON.model_validate(ep.timeline_json)
@@ -770,7 +794,10 @@ async def _seed_default_presets(session: AsyncSession) -> None:
 
 
 @router.get("/api/v1/fx/presets", response_model=list[EffectPresetDTO])
-async def list_fx_presets(session: AsyncSession = Depends(get_db_session)) -> list[EffectPresetDTO]:
+async def list_fx_presets(
+    session: AsyncSession = Depends(get_db_session),
+    _user: AuthenticatedUser | None = Depends(get_optional_user),
+) -> list[EffectPresetDTO]:
     rows = (await session.execute(select(EffectPresetRow).order_by(EffectPresetRow.created_at.desc()))).scalars().all()
     if not rows:
         await _seed_default_presets(session)
@@ -782,6 +809,7 @@ async def list_fx_presets(session: AsyncSession = Depends(get_db_session)) -> li
 async def create_fx_preset(
     payload: EffectPresetCreateRequest,
     session: AsyncSession = Depends(get_db_session),
+    user: AuthenticatedUser | None = Depends(require_creator_role()),
 ) -> EffectPresetDTO:
     row = EffectPresetRow(
         preset_id=f"preset-{uuid.uuid4().hex[:10]}",
@@ -803,6 +831,7 @@ async def create_fx_preset(
 async def delete_fx_preset(
     preset_id: str,
     session: AsyncSession = Depends(get_db_session),
+    user: AuthenticatedUser | None = Depends(require_creator_role()),
 ) -> Response:
     row = await session.get(EffectPresetRow, preset_id)
     if row is None:
@@ -819,7 +848,10 @@ async def audition_fx_loop(
     session: AsyncSession = Depends(get_db_session),
     storage: StorageBackend = Depends(get_storage),
     registry: PluginRegistryService = Depends(get_registry),
+    user: AuthenticatedUser | None = Depends(require_creator_role()),
 ) -> Response:
+    if payload.project_id:
+        await require_project_access(session, payload.project_id, user, allowed_roles=PROJECT_EDIT_ROLES)
     """Render a 5-8s loop audition snippet through Pedalboard/VST and stream lightweight Opus."""
     asset_row = await session.get(MediaAssetRow, payload.media_asset_id)
     if asset_row is None:
@@ -892,9 +924,11 @@ async def patch_timeline_clip(
     payload: PatchClipRequest,
     session: AsyncSession = Depends(get_db_session),
     pipeline: PluginPipelineService = Depends(get_pipeline),
+    user: AuthenticatedUser | None = Depends(require_creator_role()),
 ) -> dict[str, Any]:
     """Synthesize a short localized patch audio clip for non-destructive Clip Editor replacement."""
     ep = await _get_episode_or_404(session, episode_id)
+    await require_project_access(session, ep.project_id, user, allowed_roles=PROJECT_EDIT_ROLES)
     chosen_plugin = payload.tts_plugin_id
     chosen_voice = payload.voice_id
 

@@ -31,12 +31,17 @@ from vox_media_worker import ingest_audio_asset
 
 from ..core.database import yield_session
 from ..core.security import (
+    PROJECT_EDIT_ROLES,
+    PROJECT_EXPORT_MASTER_ROLES,
     AuthenticatedUser,
     decrypt_secret,
     get_optional_user,
     get_user_group_ids,
     is_system_admin,
     record_audit_log,
+    require_creator_role,
+    require_project_access,
+    resolve_project_role,
     validate_external_url,
 )
 from ..models.tables import MediaAssetRow, PluginConfigRow, PluginUsageLogRow
@@ -219,6 +224,7 @@ async def search_media_unified(
     payload: UnifiedMediaSearchRequest,
     session: AsyncSession = Depends(get_db_session),
     registry: PluginRegistryService = Depends(get_registry),
+    _user: AuthenticatedUser | None = Depends(get_optional_user),
 ) -> dict[str, Any]:
     local_assets: list[dict[str, Any]] = []
     if payload.include_local:
@@ -269,8 +275,10 @@ async def ingest_media(
     request: Request,
     session: AsyncSession = Depends(get_db_session),
     storage: StorageBackend = Depends(get_storage),
-    current_user: AuthenticatedUser | None = Depends(get_optional_user),
+    current_user: AuthenticatedUser | None = Depends(require_creator_role()),
 ) -> MediaAsset:
+    if payload.project_id:
+        await require_project_access(session, payload.project_id, current_user, allowed_roles=PROJECT_EDIT_ROLES)
     try:
         cfg = request.app.state.settings
         raw = await pull_audio_bytes(
@@ -315,7 +323,10 @@ async def ingest_media_upload(
     project_id: str | None = Form(default=None),
     session: AsyncSession = Depends(get_db_session),
     storage: StorageBackend = Depends(get_storage),
+    current_user: AuthenticatedUser | None = Depends(require_creator_role()),
 ) -> MediaAsset:
+    if project_id:
+        await require_project_access(session, project_id, current_user, allowed_roles=PROJECT_EDIT_ROLES)
     raw = await file.read()
     if not raw:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Uploaded file is empty")
@@ -342,8 +353,11 @@ async def ingest_video_upload(
     project_id: str | None = Form(default=None),
     session: AsyncSession = Depends(get_db_session),
     storage: StorageBackend = Depends(get_storage),
+    current_user: AuthenticatedUser | None = Depends(require_creator_role()),
 ) -> MediaAsset:
     """Store a reference video in RustFS for frame-accurate <video> timeline sync."""
+    if project_id:
+        await require_project_access(session, project_id, current_user, allowed_roles=PROJECT_EDIT_ROLES)
     raw = await file.read()
     if not raw:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Uploaded video is empty")
@@ -387,8 +401,11 @@ async def generate_music_media(
     session: AsyncSession = Depends(get_db_session),
     storage: StorageBackend = Depends(get_storage),
     registry: PluginRegistryService = Depends(get_registry),
+    current_user: AuthenticatedUser | None = Depends(require_creator_role()),
 ) -> MediaAsset:
     """Invoke SeedMusic 1.0 Preview via Jimeng CLI bridge and ingest dual-stream BGM into RustFS."""
+    if payload.project_id:
+        await require_project_access(session, payload.project_id, current_user, allowed_roles=PROJECT_EDIT_ROLES)
     await registry.seed_builtin_presets(session)
     plugin_row = await session.get(PluginConfigRow, payload.plugin_id)
     if plugin_row is None or not plugin_row.endpoint_url:
@@ -493,6 +510,7 @@ async def stream_media_video(
     request: Request,
     session: AsyncSession = Depends(get_db_session),
     storage: StorageBackend = Depends(get_storage),
+    _user: AuthenticatedUser | None = Depends(get_optional_user),
 ) -> Response:
     """Stream reference video using true HTTP 206 Partial Content Range requests."""
     row = await session.get(MediaAssetRow, asset_id)
@@ -542,6 +560,7 @@ async def stream_media_video(
 async def get_media_asset(
     asset_id: str,
     session: AsyncSession = Depends(get_db_session),
+    _user: AuthenticatedUser | None = Depends(get_optional_user),
 ) -> MediaAsset:
     row = await session.get(MediaAssetRow, asset_id)
     if row is None:
@@ -554,10 +573,13 @@ async def update_media_asset(
     asset_id: str,
     payload: MediaAssetUpdateRequest,
     session: AsyncSession = Depends(get_db_session),
+    current_user: AuthenticatedUser | None = Depends(require_creator_role()),
 ) -> MediaAsset:
     row = await session.get(MediaAssetRow, asset_id)
     if row is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Asset '{asset_id}' not found")
+    if row.project_id:
+        await require_project_access(session, row.project_id, current_user, allowed_roles=PROJECT_EDIT_ROLES)
     updates = payload.model_dump(exclude_unset=True)
     if "name" in updates and updates["name"] is not None:
         row.name = updates["name"]
@@ -582,10 +604,21 @@ async def delete_media_asset(
     asset_id: str,
     session: AsyncSession = Depends(get_db_session),
     storage: StorageBackend = Depends(get_storage),
+    current_user: AuthenticatedUser | None = Depends(require_creator_role()),
 ) -> Response:
     row = await session.get(MediaAssetRow, asset_id)
     if row is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Asset '{asset_id}' not found")
+    if current_user is not None and not is_system_admin(current_user):
+        is_owner = bool(row.owner_id and row.owner_id == current_user.user_id)
+        is_proj_producer = False
+        if row.project_id:
+            is_proj_producer = (await resolve_project_role(session, row.project_id, current_user)) == "producer"
+        if not (is_owner or is_proj_producer):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="仅资产所有者、项目制片人或平台管理员可删除该媒资",
+            )
     for key in (row.master_s3_key, row.preview_s3_key, row.peaks_s3_key):
         if key:
             try:
@@ -602,6 +635,7 @@ async def stream_media_preview_opus(
     asset_id: str,
     session: AsyncSession = Depends(get_db_session),
     storage: StorageBackend = Depends(get_storage),
+    _user: AuthenticatedUser | None = Depends(get_optional_user),
 ) -> Response:
     """Stream lightweight preview.opus to browser (never master.wav)."""
     row = await session.get(MediaAssetRow, asset_id)
@@ -624,6 +658,7 @@ async def get_media_peaks(
     asset_id: str,
     session: AsyncSession = Depends(get_db_session),
     storage: StorageBackend = Depends(get_storage),
+    _user: AuthenticatedUser | None = Depends(get_optional_user),
 ) -> PeaksData:
     row = await session.get(MediaAssetRow, asset_id)
     if row is None or not row.peaks_s3_key:
@@ -638,11 +673,22 @@ async def download_media_asset(
     format: Literal["wav", "opus"] = Query(default="wav"),
     session: AsyncSession = Depends(get_db_session),
     storage: StorageBackend = Depends(get_storage),
+    current_user: AuthenticatedUser | None = Depends(get_optional_user),
 ) -> Response:
     """Stream lossless master.wav or lightweight preview.opus as a downloadable attachment."""
     row = await session.get(MediaAssetRow, asset_id)
     if row is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Asset '{asset_id}' not found")
+    if format == "wav" and row.kind == AssetKind.EXPORT_MASTER.value:
+        if row.project_id:
+            await require_project_access(
+                session,
+                row.project_id,
+                current_user,
+                allowed_roles=PROJECT_EXPORT_MASTER_ROLES,
+            )
+        elif current_user is not None and not is_system_admin(current_user) and current_user.role in {"viewer", "reviewer_1", "reviewer_2"}:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权下载无损成片母带")
 
     if format == "wav":
         key = row.master_s3_key
@@ -696,6 +742,7 @@ async def get_media_urls(
     expires_in_s: int = 3600,
     session: AsyncSession = Depends(get_db_session),
     storage: StorageBackend = Depends(get_storage),
+    _user: AuthenticatedUser | None = Depends(get_optional_user),
 ) -> dict[str, Any]:
     row = await session.get(MediaAssetRow, asset_id)
     if row is None:

@@ -91,7 +91,7 @@ export function EpisodeWorkflowBar({
       <div className="flex min-w-0 shrink-0 items-center gap-2">
         <button
           type="button"
-          onClick={() => void navigate("/")}
+          onClick={() => void navigate("/projects")}
           className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md px-2 text-[11px] font-medium text-zinc-400 transition hover:bg-[#1e2129] hover:text-zinc-100"
           title="返回作品集"
         >

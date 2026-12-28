@@ -24,7 +24,16 @@ from vox_contracts import (
 from vox_media_worker import ingest_audio_asset, render_timeline
 
 from ..core.database import yield_session
-from ..core.security import AuthenticatedUser, get_optional_user
+from ..core.security import (
+    PROJECT_EDIT_ROLES,
+    PROJECT_EXPORT_MASTER_ROLES,
+    AuthenticatedUser,
+    get_optional_user,
+    is_system_admin,
+    require_creator_role,
+    require_episode_access,
+    require_project_access,
+)
 from ..models.tables import EpisodeRow, MediaAssetRow, ProjectRow, RenderJobRow, ReviewAnnotationRow
 from ..plugins.pipeline import media_row_to_dto, persist_media_asset_row, pull_audio_bytes
 from ..plugins.registry import PluginRegistryService
@@ -99,8 +108,10 @@ async def render_timeline_endpoint(
     storage: StorageBackend = Depends(get_storage),
     registry: PluginRegistryService = Depends(get_registry),
     job_service: AsyncJobService = Depends(get_job_service),
-    user: AuthenticatedUser | None = Depends(get_optional_user),
+    user: AuthenticatedUser | None = Depends(require_creator_role()),
 ) -> Any:
+    if payload.project_id:
+        await require_project_access(session, payload.project_id, user, allowed_roles=PROJECT_EDIT_ROLES)
     asset_keys = await _collect_asset_keys(session, payload.timeline)
     if payload.async_mode:
         job_dto = await job_service.dispatch_render_job(
@@ -205,8 +216,17 @@ async def render_timeline_endpoint(
 async def list_episode_renders(
     episode_id: str,
     session: AsyncSession = Depends(get_db_session),
+    user: AuthenticatedUser | None = Depends(get_optional_user),
 ) -> list[dict[str, Any]]:
     """Return the 20 most recent render records for an episode with direct download paths."""
+    ep = await session.get(EpisodeRow, episode_id)
+    if ep is not None:
+        await require_project_access(session, ep.project_id, user)
+    elif user is not None and not is_system_admin(user):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Episode '{episode_id}' not found",
+        )
     stmt = (
         select(RenderJobRow)
         .where(RenderJobRow.episode_id == episode_id)
@@ -257,8 +277,10 @@ async def export_daw_endpoint(
     session: AsyncSession = Depends(get_db_session),
     storage: StorageBackend = Depends(get_storage),
     job_service: AsyncJobService = Depends(get_job_service),
-    user: AuthenticatedUser | None = Depends(get_optional_user),
+    user: AuthenticatedUser | None = Depends(require_creator_role()),
 ) -> Any:
+    if payload.project_id:
+        await require_project_access(session, payload.project_id, user, allowed_roles=PROJECT_EDIT_ROLES)
     asset_keys = await _collect_asset_keys(session, payload.timeline)
     if payload.async_mode:
         job_dto = await job_service.dispatch_export_daw_job(
@@ -322,7 +344,9 @@ async def export_daw_endpoint(
 @router.get("/download/{s3_key:path}")
 async def download_export_artifact(
     s3_key: str,
+    session: AsyncSession = Depends(get_db_session),
     storage: StorageBackend = Depends(get_storage),
+    user: AuthenticatedUser | None = Depends(get_optional_user),
 ) -> Response:
     """Safely stream exported DAW bundle/session files from RustFS to the browser."""
     if ".." in s3_key or not (s3_key.startswith("exports/") or s3_key.startswith("projects/")):
@@ -330,6 +354,12 @@ async def download_export_artifact(
     suffix = Path(s3_key).suffix.lower()
     if suffix not in {".zip", ".rpp", ".sesx"}:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Unsupported export extension")
+    if s3_key.startswith("projects/"):
+        parts = s3_key.split("/")
+        if len(parts) >= 2 and parts[1]:
+            await require_project_access(session, parts[1], user, allowed_roles=PROJECT_EXPORT_MASTER_ROLES)
+    elif user is not None and user.role in {"viewer", "reviewer_1", "reviewer_2"}:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权下载导出工程包")
     media_types = {
         ".zip": "application/zip",
         ".rpp": "text/plain; charset=utf-8",
@@ -355,11 +385,10 @@ async def build_delivery_package_endpoint(
     episode_id: str,
     session: AsyncSession = Depends(get_db_session),
     storage: StorageBackend = Depends(get_storage),
+    user: AuthenticatedUser | None = Depends(get_optional_user),
 ) -> dict[str, Any]:
     """Build one-click Broadcast & Podcast compliance delivery ZIP (-23 LUFS WAV + -16 LUFS M4A + SRT/LRC + PDF/HTML QA report)."""
-    ep = await session.get(EpisodeRow, episode_id)
-    if ep is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Episode '{episode_id}' not found")
+    ep, _ = await require_episode_access(session, episode_id, user, allowed_roles=PROJECT_EXPORT_MASTER_ROLES)
     proj = await session.get(ProjectRow, ep.project_id)
     if not ep.timeline_json:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="该剧集尚未生成多轨时间轴，请先推送入轨")
@@ -456,10 +485,13 @@ async def build_delivery_package_endpoint(
 async def download_delivery_package(
     episode_id: str,
     delivery_id: str,
+    session: AsyncSession = Depends(get_db_session),
     storage: StorageBackend = Depends(get_storage),
+    user: AuthenticatedUser | None = Depends(get_optional_user),
 ) -> Response:
     if ".." in episode_id or ".." in delivery_id or "/" in delivery_id:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid delivery id")
+    await require_episode_access(session, episode_id, user, allowed_roles=PROJECT_EXPORT_MASTER_ROLES)
     zip_key = f"exports/{episode_id}/{delivery_id}.zip"
     try:
         data = await storage.download_bytes(zip_key)
@@ -478,11 +510,10 @@ async def clock_fit_episode_endpoint(
     episode_id: str,
     payload: ClockFitRequest,
     session: AsyncSession = Depends(get_db_session),
+    user: AuthenticatedUser | None = Depends(require_creator_role()),
 ) -> dict[str, Any]:
     """Analyze or apply non-destructive smart clock-fit adjustments to hit broadcast target duration."""
-    ep = await session.get(EpisodeRow, episode_id)
-    if ep is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Episode '{episode_id}' not found")
+    ep, _ = await require_episode_access(session, episode_id, user, allowed_roles=PROJECT_EDIT_ROLES)
     if not ep.timeline_json:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="该剧集尚未生成多轨时间轴")
 

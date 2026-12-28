@@ -74,7 +74,7 @@ voxstudio/
 
 | 服务 | 容器名 | 地址 | 说明 |
 | :--- | :--- | :--- | :--- |
-| Web 前端工作台 (PWA) | `voxstudio-web` | `http://localhost:3000`（冲突可设 `WEB_PORT`，本机当前为 `3100`） | `/`、`/script`、`/canvas`、`/timeline`、`/prompts`、`/review`、`/assets`、`/plugins`、`/team`、`/preferences`、`/invite/[token]` |
+| Web 前端工作台 (PWA) | `voxstudio-web` | `http://localhost:3000`（冲突可设 `WEB_PORT`，本机当前为 `3100`） | `/login`、`/`、`/projects`、`/script`、`/canvas`、`/timeline`、`/prompts`、`/review`、`/assets`、`/plugins`、`/team`、`/preferences`、`/invite/[token]` |
 | FastAPI 核心服务 | `voxstudio-api` | `http://localhost:8000` | 健康检查 `/health`，Swagger 文档 `/docs` |
 | PostgreSQL 16 + pgvector | `voxstudio-postgres` | `localhost:5432` | `JSONB` 工程存储 + `vector` 扩展 |
 | RustFS S3 API | `voxstudio-rustfs` | `http://localhost:9000` | Path-Style S3 对象存储（默认桶 `voxstudio-media`） |
@@ -195,3 +195,7 @@ cd apps/api && ../../.venv/bin/alembic upgrade head
 - [x] **VoxStudio v2.0 生产套件**：剧本台就地嵌入已挂载 Skill 胶囊与 `套用模板` 下拉（第三层模板补齐数据库 CRUD 与恢复默认）；广播节目串联单支持非台词音频环节（歌曲/垫乐/片花/实录/连线）；新增浏览器 48kHz WAV 麦克风直录组件（`MicRecordButton`，覆盖角色参考音、音频环节、单句直录与多轨 `直录入轨`）；支持「设为栏目模板 / 从模板或上期克隆」；落地广电与新媒体一键合规交付包 ZIP（`-23 LUFS` WAV + `-16 LUFS` 含封面/章节 M4A + SRT/LRC + `%PDF-1.4`/HTML 签字报告）及智能卡时长助手。
 - [x] **v2.1 体验减法与「自动挡 + 手动挡」工作流**：空白剧集「一键生成初版节目」快车道（`/quick-produce`）、单集顶部 4 步步骤条（`EpisodeWorkflowBar`）、剧本直推剪辑台（`/script/push-to-timeline`）、全站 800ms 防抖静默自动保存（`useAutoSave`，移除全部手动保存按钮）、左侧 3 项极简主导航 + 左下角 `工作台设置` 抽屉、9 套听感音色卡、技术参数折叠与全站文案去技术化。
 - [x] **v2.1 本地私有云协作、四层配置与手感漫游**：`AUTH_MODE` 双模式（`single_user` / `strict`）、HttpOnly Refresh Cookie + 30m Access JWT、首次管理员初始化向导、免邮件一次性邀请链接（`/invite/[token]`）、OIDC 扩展口、用户组隔离与月度 AI 额度、6 档广电项目角色、Valkey 30s 软编辑锁 + 接管自动保护快照 + `EpisodeRow.version` 409 乐观锁、克隆音色可见性隔离（`private`/`group`/`public`）、四层作用域提示词/Skill（`project > user > group > system`）、个人快捷键预设与云端漫游（`/preferences`：剪映/Premiere/REAPER）以及修复侧栏跨页收起/展开一致性。
+- [x] **v3.0 登录首页重构、P0 全站安全收口与无限画布 Agent 底座**：
+  - **P0 全站鉴权与部署加固**：补齐全部 10 个业务路由的显式项目/角色权限校验（OpenAPI 121 条路径自动遍历 401 审计零漏网）；HMAC `/webhooks/{plugin_id}` 独立挂载；`COOKIE_SECURE` 环境变量控制 Cookie 安全位；`strict` 生产模式下默认 `PLUGIN_SECRET_KEY` 拒绝启动；补齐 Alembic `0004_prompts_rbac_and_prefs` 与 `0005_agent_harness` 正式迁移并完成在线 PostgreSQL 升级。
+  - **三层入口与真实登出修复**：拆分独立三态登录/初始化页 `/login`、制作人开工驾驶舱 `/`（含「一句需求，直接开工」大对话框、4 形态快捷卡片、最近作品、待审与编辑锁、后台任务与引擎状态）与作品集 `/projects`；侧边栏升级为 4 项（首页 / 作品集 / 当前创作台 / 素材资产库）；新增 `vox_logged_out` Cookie 与 `/api/v1/auth/enter-single-user`，彻底统一前后端会话状态并修复退出登录幽灵复活为管理员的问题。
+  - **轻量 Python Agent Harness 与无限画布副导演**：新增 `agent_sessions`、`agent_messages`（`parent_id` 树状分叉）、`agent_approvals` 三表及双端契约；内置 `apps/api/app/harness/`（上下文自动压缩、运行中插话纠偏/中止、轻重模型路由）与 **10 个核心导演工具**（5 读 + 5 受控写，硬跳过锁定节点、修改前自动留快照支持一键撤销、付费批量与覆盖同步必弹确认卡、耗时任务丢后台队列不卡聊）；`api.ts` 按域拆分为 6 个模块（`apps/web/src/lib/api-modules/`）；无限画布接入右侧可折叠 `AgentDrawer`（Plan/Execute 双模式、框选上下文、高亮变动卡片、`ApprovalCard` / `PlanCard`）；暴露标准 MCP JSON-RPC 2.0 端点 `POST /api/v1/agent/mcp` 供外部 OpenCode / DeepSeek Harness 远程调用。

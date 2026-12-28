@@ -14,7 +14,13 @@ from ..agents import (
     run_music_recommendation_agent,
 )
 from ..core.database import yield_session
-from ..core.security import AuthenticatedUser, get_optional_user
+from ..core.security import (
+    PROJECT_EDIT_ROLES,
+    AuthenticatedUser,
+    get_optional_user,
+    require_creator_role,
+    require_episode_access,
+)
 from ..models.tables import EpisodeRow
 from ..plugins.registry import PluginRegistryService
 from ..services.jobs import AsyncJobService
@@ -60,7 +66,14 @@ async def editing_advice(
     payload: EditingAdviceRequest,
     session: AsyncSession = Depends(get_db_session),
     registry: PluginRegistryService = Depends(get_registry),
+    user: AuthenticatedUser | None = Depends(get_optional_user),
 ) -> dict[str, Any]:
+    await require_episode_access(
+        session,
+        episode_id,
+        user,
+        allowed_roles=PROJECT_EDIT_ROLES if payload.apply_adjustments else None,
+    )
     try:
         return await run_editing_advice_agent(
             session,
@@ -83,10 +96,8 @@ async def qa_report(
     storage: StorageBackend = Depends(get_storage),
     user: AuthenticatedUser | None = Depends(get_optional_user),
 ) -> Any:
+    ep, _ = await require_episode_access(session, episode_id, user)
     if payload.async_mode:
-        ep = await session.get(EpisodeRow, episode_id)
-        if ep is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Episode '{episode_id}' not found")
         job_service: AsyncJobService = request.app.state.job_service
         job_dto = await job_service.dispatch_qa_job(
             session,
@@ -121,7 +132,9 @@ async def recommend_music(
     payload: MusicRecommendRequest,
     session: AsyncSession = Depends(get_db_session),
     registry: PluginRegistryService = Depends(get_registry),
+    user: AuthenticatedUser | None = Depends(require_creator_role()),
 ) -> dict[str, Any]:
+    await require_episode_access(session, episode_id, user, allowed_roles=PROJECT_EDIT_ROLES)
     try:
         return await run_music_recommendation_agent(
             session,

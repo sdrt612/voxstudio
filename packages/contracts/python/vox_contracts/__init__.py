@@ -1,3 +1,14 @@
+from .agent import (
+    AgentApproval,
+    AgentApprovalStatus,
+    AgentMessage,
+    AgentMessageRole,
+    AgentSession,
+    AgentSessionMode,
+    AgentSessionStatus,
+    AgentToolRisk,
+    AgentToolSpec,
+)
 from .canvas import CanvasEdge, CanvasGraph, CanvasNode, CanvasViewport, XYPosition
 from .common import (
     CONTRACT_VERSION,
@@ -101,6 +112,15 @@ __all__ = [
     "SystemPromptTemplate",
     "CreationSkill",
     "QuickPromptTemplate",
+    "AgentSessionMode",
+    "AgentSessionStatus",
+    "AgentMessageRole",
+    "AgentApprovalStatus",
+    "AgentToolRisk",
+    "AgentToolSpec",
+    "AgentApproval",
+    "AgentMessage",
+    "AgentSession",
     "VoiceRightsMetadata",
     "CopyrightMetadata",
     "PeaksData",

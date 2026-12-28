@@ -17,7 +17,11 @@ from ..core.security import (
     AuthenticatedUser,
     ensure_project_review_permission,
     get_optional_user,
+    is_system_admin,
     record_audit_log,
+    require_episode_access,
+    require_project_access,
+    resolve_project_role,
 )
 from ..models.tables import EpisodeRow, PluginUsageLogRow, ReviewAnnotationRow
 
@@ -101,10 +105,9 @@ async def list_annotations(
     stage: ReviewStage | None = Query(default=None),
     status_filter: ReviewStatus | None = Query(default=None, alias="status"),
     session: AsyncSession = Depends(get_db_session),
+    user: AuthenticatedUser | None = Depends(get_optional_user),
 ) -> list[ReviewAnnotation]:
-    ep = await session.get(EpisodeRow, episode_id)
-    if ep is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Episode '{episode_id}' not found")
+    await require_episode_access(session, episode_id, user)
     stmt = select(ReviewAnnotationRow).where(ReviewAnnotationRow.episode_id == episode_id)
     if stage is not None:
         stmt = stmt.where(ReviewAnnotationRow.stage == stage.value)
@@ -126,9 +129,9 @@ async def create_annotation(
     session: AsyncSession = Depends(get_db_session),
     user: AuthenticatedUser | None = Depends(get_optional_user),
 ) -> ReviewAnnotation:
-    ep = await session.get(EpisodeRow, episode_id)
-    if ep is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Episode '{episode_id}' not found")
+    ep, role = await require_episode_access(session, episode_id, user)
+    if user is not None and not is_system_admin(user) and role == "viewer":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="旁听角色不可创建批注")
     if not payload.comment.strip():
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Comment cannot be empty")
 
@@ -176,13 +179,22 @@ async def update_annotation(
     annotation_id: str,
     payload: AnnotationUpdateRequest,
     session: AsyncSession = Depends(get_db_session),
+    user: AuthenticatedUser | None = Depends(get_optional_user),
 ) -> ReviewAnnotation:
+    ep, role = await require_episode_access(session, episode_id, user)
     row = await session.get(ReviewAnnotationRow, annotation_id)
     if row is None or row.episode_id != episode_id:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Annotation '{annotation_id}' not found",
         )
+    if (
+        user is not None
+        and not is_system_admin(user)
+        and row.reviewer_id != user.user_id
+        and role not in {"producer", "editor", "reviewer_1", "reviewer_2", "reviewer_3"}
+    ):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权修改该审片批注")
     if payload.comment is not None:
         row.comment = payload.comment.strip()
     if payload.stage is not None:
@@ -204,13 +216,17 @@ async def delete_annotation(
     episode_id: str,
     annotation_id: str,
     session: AsyncSession = Depends(get_db_session),
+    user: AuthenticatedUser | None = Depends(get_optional_user),
 ) -> Response:
+    ep, role = await require_episode_access(session, episode_id, user)
     row = await session.get(ReviewAnnotationRow, annotation_id)
     if row is None or row.episode_id != episode_id:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Annotation '{annotation_id}' not found",
         )
+    if user is not None and not is_system_admin(user) and row.reviewer_id != user.user_id and role != "producer":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="仅批注作者、制片人或管理员可删除批注")
     await session.delete(row)
     await session.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)
@@ -278,7 +294,10 @@ async def get_plugin_metering(
     project_id: str | None = Query(default=None),
     limit: int = Query(default=25, ge=1, le=200),
     session: AsyncSession = Depends(get_db_session),
+    user: AuthenticatedUser | None = Depends(get_optional_user),
 ) -> dict[str, Any]:
+    if project_id:
+        await require_project_access(session, project_id, user)
     base_where = []
     if project_id:
         base_where.append(PluginUsageLogRow.project_id == project_id)

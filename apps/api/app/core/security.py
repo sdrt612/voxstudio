@@ -18,9 +18,10 @@ from fastapi import Depends, HTTPException, Request, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ..models.tables import AuditLogRow, GroupMemberRow, ProjectMemberRow, ProjectRow
+from ..models.tables import AuditLogRow, EpisodeRow, GroupMemberRow, ProjectMemberRow, ProjectRow
 
 REFRESH_COOKIE_NAME = "vox_refresh_token"
+LOGGED_OUT_COOKIE_NAME = "vox_logged_out"
 
 USER_ROLES: tuple[str, ...] = (
     "super_admin",
@@ -44,6 +45,9 @@ PROJECT_ROLES: tuple[str, ...] = (
 )
 
 PROJECT_EDIT_ROLES: frozenset[str] = frozenset({"producer", "editor"})
+PROJECT_READ_ROLES: frozenset[str] = frozenset(PROJECT_ROLES)
+PROJECT_EXPORT_MASTER_ROLES: frozenset[str] = frozenset({"producer", "editor", "reviewer_3"})
+CREATOR_SYSTEM_ROLES: tuple[str, ...] = ("super_admin", "admin", "producer", "editor", "writer", "member")
 
 STAGE_ADVANCE_ROLES: dict[str, set[str]] = {
     "draft": {"super_admin", "admin", "producer", "editor", "writer", "reviewer_1", "reviewer_2", "reviewer_3"},
@@ -344,7 +348,10 @@ async def get_optional_user(request: Request) -> AuthenticatedUser | None:
             return decode_refresh_token(cookie_token, settings.plugin_secret_key)
         except HTTPException:
             pass
-    if settings.effective_auth_mode() == "strict":
+    if (
+        settings.effective_auth_mode() == "strict"
+        or request.cookies.get(LOGGED_OUT_COOKIE_NAME) == "1"
+    ):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Authentication required",
@@ -382,6 +389,28 @@ def require_roles(*allowed_roles: str):
 
 def require_system_admin():
     return require_roles("super_admin", "admin")
+
+
+def require_creator_role():
+    """Allow creator/editorial/admin system roles while blocking viewer and reviewer-only roles from billing/write actions."""
+    return require_roles(*CREATOR_SYSTEM_ROLES)
+
+
+async def require_episode_access(
+    session: AsyncSession,
+    episode_id: str,
+    user: AuthenticatedUser | None,
+    *,
+    allowed_roles: Iterable[str] | None = None,
+) -> tuple[EpisodeRow, str]:
+    ep = await session.get(EpisodeRow, episode_id)
+    if ep is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Episode '{episode_id}' not found",
+        )
+    role = await require_project_access(session, ep.project_id, user, allowed_roles=allowed_roles)
+    return ep, role
 
 
 async def get_user_group_ids(session: AsyncSession, user_id: str) -> list[str]:

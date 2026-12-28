@@ -23,13 +23,26 @@ def build_session_factory(engine: AsyncEngine) -> async_sessionmaker[AsyncSessio
 
 
 async def init_db(engine: AsyncEngine) -> None:
+    """Bootstrap schema for test/dev environments; Alembic (`alembic upgrade head`) is the formal migration source of truth."""
     from ..models import tables  # noqa: F401
 
     async with engine.begin() as conn:
         if conn.dialect.name == "postgresql":
             await conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
         await conn.run_sync(SQLModel.metadata.create_all)
-        # Idempotent column additions for existing deployments
+        # Skip legacy ALTER fallback when Alembic already manages the schema version
+        has_alembic = False
+        if conn.dialect.name == "postgresql":
+            res = await conn.execute(text("SELECT to_regclass('public.alembic_version')"))
+            has_alembic = res.scalar() is not None
+        elif conn.dialect.name == "sqlite":
+            res = await conn.execute(
+                text("SELECT name FROM sqlite_master WHERE type='table' AND name='alembic_version'")
+            )
+            has_alembic = res.first() is not None
+        if has_alembic:
+            return
+        # Idempotent column additions for pre-0004 deployments not yet stamped with Alembic
         pg_alters = [
             "ALTER TABLE projects ADD COLUMN IF NOT EXISTS cover_s3_key VARCHAR(512)",
             "ALTER TABLE projects ADD COLUMN IF NOT EXISTS cover_preset VARCHAR(64)",

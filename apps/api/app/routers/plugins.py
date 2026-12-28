@@ -17,7 +17,15 @@ from vox_contracts import (
 )
 
 from ..core.database import yield_session
-from ..core.security import AuthenticatedUser, record_audit_log, require_roles
+from ..core.security import (
+    PROJECT_EDIT_ROLES,
+    AuthenticatedUser,
+    get_optional_user,
+    record_audit_log,
+    require_creator_role,
+    require_project_access,
+    require_roles,
+)
 from ..models.tables import PluginJobRow
 from ..plugins.limiter import ConcurrencyLimitExceeded
 from ..plugins.pipeline import PluginPipelineService
@@ -29,6 +37,7 @@ from ..plugins.registry import (
 )
 
 router = APIRouter(prefix="/api/v1/plugins", tags=["plugins"])
+webhook_router = APIRouter(prefix="/api/v1/plugins", tags=["plugins"])
 
 
 async def get_db_session(request: Request) -> AsyncIterator[AsyncSession]:
@@ -46,6 +55,7 @@ async def list_plugins(
     enabled: bool | None = Query(default=None),
     session: AsyncSession = Depends(get_db_session),
     registry: PluginRegistryService = Depends(get_registry),
+    _user: AuthenticatedUser | None = Depends(get_optional_user),
 ) -> list[PluginConfig]:
     return await registry.list_plugins(session, capability=capability, enabled=enabled)
 
@@ -80,6 +90,7 @@ async def get_plugin(
     plugin_id: str,
     session: AsyncSession = Depends(get_db_session),
     registry: PluginRegistryService = Depends(get_registry),
+    _user: AuthenticatedUser | None = Depends(get_optional_user),
 ) -> PluginConfig:
     try:
         return await registry.get_plugin(session, plugin_id)
@@ -140,6 +151,7 @@ async def check_plugin_health(
     plugin_id: str,
     session: AsyncSession = Depends(get_db_session),
     registry: PluginRegistryService = Depends(get_registry),
+    _user: AuthenticatedUser | None = Depends(get_optional_user),
 ) -> dict[str, Any]:
     try:
         return await registry.check_plugin_health(session, plugin_id)
@@ -155,7 +167,10 @@ async def invoke_plugin(
     project_id: str | None = Query(default=None),
     session: AsyncSession = Depends(get_db_session),
     registry: PluginRegistryService = Depends(get_registry),
+    user: AuthenticatedUser | None = Depends(require_creator_role()),
 ) -> dict[str, Any]:
+    if project_id:
+        await require_project_access(session, project_id, user, allowed_roles=PROJECT_EDIT_ROLES)
     try:
         selected_id, result = await registry.invoke(
             session=session,
@@ -163,6 +178,7 @@ async def invoke_plugin(
             payload=body,
             plugin_id=plugin_id,
             project_id=project_id,
+            user_id=user.user_id if user else None,
         )
         return {
             "plugin_id": selected_id,
@@ -288,6 +304,7 @@ async def get_jimeng_catalog(
     refresh: bool = Query(default=False),
     session: AsyncSession = Depends(get_db_session),
     registry: PluginRegistryService = Depends(get_registry),
+    _user: AuthenticatedUser | None = Depends(get_optional_user),
 ) -> dict[str, Any]:
     await registry.seed_builtin_presets(session)
     try:
@@ -357,7 +374,10 @@ async def pipeline_synthesize(
     payload: PipelineSynthesizeRequest,
     session: AsyncSession = Depends(get_db_session),
     pipeline: PluginPipelineService = Depends(get_pipeline),
+    user: AuthenticatedUser | None = Depends(require_creator_role()),
 ) -> dict[str, Any]:
+    if payload.project_id:
+        await require_project_access(session, payload.project_id, user, allowed_roles=PROJECT_EDIT_ROLES)
     try:
         return await pipeline.synthesize_with_pipeline(
             session=session,
@@ -378,7 +398,7 @@ async def pipeline_synthesize(
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
 
 
-@router.post("/webhooks/{plugin_id}")
+@webhook_router.post("/webhooks/{plugin_id}")
 async def receive_plugin_webhook(
     plugin_id: str,
     request: Request,
@@ -414,10 +434,13 @@ async def receive_plugin_webhook(
 async def get_plugin_job(
     job_id: str,
     session: AsyncSession = Depends(get_db_session),
+    user: AuthenticatedUser | None = Depends(get_optional_user),
 ) -> dict[str, Any]:
     job = await session.get(PluginJobRow, job_id)
     if job is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Job '{job_id}' not found")
+    if job.project_id:
+        await require_project_access(session, job.project_id, user)
     return {
         "job_id": job.job_id,
         "plugin_id": job.plugin_id,

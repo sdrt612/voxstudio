@@ -7,3 +7,4 @@ export * from "./canvas";
 export * from "./timeline";
 export * from "./review";
 export * from "./plugin";
+export * from "./agent";

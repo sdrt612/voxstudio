@@ -637,3 +637,122 @@ class UserPreferenceRow(SQLModel, table=True):
         default_factory=_utc_now,
         sa_column=Column(DateTime(timezone=True), nullable=False),
     )
+
+
+# ---------------------------------------------------------------------------
+# v3.0 Lightweight Python Agent Harness (Sessions, Tree Messages, Approvals)
+# ---------------------------------------------------------------------------
+
+
+class AgentSessionRow(SQLModel, table=True):
+    __tablename__ = "agent_sessions"
+    __table_args__ = (
+        Index("ix_agent_sessions_project_episode", "project_id", "episode_id"),
+        Index("ix_agent_sessions_user_id", "user_id"),
+    )
+
+    session_id: str = Field(primary_key=True, max_length=128)
+    project_id: str | None = Field(default=None, max_length=128)
+    episode_id: str | None = Field(default=None, max_length=128)
+    user_id: str = Field(max_length=128)
+    title: str = Field(default="AI 副导演会话", max_length=255)
+    mode: str = Field(default="plan", max_length=32)  # plan | execute
+    active_leaf_message_id: str | None = Field(default=None, max_length=128)
+    summary_text: str | None = Field(default=None, sa_column=Column(Text, nullable=True))
+    status: str = Field(default="idle", max_length=32)  # idle | running | awaiting_approval
+    created_at: datetime = Field(
+        default_factory=_utc_now,
+        sa_column=Column(DateTime(timezone=True), nullable=False),
+    )
+    updated_at: datetime = Field(
+        default_factory=_utc_now,
+        sa_column=Column(DateTime(timezone=True), nullable=False),
+    )
+
+
+class AgentMessageRow(SQLModel, table=True):
+    __tablename__ = "agent_messages"
+    __table_args__ = (
+        Index("ix_agent_messages_session_id", "session_id"),
+        Index("ix_agent_messages_parent_id", "parent_id"),
+    )
+
+    message_id: str = Field(primary_key=True, max_length=128)
+    session_id: str = Field(
+        sa_column=Column(
+            String(128),
+            ForeignKey("agent_sessions.session_id", ondelete="CASCADE"),
+            nullable=False,
+        )
+    )
+    parent_id: str | None = Field(default=None, max_length=128)
+    role: str = Field(max_length=32)  # user | assistant | tool | system
+    content: str = Field(default="", sa_column=Column(Text, nullable=False, server_default=""))
+    selected_node_ids_json: list[str] = Field(
+        default_factory=list,
+        sa_column=Column(JSONBType, nullable=False),
+    )
+    tool_calls_json: list[dict[str, Any]] = Field(
+        default_factory=list,
+        sa_column=Column(JSONBType, nullable=False),
+    )
+    tool_result_json: dict[str, Any] | None = Field(
+        default=None,
+        sa_column=Column(JSONBType, nullable=True),
+    )
+    undo_snapshot_id: str | None = Field(default=None, max_length=128)
+    changed_node_ids_json: list[str] = Field(
+        default_factory=list,
+        sa_column=Column(JSONBType, nullable=False),
+    )
+    model_plugin_id: str | None = Field(default=None, max_length=128)
+    token_estimate: int = Field(default=0, ge=0)
+    created_at: datetime = Field(
+        default_factory=_utc_now,
+        sa_column=Column(DateTime(timezone=True), nullable=False),
+    )
+
+
+class AgentApprovalRow(SQLModel, table=True):
+    __tablename__ = "agent_approvals"
+    __table_args__ = (
+        Index("ix_agent_approvals_session_id", "session_id"),
+        Index("ix_agent_approvals_status", "status"),
+    )
+
+    approval_id: str = Field(primary_key=True, max_length=128)
+    session_id: str = Field(
+        sa_column=Column(
+            String(128),
+            ForeignKey("agent_sessions.session_id", ondelete="CASCADE"),
+            nullable=False,
+        )
+    )
+    message_id: str | None = Field(default=None, max_length=128)
+    tool_name: str = Field(max_length=128)
+    title: str = Field(max_length=255)
+    summary: str = Field(default="", sa_column=Column(Text, nullable=False, server_default=""))
+    arguments_json: dict[str, Any] = Field(
+        default_factory=dict,
+        sa_column=Column(JSONBType, nullable=False),
+    )
+    estimated_cost_json: dict[str, Any] = Field(
+        default_factory=dict,
+        sa_column=Column(JSONBType, nullable=False),
+    )
+    status: str = Field(default="pending", max_length=32)
+    requested_by: str = Field(max_length=128)
+    decided_by: str | None = Field(default=None, max_length=128)
+    decision_note: str | None = Field(default=None, sa_column=Column(Text, nullable=True))
+    result_json: dict[str, Any] | None = Field(
+        default=None,
+        sa_column=Column(JSONBType, nullable=True),
+    )
+    created_at: datetime = Field(
+        default_factory=_utc_now,
+        sa_column=Column(DateTime(timezone=True), nullable=False),
+    )
+    decided_at: datetime | None = Field(
+        default=None,
+        sa_column=Column(DateTime(timezone=True), nullable=True),
+    )

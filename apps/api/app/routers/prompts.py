@@ -28,6 +28,7 @@ from ..core.security import (
     get_optional_user,
     get_user_group_ids,
     is_system_admin,
+    require_creator_role,
     require_project_access,
     resolve_project_role,
 )
@@ -462,7 +463,7 @@ async def list_skills(
 async def create_skill(
     payload: CreateSkillRequest,
     session: AsyncSession = Depends(get_db_session),
-    user: AuthenticatedUser | None = Depends(get_optional_user),
+    user: AuthenticatedUser | None = Depends(require_creator_role()),
 ) -> dict[str, Any]:
     st = payload.scope_type
     sid = payload.scope_id
@@ -570,11 +571,14 @@ async def update_skill(
     skill_id: str,
     payload: UpdateSkillRequest,
     session: AsyncSession = Depends(get_db_session),
+    user: AuthenticatedUser | None = Depends(require_creator_role()),
 ) -> CreationSkill:
     await seed_builtin_prompts_and_skills(session)
     row = await session.get(CreationSkillRow, skill_id)
     if row is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Skill '{skill_id}' not found")
+    if not await _can_edit_scoped(session, user, row.scope_type or "system", row.scope_id, row.created_by):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权编辑该作用域的 Skill")
     updates = payload.model_dump(exclude_unset=True)
     if "name" in updates and updates["name"] is not None:
         row.name = updates["name"].strip()
@@ -601,12 +605,15 @@ async def update_skill(
 async def delete_skill(
     skill_id: str,
     session: AsyncSession = Depends(get_db_session),
+    user: AuthenticatedUser | None = Depends(require_creator_role()),
 ) -> Response:
     row = await session.get(CreationSkillRow, skill_id)
     if row is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Skill '{skill_id}' not found")
     if row.is_builtin:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="内置 Skill 不可删除，可编辑或恢复默认")
+    if not await _can_edit_scoped(session, user, row.scope_type or "system", row.scope_id, row.created_by):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权删除该作用域的 Skill")
     await session.delete(row)
     await session.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)
@@ -616,7 +623,10 @@ async def delete_skill(
 async def reset_skill(
     skill_id: str,
     session: AsyncSession = Depends(get_db_session),
+    user: AuthenticatedUser | None = Depends(require_creator_role()),
 ) -> CreationSkill:
+    if user is not None and not is_system_admin(user):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="仅平台管理员可重置内置 Skill")
     spec = next((s for s in BUILTIN_CREATION_SKILLS if s["skill_id"] == skill_id), None)
     if spec is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"No builtin default for skill '{skill_id}'")
@@ -665,6 +675,7 @@ class UpdateQuickTemplateRequest(BaseModel):
 @router.get("/quick-templates", response_model=list[QuickPromptTemplate])
 async def list_quick_templates(
     session: AsyncSession = Depends(get_db_session),
+    _user: AuthenticatedUser | None = Depends(get_optional_user),
 ) -> list[QuickPromptTemplate]:
     await seed_builtin_prompts_and_skills(session)
     stmt = select(QuickPromptTemplateRow).order_by(
@@ -679,8 +690,11 @@ async def list_quick_templates(
 async def create_quick_template(
     payload: CreateQuickTemplateRequest,
     session: AsyncSession = Depends(get_db_session),
+    user: AuthenticatedUser | None = Depends(require_creator_role()),
 ) -> QuickPromptTemplate:
     vars_list = extract_template_vars(payload.template_text)
+    scope_type = "user" if user is not None and not is_system_admin(user) else "system"
+    scope_id = user.user_id if scope_type == "user" and user is not None else None
     row = QuickPromptTemplateRow(
         template_id=f"tpl-{uuid.uuid4().hex[:10]}",
         name=payload.name.strip(),
@@ -689,6 +703,9 @@ async def create_quick_template(
         template_text=payload.template_text.strip(),
         variables_json=vars_list,
         is_builtin=False,
+        scope_type=scope_type,
+        scope_id=scope_id,
+        created_by=user.user_id if user else None,
         updated_at=_utc_now(),
     )
     session.add(row)
@@ -702,11 +719,14 @@ async def update_quick_template(
     template_id: str,
     payload: UpdateQuickTemplateRequest,
     session: AsyncSession = Depends(get_db_session),
+    user: AuthenticatedUser | None = Depends(require_creator_role()),
 ) -> QuickPromptTemplate:
     await seed_builtin_prompts_and_skills(session)
     row = await session.get(QuickPromptTemplateRow, template_id)
     if row is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Template '{template_id}' not found")
+    if not await _can_edit_scoped(session, user, row.scope_type or "system", row.scope_id, row.created_by):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权编辑该作用域的模板")
     updates = payload.model_dump(exclude_unset=True)
     if "name" in updates and updates["name"] is not None:
         row.name = updates["name"].strip()
@@ -728,12 +748,15 @@ async def update_quick_template(
 async def delete_quick_template(
     template_id: str,
     session: AsyncSession = Depends(get_db_session),
+    user: AuthenticatedUser | None = Depends(require_creator_role()),
 ) -> Response:
     row = await session.get(QuickPromptTemplateRow, template_id)
     if row is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Template '{template_id}' not found")
     if row.is_builtin:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="内置模板不可删除，可编辑或恢复默认")
+    if not await _can_edit_scoped(session, user, row.scope_type or "system", row.scope_id, row.created_by):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权删除该作用域的模板")
     await session.delete(row)
     await session.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)
@@ -743,7 +766,10 @@ async def delete_quick_template(
 async def reset_quick_template(
     template_id: str,
     session: AsyncSession = Depends(get_db_session),
+    user: AuthenticatedUser | None = Depends(require_creator_role()),
 ) -> QuickPromptTemplate:
+    if user is not None and not is_system_admin(user):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="仅平台管理员可重置内置模板")
     spec = next((t for t in QUICK_PROMPT_TEMPLATES if t["template_id"] == template_id), None)
     if spec is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"No builtin default for template '{template_id}'")
@@ -777,7 +803,10 @@ async def compose_director_prompt(
     payload: ComposeDirectorRequest,
     session: AsyncSession = Depends(get_db_session),
     registry: PluginRegistryService = Depends(get_registry),
+    user: AuthenticatedUser | None = Depends(require_creator_role()),
 ) -> dict[str, Any]:
+    if payload.project_id:
+        await require_project_access(session, payload.project_id, user, allowed_roles=PROJECT_EDIT_ROLES)
     await seed_builtin_prompts_and_skills(session)
     skills = await get_skills_by_ids(session, payload.skill_ids)
     prompt_key = "radio_host_rewrite" if payload.mode == "radio_rewrite" else "seed_audio_director"
@@ -848,7 +877,10 @@ async def distill_skill_from_prompt(
     payload: DistillSkillRequest,
     session: AsyncSession = Depends(get_db_session),
     registry: PluginRegistryService = Depends(get_registry),
+    user: AuthenticatedUser | None = Depends(require_creator_role()),
 ) -> dict[str, Any]:
+    if payload.project_id:
+        await require_project_access(session, payload.project_id, user, allowed_roles=PROJECT_EDIT_ROLES)
     sys_prompt = (
         "你是声音创作经验沉淀助手。请分析用户提供的一段高质量导演 Prompt，"
         "剔除具体角色名、地名与一次性剧情，提炼为可复用的通用 Markdown 创作规范（Skill）。\n"

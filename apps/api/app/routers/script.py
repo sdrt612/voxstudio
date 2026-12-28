@@ -33,6 +33,7 @@ from ..core.security import (
     get_user_group_ids,
     is_system_admin,
     record_audit_log,
+    require_creator_role,
     require_project_access,
 )
 from ..models.tables import CharacterBibleRow, EpisodeRow, MediaAssetRow, ProjectRow
@@ -206,8 +207,10 @@ async def get_script(
     episode_id: str,
     response: Response,
     session: AsyncSession = Depends(get_db_session),
+    user: AuthenticatedUser | None = Depends(get_optional_user),
 ) -> ScriptIR:
     ep = await _get_episode_or_404(session, episode_id)
+    await require_project_access(session, ep.project_id, user)
     response.headers["X-Episode-Version"] = str(int(ep.version or 1))
     return await _load_script_ir(session, ep)
 
@@ -422,8 +425,10 @@ async def segment_script(
     payload: SegmentScriptRequest,
     session: AsyncSession = Depends(get_db_session),
     registry: PluginRegistryService = Depends(get_registry),
+    user: AuthenticatedUser | None = Depends(require_creator_role()),
 ) -> dict[str, Any]:
     ep = await _get_episode_or_404(session, episode_id)
+    await require_project_access(session, ep.project_id, user, allowed_roles=PROJECT_EDIT_ROLES)
     try:
         res = await run_script_segmentation(session, registry, ep, payload)
     except ConcurrencyLimitExceeded as exc:
@@ -448,10 +453,12 @@ async def push_script_to_timeline(
     session: AsyncSession = Depends(get_db_session),
     registry: PluginRegistryService = Depends(get_registry),
     pipeline: PluginPipelineService = Depends(get_pipeline),
+    user: AuthenticatedUser | None = Depends(require_creator_role()),
 ) -> dict[str, Any]:
     """Direct ① -> ③ shortcut: sync ScriptIR into CanvasGraph and incrementally compile to TimelineJSON."""
     opts = payload or PushToTimelineRequest()
     ep = await _get_episode_or_404(session, episode_id)
+    await require_project_access(session, ep.project_id, user, allowed_roles=PROJECT_EDIT_ROLES)
     ir = await _load_script_ir(session, ep)
     has_omni = any(s.production_mode == "seed_audio_omni" for s in ir.scenes)
     gen_mode: Literal["per_line", "hybrid"] = "hybrid" if has_omni else "per_line"
@@ -632,9 +639,10 @@ async def synthesize_all_lines(
     request: Request,
     session: AsyncSession = Depends(get_db_session),
     pipeline: PluginPipelineService = Depends(get_pipeline),
-    user: AuthenticatedUser | None = Depends(get_optional_user),
+    user: AuthenticatedUser | None = Depends(require_creator_role()),
 ) -> Any:
     ep = await _get_episode_or_404(session, episode_id)
+    await require_project_access(session, ep.project_id, user, allowed_roles=PROJECT_EDIT_ROLES)
     if payload.async_mode:
         job_service: AsyncJobService = request.app.state.job_service
         job_dto = await job_service.dispatch_batch_tts_job(
@@ -693,6 +701,7 @@ async def synthesize_scene_omni(
     request: Request,
     session: AsyncSession = Depends(get_db_session),
     pipeline: PluginPipelineService = Depends(get_pipeline),
+    user: AuthenticatedUser | None = Depends(require_creator_role()),
 ) -> dict[str, Any]:
     """Synthesize an entire dramatic scene in one Seed Audio 1.5 omni-dubbing pass (multi-character + embedded SFX)."""
     import base64
@@ -700,6 +709,7 @@ async def synthesize_scene_omni(
     from ..agents.canvas_director_agent import build_omni_scene_prompt
 
     ep = await _get_episode_or_404(session, episode_id)
+    await require_project_access(session, ep.project_id, user, allowed_roles=PROJECT_EDIT_ROLES)
     ir = await _load_script_ir(session, ep)
     scene = next((sc for sc in ir.scenes if sc.scene_id == scene_id), None)
     if scene is None:

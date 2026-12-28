@@ -27,12 +27,14 @@ from vox_contracts import (
 
 from ..core.database import yield_session
 from ..core.security import (
+    PROJECT_EDIT_ROLES,
     PROJECT_ROLES,
     AuthenticatedUser,
     get_optional_user,
     get_user_group_ids,
     is_system_admin,
     record_audit_log,
+    require_creator_role,
     require_project_access,
     require_roles,
 )
@@ -398,7 +400,7 @@ async def list_projects(
 async def create_project(
     payload: ProjectCreateRequest,
     session: AsyncSession = Depends(get_db_session),
-    current_user: AuthenticatedUser | None = Depends(get_optional_user),
+    current_user: AuthenticatedUser | None = Depends(require_creator_role()),
 ) -> Project:
     now = _utc_now()
     project_id = f"proj-{uuid.uuid4().hex[:10]}"
@@ -501,10 +503,11 @@ class AddProjectMemberRequest(BaseModel):
 async def list_project_members(
     project_id: str,
     session: AsyncSession = Depends(get_db_session),
-    _user: AuthenticatedUser | None = Depends(get_optional_user),
+    user: AuthenticatedUser | None = Depends(get_optional_user),
 ) -> list[dict[str, Any]]:
     if await session.get(ProjectRow, project_id) is None:
         raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found")
+    await require_project_access(session, project_id, user)
     rows = (
         await session.execute(
             select(ProjectMemberRow, UserRow)
@@ -613,10 +616,12 @@ async def remove_project_member(
 async def get_project(
     project_id: str,
     session: AsyncSession = Depends(get_db_session),
+    user: AuthenticatedUser | None = Depends(get_optional_user),
 ) -> Project:
     row = await session.get(ProjectRow, project_id)
     if row is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Project '{project_id}' not found")
+    await require_project_access(session, project_id, user)
     return await _project_row_to_dto(session, row)
 
 
@@ -625,10 +630,12 @@ async def update_project(
     project_id: str,
     payload: ProjectUpdateRequest,
     session: AsyncSession = Depends(get_db_session),
+    user: AuthenticatedUser | None = Depends(require_creator_role()),
 ) -> Project:
     row = await session.get(ProjectRow, project_id)
     if row is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Project '{project_id}' not found")
+    await require_project_access(session, project_id, user, allowed_roles={"producer"})
     updates = payload.model_dump(exclude_unset=True)
     if "title" in updates and updates["title"] is not None:
         row.title = updates["title"].strip()
@@ -677,11 +684,13 @@ async def upload_project_cover(
     file: UploadFile = File(...),
     session: AsyncSession = Depends(get_db_session),
     storage: StorageBackend = Depends(get_storage),
+    user: AuthenticatedUser | None = Depends(require_creator_role()),
 ) -> Project:
     """Upload a custom project cover image (<=5MB), resizing to WebP when Pillow is available."""
     row = await session.get(ProjectRow, project_id)
     if row is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Project '{project_id}' not found")
+    await require_project_access(session, project_id, user, allowed_roles={"producer"})
 
     raw = await file.read()
     if not raw:
@@ -731,11 +740,13 @@ async def get_project_cover(
     project_id: str,
     session: AsyncSession = Depends(get_db_session),
     storage: StorageBackend = Depends(get_storage),
+    user: AuthenticatedUser | None = Depends(get_optional_user),
 ) -> Response:
     """Serve project cover image from RustFS with long-lived browser caching."""
     row = await session.get(ProjectRow, project_id)
     if row is None or not row.cover_s3_key:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Cover not found")
+    await require_project_access(session, project_id, user)
     try:
         data = await storage.download_bytes(row.cover_s3_key)
     except Exception as exc:
@@ -758,6 +769,7 @@ async def delete_project(
     row = await session.get(ProjectRow, project_id)
     if row is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Project '{project_id}' not found")
+    await require_project_access(session, project_id, user, allowed_roles={"producer"})
     await session.delete(row)
     record_audit_log(
         session,
@@ -775,10 +787,12 @@ async def create_episode(
     project_id: str,
     payload: EpisodeCreateRequest,
     session: AsyncSession = Depends(get_db_session),
+    user: AuthenticatedUser | None = Depends(require_creator_role()),
 ) -> Episode:
     proj = await session.get(ProjectRow, project_id)
     if proj is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Project '{project_id}' not found")
+    await require_project_access(session, project_id, user, allowed_roles=PROJECT_EDIT_ROLES)
     ep_num = payload.episode_number
     if ep_num is None:
         max_stmt = select(func.coalesce(func.max(EpisodeRow.episode_number), 0)).where(
@@ -809,11 +823,13 @@ async def set_project_template_episode(
     project_id: str,
     episode_id: str,
     session: AsyncSession = Depends(get_db_session),
+    user: AuthenticatedUser | None = Depends(require_creator_role()),
 ) -> Project:
     """Designate an episode as the reusable show template for daily/recurring cloning."""
     proj = await session.get(ProjectRow, project_id)
     if proj is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Project '{project_id}' not found")
+    await require_project_access(session, project_id, user, allowed_roles={"producer"})
     ep = await session.get(EpisodeRow, episode_id)
     if ep is None or ep.project_id != project_id:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Episode '{episode_id}' not found")
@@ -832,6 +848,7 @@ async def clone_episode_from_template(
     project_id: str,
     payload: CloneEpisodeRequest,
     session: AsyncSession = Depends(get_db_session),
+    user: AuthenticatedUser | None = Depends(require_creator_role()),
 ) -> dict[str, Any]:
     """Clone a new episode from the show template or latest episode, inheriting structure, skills, audio slots & packaging."""
     import copy
@@ -839,6 +856,7 @@ async def clone_episode_from_template(
     proj = await session.get(ProjectRow, project_id)
     if proj is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Project '{project_id}' not found")
+    await require_project_access(session, project_id, user, allowed_roles=PROJECT_EDIT_ROLES)
 
     rcfg = dict(proj.radio_config_json or {})
     src_ep: EpisodeRow | None = None
@@ -948,10 +966,12 @@ async def get_episode(
     project_id: str,
     episode_id: str,
     session: AsyncSession = Depends(get_db_session),
+    user: AuthenticatedUser | None = Depends(get_optional_user),
 ) -> Episode:
     ep = await session.get(EpisodeRow, episode_id)
     if ep is None or ep.project_id != project_id:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Episode '{episode_id}' not found")
+    await require_project_access(session, project_id, user)
     return await _episode_row_to_dto(session, ep)
 
 
@@ -961,10 +981,12 @@ async def update_episode(
     episode_id: str,
     payload: EpisodeUpdateRequest,
     session: AsyncSession = Depends(get_db_session),
+    user: AuthenticatedUser | None = Depends(require_creator_role()),
 ) -> Episode:
     ep = await session.get(EpisodeRow, episode_id)
     if ep is None or ep.project_id != project_id:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Episode '{episode_id}' not found")
+    await require_project_access(session, project_id, user, allowed_roles=PROJECT_EDIT_ROLES)
     updates = payload.model_dump(exclude_unset=True)
     if "title" in updates and updates["title"] is not None:
         ep.title = updates["title"].strip()
@@ -988,10 +1010,12 @@ async def delete_episode(
     project_id: str,
     episode_id: str,
     session: AsyncSession = Depends(get_db_session),
+    user: AuthenticatedUser | None = Depends(require_creator_role()),
 ) -> Response:
     ep = await session.get(EpisodeRow, episode_id)
     if ep is None or ep.project_id != project_id:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Episode '{episode_id}' not found")
+    await require_project_access(session, project_id, user, allowed_roles=PROJECT_EDIT_ROLES)
     await session.delete(ep)
     await session.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)
@@ -1002,10 +1026,12 @@ async def list_episode_snapshots(
     project_id: str,
     episode_id: str,
     session: AsyncSession = Depends(get_db_session),
+    user: AuthenticatedUser | None = Depends(get_optional_user),
 ) -> list[VersionSnapshot]:
     ep = await session.get(EpisodeRow, episode_id)
     if ep is None or ep.project_id != project_id:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Episode '{episode_id}' not found")
+    await require_project_access(session, project_id, user)
     stmt = (
         select(EpisodeSnapshotRow)
         .where(EpisodeSnapshotRow.episode_id == episode_id)
@@ -1025,10 +1051,12 @@ async def create_episode_snapshot(
     episode_id: str,
     payload: SnapshotCreateRequest,
     session: AsyncSession = Depends(get_db_session),
+    user: AuthenticatedUser | None = Depends(require_creator_role()),
 ) -> VersionSnapshot:
     ep = await session.get(EpisodeRow, episode_id)
     if ep is None or ep.project_id != project_id:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Episode '{episode_id}' not found")
+    await require_project_access(session, project_id, user, allowed_roles=PROJECT_EDIT_ROLES)
     max_stmt = select(func.coalesce(func.max(EpisodeSnapshotRow.version_number), 0)).where(
         EpisodeSnapshotRow.episode_id == episode_id
     )
@@ -1062,10 +1090,12 @@ async def restore_episode_snapshot(
     episode_id: str,
     snapshot_id: str,
     session: AsyncSession = Depends(get_db_session),
+    user: AuthenticatedUser | None = Depends(require_creator_role()),
 ) -> Episode:
     ep = await session.get(EpisodeRow, episode_id)
     if ep is None or ep.project_id != project_id:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Episode '{episode_id}' not found")
+    await require_project_access(session, project_id, user, allowed_roles=PROJECT_EDIT_ROLES)
     snap = await session.get(EpisodeSnapshotRow, snapshot_id)
     if snap is None or snap.episode_id != episode_id:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Snapshot '{snapshot_id}' not found")
@@ -1085,10 +1115,12 @@ async def restore_episode_snapshot(
 async def list_characters(
     project_id: str,
     session: AsyncSession = Depends(get_db_session),
+    user: AuthenticatedUser | None = Depends(get_optional_user),
 ) -> list[CharacterBible]:
     proj = await session.get(ProjectRow, project_id)
     if proj is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Project '{project_id}' not found")
+    await require_project_access(session, project_id, user)
     stmt = (
         select(CharacterBibleRow)
         .where(CharacterBibleRow.project_id == project_id)
@@ -1103,10 +1135,12 @@ async def create_character(
     project_id: str,
     payload: CharacterBibleCreateRequest,
     session: AsyncSession = Depends(get_db_session),
+    user: AuthenticatedUser | None = Depends(require_creator_role()),
 ) -> CharacterBible:
     proj = await session.get(ProjectRow, project_id)
     if proj is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Project '{project_id}' not found")
+    await require_project_access(session, project_id, user, allowed_roles=PROJECT_EDIT_ROLES)
     row = CharacterBibleRow(
         character_id=f"char-{uuid.uuid4().hex[:10]}",
         project_id=project_id,
@@ -1129,10 +1163,12 @@ async def update_character(
     character_id: str,
     payload: CharacterBibleUpdateRequest,
     session: AsyncSession = Depends(get_db_session),
+    user: AuthenticatedUser | None = Depends(require_creator_role()),
 ) -> CharacterBible:
     row = await session.get(CharacterBibleRow, character_id)
     if row is None or row.project_id != project_id:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Character '{character_id}' not found")
+    await require_project_access(session, project_id, user, allowed_roles=PROJECT_EDIT_ROLES)
     updates = payload.model_dump(exclude_unset=True)
     if "name" in updates and updates["name"] is not None:
         row.name = updates["name"].strip()
@@ -1155,10 +1191,12 @@ async def delete_character(
     project_id: str,
     character_id: str,
     session: AsyncSession = Depends(get_db_session),
+    user: AuthenticatedUser | None = Depends(require_creator_role()),
 ) -> Response:
     row = await session.get(CharacterBibleRow, character_id)
     if row is None or row.project_id != project_id:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Character '{character_id}' not found")
+    await require_project_access(session, project_id, user, allowed_roles=PROJECT_EDIT_ROLES)
     await session.delete(row)
     await session.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)

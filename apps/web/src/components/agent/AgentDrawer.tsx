@@ -1,0 +1,691 @@
+"use client";
+
+import type {
+  AgentApproval,
+  AgentMessage,
+  AgentSession,
+  AgentSessionMode,
+} from "@voxstudio/contracts";
+import {
+  Bot,
+  GitBranch,
+  Loader2,
+  Plug,
+  Plus,
+  Send,
+  Sparkles,
+  Square,
+  Undo2,
+  Wrench,
+  X,
+} from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+
+import { api, type AsyncJobDTO } from "@/lib/api";
+
+import { ApprovalCard } from "./ApprovalCard";
+import { PlanCard, type PlanCardData } from "./PlanCard";
+
+export interface SelectedNodeChip {
+  id: string;
+  label: string;
+  locked?: boolean;
+}
+
+const QUICK_PROMPTS = [
+  "检查本集缺音和锁定节点状态",
+  "按悬疑防串音规范给选中卡片出方案",
+  "语气压低一点，加远处警笛声",
+  "挂电话外放失真 FX 并出两版盲听",
+  "增量同步画布至时间轴",
+] as const;
+
+export function AgentDrawer({
+  open,
+  onClose,
+  projectId,
+  episodeId,
+  initialSessionId,
+  selectedNodes,
+  onCanvasPatched,
+  onEpisodeRestored,
+  onActiveJobsChange,
+}: {
+  open: boolean;
+  onClose: () => void;
+  projectId: string;
+  episodeId: string;
+  initialSessionId?: string | null;
+  selectedNodes: SelectedNodeChip[];
+  onCanvasPatched: (changedNodeIds: string[], skippedLocked: string[]) => void;
+  onEpisodeRestored: () => Promise<void> | void;
+  onActiveJobsChange?: (jobs: AsyncJobDTO[]) => void;
+}) {
+  const [sessions, setSessions] = useState<AgentSession[]>([]);
+  const [activeSession, setActiveSession] = useState<AgentSession | null>(null);
+  const [branchMessages, setBranchMessages] = useState<AgentMessage[]>([]);
+  const [allMessages, setAllMessages] = useState<AgentMessage[]>([]);
+  const [approvals, setApprovals] = useState<AgentApproval[]>([]);
+  const [jobs, setJobs] = useState<AsyncJobDTO[]>([]);
+
+  const [mode, setMode] = useState<AgentSessionMode>("plan");
+  const [input, setInput] = useState("");
+  const [steerInput, setSteerInput] = useState("");
+  const [running, setRunning] = useState(false);
+  const [streamingNote, setStreamingNote] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [mcpInfoOpen, setMcpInfoOpen] = useState(false);
+  const [forkParentId, setForkParentId] = useState<string | null>(null);
+
+  const feedEndRef = useRef<HTMLDivElement | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+
+  const loadSessionDetail = useCallback(
+    async (sessionId: string) => {
+      const detail = await api.getAgentSessionDetail(sessionId);
+      setActiveSession(detail.session);
+      setMode(detail.session.mode);
+      setAllMessages(detail.messages);
+      setBranchMessages(detail.branch_messages);
+      setApprovals(detail.approvals);
+      const jobList = (detail.active_jobs ?? []) as unknown as AsyncJobDTO[];
+      setJobs(jobList);
+      onActiveJobsChange?.(jobList);
+    },
+    [onActiveJobsChange],
+  );
+
+  const bootstrapSessions = useCallback(async () => {
+    if (!episodeId) return;
+    setError(null);
+    try {
+      const list = await api.listAgentSessions({ project_id: projectId, episode_id: episodeId, limit: 20 });
+      setSessions(list);
+      const preferred =
+        (initialSessionId && list.find((s) => s.session_id === initialSessionId)) || list[0];
+      if (preferred) {
+        await loadSessionDetail(preferred.session_id);
+      } else {
+        const created = await api.createAgentSession({
+          project_id: projectId,
+          episode_id: episodeId,
+          title: "AI 副导演会话",
+          mode: "plan",
+        });
+        setSessions([created]);
+        await loadSessionDetail(created.session_id);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "加载 AI 会话失败");
+    }
+  }, [episodeId, projectId, initialSessionId, loadSessionDetail]);
+
+  useEffect(() => {
+    if (open && episodeId) {
+      void bootstrapSessions();
+    }
+  }, [open, episodeId, bootstrapSessions]);
+
+  useEffect(() => {
+    feedEndRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [branchMessages.length, streamingNote, approvals.length]);
+
+  // Poll running background jobs non-blockingly so chat box stays usable
+  useEffect(() => {
+    const runningJobs = jobs.filter((j) => j.status === "queued" || j.status === "running");
+    if (!open || runningJobs.length === 0) return;
+    const timer = window.setInterval(() => {
+      void Promise.all(
+        runningJobs.map((j) => api.getJob(j.job_id).catch(() => j)),
+      ).then((updated) => {
+        const byId = new Map(updated.map((u) => [u.job_id, u]));
+        let justFinished = false;
+        setJobs((prev) => {
+          const next = prev.map((item) => {
+            const u = byId.get(item.job_id);
+            if (u && (item.status === "queued" || item.status === "running") && (u.status === "succeeded" || u.status === "failed")) {
+              justFinished = true;
+            }
+            return u ?? item;
+          });
+          onActiveJobsChange?.(next);
+          return next;
+        });
+        if (justFinished) {
+          void onEpisodeRestored();
+        }
+      });
+    }, 1500);
+    return () => window.clearInterval(timer);
+  }, [jobs, open, onActiveJobsChange, onEpisodeRestored]);
+
+  const approvalById = useMemo(
+    () => new Map(approvals.map((a) => [a.approval_id, a])),
+    [approvals],
+  );
+
+  const branchChildCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const m of allMessages) {
+      if (m.parent_id) {
+        counts.set(m.parent_id, (counts.get(m.parent_id) ?? 0) + 1);
+      }
+    }
+    return counts;
+  }, [allMessages]);
+
+  const handleNewSession = async () => {
+    if (!episodeId) return;
+    setError(null);
+    const created = await api.createAgentSession({
+      project_id: projectId,
+      episode_id: episodeId,
+      title: `AI 副导演会话 #${sessions.length + 1}`,
+      mode,
+    });
+    setSessions((prev) => [created, ...prev]);
+    setForkParentId(null);
+    await loadSessionDetail(created.session_id);
+  };
+
+  const handleModeSwitch = async (nextMode: AgentSessionMode) => {
+    setMode(nextMode);
+    if (!activeSession) return;
+    try {
+      const updated = await api.updateAgentSession(activeSession.session_id, { mode: nextMode });
+      setActiveSession(updated);
+    } catch {
+      // keep optimistic mode for next request
+    }
+  };
+
+  const sendMessage = async (textOverride?: string, modeOverride?: AgentSessionMode) => {
+    const content = (textOverride ?? input).trim();
+    if (!content || !activeSession || running) return;
+    const effMode = modeOverride ?? mode;
+    if (modeOverride) {
+      setMode(modeOverride);
+    }
+    setInput("");
+    setError(null);
+    setRunning(true);
+    setStreamingNote("正在思考并检索上下文…");
+
+    const ctrl = new AbortController();
+    abortRef.current = ctrl;
+    const parentToSend = forkParentId ?? undefined;
+    setForkParentId(null);
+
+    try {
+      await api.streamAgentMessage(
+        activeSession.session_id,
+        {
+          content,
+          parent_id: parentToSend,
+          selected_node_ids: selectedNodes.map((n) => n.id),
+          mode: effMode,
+        },
+        (evt, data) => {
+          if (evt === "turn_started" && data.user_message) {
+            const um = data.user_message as unknown as AgentMessage;
+            setBranchMessages((prev) => [...prev, um]);
+          } else if (evt === "thinking") {
+            setStreamingNote(
+              `正在规划（${String(data.model_plugin_id || "director")} · ${effMode === "plan" ? "仅方案" : "执行"}）…`,
+            );
+          } else if (evt === "tool_start") {
+            setStreamingNote(`正在执行工具 ${String(data.name || "")}…`);
+          } else if (evt === "canvas_patch") {
+            const changed = Array.isArray(data.changed_node_ids)
+              ? (data.changed_node_ids as string[])
+              : [];
+            const skipped = Array.isArray(data.skipped_locked)
+              ? (data.skipped_locked as string[])
+              : [];
+            if (changed.length > 0) {
+              onCanvasPatched(changed, skipped);
+            }
+          } else if (evt === "approval_required") {
+            const ap = data as unknown as AgentApproval;
+            setApprovals((prev) => [...prev, ap]);
+          } else if (evt === "job_started" && data.job_id) {
+            void api.getJob(String(data.job_id)).then((j) => {
+              setJobs((prev) => {
+                const next = [j, ...prev.filter((x) => x.job_id !== j.job_id)];
+                onActiveJobsChange?.(next);
+                return next;
+              });
+            }).catch(() => undefined);
+          } else if (evt === "error") {
+            setError(String(data.detail || "对话执行异常"));
+          }
+        },
+        ctrl.signal,
+      );
+      await loadSessionDetail(activeSession.session_id);
+    } catch (err) {
+      if ((err as Error)?.name !== "AbortError") {
+        setError(err instanceof Error ? err.message : "发送失败");
+      }
+    } finally {
+      abortRef.current = null;
+      setRunning(false);
+      setStreamingNote(null);
+    }
+  };
+
+  const handleSteer = async (action: "steer" | "stop") => {
+    if (!activeSession) return;
+    if (action === "stop") {
+      await api.steerAgentRun(activeSession.session_id, { action: "stop" }).catch(() => undefined);
+      setStreamingNote("正在中止当前步骤…");
+      return;
+    }
+    const msg = steerInput.trim();
+    if (!msg) return;
+    setSteerInput("");
+    await api.steerAgentRun(activeSession.session_id, { action: "steer", message: msg }).catch(() => undefined);
+    setStreamingNote(`已插话纠偏：「${msg.slice(0, 20)}」`);
+  };
+
+  const handleApprove = async (approvalId: string, decision: "approve" | "reject") => {
+    if (!activeSession) return;
+    setError(null);
+    try {
+      const res = await api.decideAgentApproval(approvalId, { decision });
+      if (res.active_jobs && res.active_jobs.length > 0) {
+        const jids = res.active_jobs.map((j) => String(j.job_id || "")).filter(Boolean);
+        for (const jid of jids) {
+          void api.getJob(jid).then((j) => {
+            setJobs((prev) => {
+              const next = [j, ...prev.filter((x) => x.job_id !== j.job_id)];
+              onActiveJobsChange?.(next);
+              return next;
+            });
+          }).catch(() => undefined);
+        }
+      }
+      await loadSessionDetail(activeSession.session_id);
+      if (decision === "approve") {
+        await onEpisodeRestored();
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "审批操作失败");
+    }
+  };
+
+  const handleUndo = async (messageId: string) => {
+    if (!activeSession) return;
+    setError(null);
+    try {
+      await api.undoAgentTurn(activeSession.session_id, messageId);
+      await onEpisodeRestored();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "撤销失败");
+    }
+  };
+
+  const handleFork = async (messageId: string) => {
+    if (!activeSession) return;
+    setForkParentId(messageId);
+    const res = await api.forkAgentSession(activeSession.session_id, messageId);
+    setActiveSession(res.session);
+    await loadSessionDetail(activeSession.session_id);
+  };
+
+  if (!open) return null;
+
+  const lockedSelCount = selectedNodes.filter((n) => n.locked).length;
+  const visibleJobs = jobs.filter((j) => j.status === "queued" || j.status === "running").slice(0, 3);
+
+  return (
+    <aside className="flex h-full w-[360px] shrink-0 flex-col border-l border-[#252a36] bg-[#12151c] text-zinc-100">
+      {/* Header */}
+      <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-[#252a36] px-3">
+        <div className="flex min-w-0 items-center gap-2">
+          <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-violet-500/20 text-violet-300 ring-1 ring-violet-500/35">
+            <Bot className="h-3.5 w-3.5" />
+          </span>
+          <span className="truncate text-xs font-semibold text-white">AI 副导演</span>
+          <span className="rounded bg-violet-500/15 px-1.5 py-0.5 text-[9px] text-violet-300">
+            v3.0
+          </span>
+        </div>
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={() => setMcpInfoOpen((v) => !v)}
+            className={`rounded p-1 transition ${
+              mcpInfoOpen ? "bg-sky-500/20 text-sky-300" : "text-zinc-400 hover:bg-[#1d222d] hover:text-zinc-100"
+            }`}
+            title="MCP 外部接入地址"
+          >
+            <Plug className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleNewSession()}
+            className="rounded p-1 text-zinc-400 hover:bg-[#1d222d] hover:text-zinc-100"
+            title="新建对话"
+          >
+            <Plus className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded p-1 text-zinc-400 hover:bg-[#1d222d] hover:text-zinc-100"
+            title="收起 AI 副导演"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      </div>
+
+      {/* MCP Popover */}
+      {mcpInfoOpen && (
+        <div className="border-b border-[#252a36] bg-[#0e1117] px-3 py-2 text-[10px] text-zinc-300">
+          <div className="font-semibold text-sky-300">标准 MCP 外部插座（10 大导演工具）</div>
+          <code className="mt-1 block rounded bg-[#181d27] px-2 py-1 text-[10px] text-zinc-200">
+            POST /api/v1/agent/mcp
+          </code>
+          <p className="mt-1 text-zinc-500">支持 OpenCode / DeepSeek Harness 携带 Bearer JWT 远程调用。</p>
+        </div>
+      )}
+
+      {/* Session Picker + Mode Toggle */}
+      <div className="space-y-2 border-b border-[#222734] bg-[#101319] px-3 py-2">
+        <div className="flex items-center gap-1.5">
+          <select
+            aria-label="切换 AI 会话"
+            className="h-7 min-w-0 flex-1 rounded-md border border-[#2a2f3d] bg-[#161a24] px-2 text-[11px] text-zinc-200 outline-none focus:border-sky-400"
+            value={activeSession?.session_id ?? ""}
+            onChange={(e) => {
+              if (e.target.value) void loadSessionDetail(e.target.value);
+            }}
+          >
+            {sessions.map((s) => (
+              <option key={s.session_id} value={s.session_id} className="bg-[#161a24]">
+                {s.title}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        <div className="grid grid-cols-2 rounded-lg border border-[#272c3a] bg-[#0d1016] p-0.5 text-[11px]">
+          <button
+            type="button"
+            onClick={() => void handleModeSwitch("plan")}
+            className={`rounded-md py-1 font-medium transition ${
+              mode === "plan"
+                ? "bg-sky-500/20 text-sky-300 ring-1 ring-sky-500/40"
+                : "text-zinc-400 hover:text-zinc-200"
+            }`}
+          >
+            仅讨论方案 (Plan)
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleModeSwitch("execute")}
+            className={`rounded-md py-1 font-medium transition ${
+              mode === "execute"
+                ? "bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/40"
+                : "text-zinc-400 hover:text-zinc-200"
+            }`}
+          >
+            允许直接修改
+          </button>
+        </div>
+
+        {/* Selected Canvas Context Chip */}
+        <div className="flex flex-wrap items-center gap-1 text-[10px]">
+          {selectedNodes.length > 0 ? (
+            <span className="inline-flex items-center gap-1 rounded-md border border-violet-500/35 bg-violet-500/12 px-2 py-0.5 text-violet-200">
+              <Sparkles className="h-3 w-3" />
+              已选中 {selectedNodes.length} 张卡片
+              {lockedSelCount > 0 ? `（含 ${lockedSelCount} 张锁定保护）` : ""}
+            </span>
+          ) : (
+            <span className="text-zinc-500">提示：框选画布卡片可精准带入上下文</span>
+          )}
+          {forkParentId && (
+            <button
+              type="button"
+              onClick={() => setForkParentId(null)}
+              className="rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 text-amber-200"
+            >
+              分叉模式 ×
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Live Background Celery Jobs (Non-Blocking!) */}
+      {visibleJobs.length > 0 && (
+        <div className="space-y-1.5 border-b border-[#222734] bg-[#0e1218] px-3 py-2">
+          {visibleJobs.map((j) => (
+            <div key={j.job_id} className="space-y-1 text-[10px]">
+              <div className="flex items-center justify-between text-sky-300">
+                <span className="flex items-center gap-1 truncate">
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                  {j.message || "后台生成中…"}
+                </span>
+                <span className="font-mono">{j.progress_pct}%</span>
+              </div>
+              <div className="h-1 w-full overflow-hidden rounded-full bg-[#1e2432]">
+                <div
+                  className="h-full rounded-full bg-sky-400 transition-all"
+                  style={{ width: `${Math.max(6, j.progress_pct)}%` }}
+                />
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* Message Feed */}
+      <div className="daw-scroll min-h-0 flex-1 space-y-3 overflow-y-auto px-3 py-3">
+        {branchMessages.map((msg) => {
+          const isUser = msg.role === "user";
+          const toolRes = (msg.tool_result ?? {}) as {
+            plan_card?: PlanCardData | null;
+            approval_ids?: string[];
+          };
+          const planCard = toolRes.plan_card ?? null;
+          const linkedApprovals = (toolRes.approval_ids ?? [])
+            .map((id) => approvalById.get(id))
+            .filter((x): x is AgentApproval => Boolean(x));
+          const childCount = branchChildCounts.get(msg.message_id) ?? 0;
+
+          return (
+            <div key={msg.message_id} className={`flex flex-col ${isUser ? "items-end" : "items-start"}`}>
+              <div
+                className={`max-w-[94%] rounded-xl px-3 py-2 text-xs leading-relaxed ${
+                  isUser
+                    ? "bg-sky-500/20 text-sky-50 ring-1 ring-sky-500/35"
+                    : "border border-[#242a37] bg-[#171b24] text-zinc-200"
+                }`}
+              >
+                {msg.selected_node_ids.length > 0 && isUser && (
+                  <div className="mb-1 text-[9px] text-sky-300/80">
+                    上下文：{msg.selected_node_ids.length} 张画布卡片
+                  </div>
+                )}
+                <div className="whitespace-pre-wrap break-words">{msg.content}</div>
+
+                {/* Tool call chips */}
+                {msg.tool_calls.length > 0 && (
+                  <div className="mt-2 flex flex-wrap gap-1">
+                    {msg.tool_calls.map((tc, idx) => (
+                      <span
+                        key={idx}
+                        className="inline-flex items-center gap-1 rounded bg-[#0f131b] px-1.5 py-0.5 font-mono text-[9px] text-zinc-400"
+                      >
+                        <Wrench className="h-2.5 w-2.5 text-teal-400" />
+                        {String(tc.name || "tool")}
+                      </span>
+                    ))}
+                  </div>
+                )}
+
+                {/* Plan Card */}
+                {planCard && (
+                  <div className="mt-2.5">
+                    <PlanCard
+                      plan={planCard}
+                      disabled={running}
+                      onExecutePlan={() => {
+                        const prevUser = [...branchMessages]
+                          .reverse()
+                          .find((m) => m.role === "user");
+                        void sendMessage(prevUser?.content || "按上述方案执行", "execute");
+                      }}
+                    />
+                  </div>
+                )}
+
+                {/* Linked Approval Cards */}
+                {linkedApprovals.length > 0 && (
+                  <div className="mt-2.5 space-y-2">
+                    {linkedApprovals.map((ap) => (
+                      <ApprovalCard
+                        key={ap.approval_id}
+                        approval={ap}
+                        onDecide={handleApprove}
+                      />
+                    ))}
+                  </div>
+                )}
+
+                {/* Action strip: Undo AI patch / Fork retry */}
+                <div className="mt-1.5 flex items-center gap-2 text-[9px] text-zinc-500">
+                  {msg.undo_snapshot_id && (
+                    <button
+                      type="button"
+                      onClick={() => void handleUndo(msg.message_id)}
+                      className="inline-flex items-center gap-0.5 text-amber-300/90 hover:text-amber-200"
+                      title="回滚本次 AI 修改前的剧集快照"
+                    >
+                      <Undo2 className="h-2.5 w-2.5" />
+                      撤销本轮修改
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => void handleFork(msg.message_id)}
+                    className="inline-flex items-center gap-0.5 hover:text-sky-300"
+                    title="从这一步分叉重试"
+                  >
+                    <GitBranch className="h-2.5 w-2.5" />
+                    分叉重试{childCount > 1 ? ` (${childCount})` : ""}
+                  </button>
+                  {msg.changed_node_ids.length > 0 && (
+                    <span className="text-teal-400/90">改动 {msg.changed_node_ids.length} 卡</span>
+                  )}
+                </div>
+              </div>
+            </div>
+          );
+        })}
+
+        {/* Pending approvals created before assistant message settled */}
+        {approvals
+          .filter((a) => a.status === "pending" && !a.message_id)
+          .map((ap) => (
+            <ApprovalCard key={ap.approval_id} approval={ap} onDecide={handleApprove} />
+          ))}
+
+        {streamingNote && (
+          <div className="flex items-center gap-2 rounded-lg border border-sky-500/25 bg-sky-500/[0.06] px-2.5 py-2 text-[11px] text-sky-300">
+            <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+            <span className="truncate">{streamingNote}</span>
+          </div>
+        )}
+        {error && (
+          <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-2 text-[11px] text-rose-300">
+            {error}
+          </div>
+        )}
+        <div ref={feedEndRef} />
+      </div>
+
+      {/* Quick Prompts */}
+      <div className="flex gap-1.5 overflow-x-auto border-t border-[#1e232e] px-3 py-1.5">
+        {QUICK_PROMPTS.map((q) => (
+          <button
+            key={q}
+            type="button"
+            disabled={running}
+            onClick={() => setInput(q)}
+            className="shrink-0 rounded-full border border-[#2a3040] bg-[#171b24] px-2 py-0.5 text-[10px] text-zinc-300 transition hover:border-sky-400/50 hover:text-white disabled:opacity-40"
+          >
+            {q}
+          </button>
+        ))}
+      </div>
+
+      {/* Composer / Mid-Run Steer */}
+      <div className="border-t border-[#252a36] bg-[#0f1218] p-2.5">
+        {running ? (
+          <div className="flex items-center gap-1.5">
+            <input
+              className="h-8 min-w-0 flex-1 rounded-lg border border-sky-500/40 bg-[#151923] px-2.5 text-xs text-zinc-100 outline-none"
+              placeholder="运行中可插话纠偏…"
+              value={steerInput}
+              onChange={(e) => setSteerInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  void handleSteer("steer");
+                }
+              }}
+            />
+            <button
+              type="button"
+              onClick={() => void handleSteer("steer")}
+              className="h-8 rounded-lg bg-sky-500/20 px-2.5 text-[11px] font-medium text-sky-200 ring-1 ring-sky-500/35 hover:bg-sky-500/30"
+            >
+              插话
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleSteer("stop")}
+              className="flex h-8 w-8 items-center justify-center rounded-lg bg-rose-500/20 text-rose-300 ring-1 ring-rose-500/40 hover:bg-rose-500/30"
+              title="停止当前执行"
+            >
+              <Square className="h-3.5 w-3.5 fill-current" />
+            </button>
+          </div>
+        ) : (
+          <div className="flex items-end gap-1.5">
+            <textarea
+              rows={2}
+              className="min-w-0 flex-1 resize-none rounded-lg border border-[#2a3040] bg-[#151923] px-2.5 py-1.5 text-xs text-zinc-100 outline-none transition focus:border-sky-400"
+              placeholder={
+                mode === "plan"
+                  ? "输入需求，先生成可执行方案（不改画布）…"
+                  : "直接指挥 AI 副导演局部改卡、加音效或出盲听…"
+              }
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.shiftKey) {
+                  e.preventDefault();
+                  void sendMessage();
+                }
+              }}
+            />
+            <button
+              type="button"
+              disabled={!input.trim() || !activeSession}
+              onClick={() => void sendMessage()}
+              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-sky-500 text-slate-950 transition hover:bg-sky-400 disabled:opacity-45"
+              title="发送给 AI 副导演"
+            >
+              <Send className="h-4 w-4" />
+            </button>
+          </div>
+        )}
+      </div>
+    </aside>
+  );
+}

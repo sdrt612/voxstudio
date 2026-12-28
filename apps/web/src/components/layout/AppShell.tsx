@@ -4,6 +4,7 @@ import {
   AudioLines,
   BookMarked,
   FolderKanban,
+  Home,
   Keyboard,
   Library,
   LogOut,
@@ -21,14 +22,13 @@ import {
   X,
 } from "lucide-react";
 import Link from "next/link";
-import { usePathname } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 
 import {
   api,
   getPreviewAudioUrl,
   setAuthToken,
-  type AuthUserDTO,
   type HealthResponse,
 } from "@/lib/api";
 import { useVoxStore } from "@/lib/store";
@@ -39,7 +39,14 @@ const STUDIO_ROUTES = ["/script", "/canvas", "/timeline", "/review"];
 const SETTINGS_ROUTES = ["/prompts", "/plugins", "/team", "/preferences"];
 
 const NAV_ITEMS = [
-  { href: "/", label: "作品集", desc: "项目管理与剧集", icon: FolderKanban, match: (p: string) => p === "/" },
+  { href: "/", label: "首页", desc: "工作室总控台", icon: Home, match: (p: string) => p === "/" },
+  {
+    href: "/projects",
+    label: "作品集",
+    desc: "项目管理与剧集",
+    icon: FolderKanban,
+    match: (p: string) => p.startsWith("/projects"),
+  },
   {
     href: "/script",
     label: "当前创作台",
@@ -58,16 +65,14 @@ const NAV_ITEMS = [
 
 export function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
+  const router = useRouter();
   const [sidebarExpanded, setSidebarExpanded] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [authReady, setAuthReady] = useState(false);
-  const [authMode, setAuthMode] = useState<"single_user" | "strict">("single_user");
-  const [needsSetup, setNeedsSetup] = useState(false);
-  const [authUser, setAuthUser] = useState<AuthUserDTO | null>(null);
   const [loginOpen, setLoginOpen] = useState(false);
   const [authUsername, setAuthUsername] = useState("admin");
-  const [authDisplayName, setAuthDisplayName] = useState("超级管理员");
+  const [authDisplayName] = useState("超级管理员");
   const [authPassword, setAuthPassword] = useState("");
   const [authError, setAuthError] = useState<string | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -75,6 +80,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     activeProjectId,
     activeEpisodeId,
     hydrateActiveSelection,
+    currentUser: authUser,
+    authMode,
+    needsSetup,
     setAuthSession,
     setPreferences,
     playingAssetId,
@@ -119,13 +127,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       try {
         const st = await api.authStatus();
         if (!active) return;
-        setAuthMode(st.auth_mode);
-        setNeedsSetup(st.needs_setup);
         if (!st.needs_setup) {
           try {
             const me = await api.me();
             if (!active) return;
-            setAuthUser(me);
             setAuthSession(me, { authMode: st.auth_mode, needsSetup: false });
             if (me.preferences) {
               setPreferences(me.preferences);
@@ -142,7 +147,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             }
           } catch {
             if (!active) return;
-            setAuthUser(null);
             setAuthSession(null, { authMode: st.auth_mode, needsSetup: false });
           }
         } else {
@@ -174,13 +178,20 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     pathname.startsWith("/script") ||
     pathname.startsWith("/review");
   const isSettingsActive = SETTINGS_ROUTES.some((r) => pathname.startsWith(r));
-  const isInviteRoute = pathname.startsWith("/invite/");
+  const isStandaloneRoute = pathname === "/login" || pathname.startsWith("/invite/");
   const isAdmin = Boolean(
-    !authUser ||
-      authUser.is_system_admin ||
-      authUser.role === "super_admin" ||
-      authUser.role === "admin",
+    authUser &&
+      (authUser.is_system_admin ||
+        authUser.role === "super_admin" ||
+        authUser.role === "admin"),
   );
+  const mustRedirectLogin = authReady && !isStandaloneRoute && (needsSetup || !authUser);
+
+  useEffect(() => {
+    if (!mustRedirectLogin) return;
+    const nextParam = encodeURIComponent(pathname || "/");
+    router.replace(`/login?next=${nextParam}`);
+  }, [mustRedirectLogin, pathname, router]);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -194,9 +205,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           })
         : await api.login(authUsername, authPassword);
       setAuthToken(res.access_token);
-      setNeedsSetup(false);
       const me = await api.me().catch(() => res.user);
-      setAuthUser(me);
       setAuthSession(me, { authMode, needsSetup: false });
       if (me.preferences) setPreferences(me.preferences);
       setLoginOpen(false);
@@ -209,9 +218,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const handleLogout = async () => {
     await api.logout().catch(() => undefined);
     setAuthToken(null);
-    setAuthUser(null);
     setAuthSession(null);
     setSettingsOpen(false);
+    router.replace("/login");
   };
 
   useEffect(() => {
@@ -261,79 +270,28 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const queueOk = health?.components["valkey"]?.status === "ok";
   const storageOk = health?.components["rustfs"]?.status === "ok";
 
-  // Dedicated centered First-Admin Setup / Strict Login Gate
-  if (authReady && !isInviteRoute && (needsSetup || (authMode === "strict" && !authUser))) {
+  // Dedicated standalone layout for /login and one-time intranet invite acceptance
+  if (isStandaloneRoute) {
+    if (pathname === "/login") {
+      return <div className="min-h-dvh bg-[#0e0f12] text-zinc-100">{children}</div>;
+    }
     return (
       <div className="flex min-h-dvh items-center justify-center bg-[#0e0f12] p-6 text-zinc-100">
-        <form
-          onSubmit={(e) => void handleLogin(e)}
-          className="w-full max-w-sm space-y-4 rounded-2xl border border-[#2a2f3c] bg-[#14171e] p-6 shadow-2xl"
-        >
-          <div className="flex items-center gap-3">
-            <span className="flex h-10 w-10 items-center justify-center rounded-xl bg-sky-500/15 text-sky-400 ring-1 ring-sky-500/35">
-              <AudioLines className="h-5 w-5" />
-            </span>
-            <div>
-              <h1 className="text-base font-semibold text-white">
-                {needsSetup ? "初始化 VoxStudio 管理员" : "登录 VoxStudio 工作台"}
-              </h1>
-              <p className="text-[11px] text-zinc-400">
-                {needsSetup
-                  ? "检测到团队尚未创建账号，请设置首位超级管理员"
-                  : "本地私有云剪辑台 · 团队协作鉴权已启用"}
-              </p>
-            </div>
-          </div>
-          <div className="space-y-2.5">
-            <input
-              required
-              className="w-full rounded-lg border border-[#2a2e39] bg-[#0e0f12] px-3 py-2 text-xs text-zinc-100 outline-none focus:border-sky-400"
-              placeholder="用户名（如 admin）"
-              value={authUsername}
-              onChange={(e) => setAuthUsername(e.target.value)}
-            />
-            {needsSetup && (
-              <input
-                required
-                className="w-full rounded-lg border border-[#2a2e39] bg-[#0e0f12] px-3 py-2 text-xs text-zinc-100 outline-none focus:border-sky-400"
-                placeholder="显示姓名（如 制片主任）"
-                value={authDisplayName}
-                onChange={(e) => setAuthDisplayName(e.target.value)}
-              />
-            )}
-            <input
-              required
-              className="w-full rounded-lg border border-[#2a2e39] bg-[#0e0f12] px-3 py-2 text-xs text-zinc-100 outline-none focus:border-sky-400"
-              type="password"
-              placeholder={needsSetup ? "设置密码（至少 6 位）" : "登录密码"}
-              value={authPassword}
-              onChange={(e) => setAuthPassword(e.target.value)}
-            />
-          </div>
-          {authError && (
-            <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-1.5 text-xs text-rose-300">
-              {authError}
-            </div>
-          )}
-          <button
-            type="submit"
-            className="w-full rounded-xl bg-sky-500 py-2 text-xs font-semibold text-slate-950 transition hover:bg-sky-400"
-          >
-            {needsSetup ? "创建管理员并进入工作台" : "登录"}
-          </button>
-          <p className="text-center text-[10px] text-zinc-500">
-            纯内网离线部署 · 支持一次性邀请链接免邮件入驻
-          </p>
-        </form>
+        {children}
       </div>
     );
   }
 
-  // Dedicated clean view for one-time intranet invite acceptance
-  if (isInviteRoute) {
+  // Zero-flash dark loading shell while checking auth or redirecting to /login
+  if (!authReady || mustRedirectLogin) {
     return (
-      <div className="flex min-h-dvh items-center justify-center bg-[#0e0f12] p-6 text-zinc-100">
-        {children}
+      <div className="flex min-h-dvh items-center justify-center bg-[#0e0f12] text-zinc-400">
+        <div className="flex items-center gap-2.5 text-xs">
+          <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-sky-500/15 text-sky-400 ring-1 ring-sky-500/35">
+            <AudioLines className="h-4 w-4 animate-pulse" />
+          </span>
+          <span>正在加载 VoxStudio 工作台…</span>
+        </div>
       </div>
     );
   }
@@ -414,7 +372,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </div>
         )}
 
-        {/* 3 Core Top-Level Navigation Links */}
+        {/* 4 Core Top-Level Navigation Links */}
         <nav
           className={`flex flex-1 flex-col gap-1 py-2.5 ${
             sidebarExpanded ? "px-2.5" : "items-center"
