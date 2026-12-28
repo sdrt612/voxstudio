@@ -523,17 +523,46 @@ async def quick_start_from_prompt(
     )
     session.add(ag_sess)
     await session.flush()
+    # Refresh episode to count generated scenes for proactive guidance
+    await session.refresh(ep)
+    scene_count = len(((ep.script_ir_json or {}).get("scenes") or []))
+    if scene_count == 0 and ep.canvas_graph_json:
+        scene_count = sum(
+            1
+            for n in (ep.canvas_graph_json.get("nodes") or [])
+            if n.get("type") == "scene_group_node"
+        )
     welcome_msg = AgentMessageRow(
         message_id=f"amsg-{uuid.uuid4().hex[:10]}",
         session_id=ag_sess.session_id,
         parent_id=None,
         role="assistant",
         content=(
-            f"已为你根据需求创建《{clean_title}》（{mode.value}）并铺好初始画布。\n"
-            "你可以框选任意场次或卡片，直接让我压低语气、挂电话失真 FX、补环境音效或生成双版盲听 Take！"
+            f"初版《{clean_title}》已排好"
+            + (f"（共 {scene_count} 个场次）" if scene_count > 0 else "")
+            + "。要现在直接生成全部配音，还是先微调一下角色音色或氛围音效？"
             + (f"\n（提示：自动拆场降级：{seg_error}）" if seg_error else "")
         ),
         tool_calls_json=[],
+        tool_result_json={
+            "suggested_actions": [
+                {
+                    "label": "立即生成全部配音",
+                    "prompt": "生成本集全部缺失音频",
+                    "mode": "execute",
+                },
+                {
+                    "label": "查一首配乐挂到第 1 场",
+                    "prompt": "先帮我查一下曲库里的氛围配乐，挑一首最搭的挂到第 1 场",
+                    "mode": "execute",
+                },
+                {
+                    "label": "先看本集导演方案",
+                    "prompt": "检查本集场次并给出一份声场和节奏优化方案",
+                    "mode": "plan",
+                },
+            ]
+        },
         changed_node_ids_json=[],
         created_at=now,
     )

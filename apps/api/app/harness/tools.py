@@ -27,6 +27,7 @@ from vox_contracts import (
     XYPosition,
 )
 
+from ..agents.canvas_director_agent import generate_ai_director_canvas
 from ..agents.qa_agent import run_broadcast_qa_agent
 from ..core.security import (
     PROJECT_EDIT_ROLES,
@@ -179,7 +180,7 @@ TOOL_SPECS: list[AgentToolSpec] = [
     AgentToolSpec(
         name="patch_canvas_nodes",
         title="局部增删改画布卡片",
-        description="对未锁定的画布卡片打局部补丁（修改情绪/台词/提示词、挂电话失真等空间 FX、添加锚定 SFX 卡、连接播序线）；后端强制跳过已锁定节点。",
+        description="对未锁定的画布卡片打局部补丁（修改情绪/台词/提示词、挂电话失真等空间 FX、添加锚定 SFX 卡、添加场次级 BGM 配乐卡、一键铺开全剧画布、锁定/解锁场次或卡片、连接播序线）；后端强制跳过已锁定节点。",
         risk="write",
         requires_approval=False,
         parameters_schema={
@@ -190,13 +191,19 @@ TOOL_SPECS: list[AgentToolSpec] = [
                     "items": {
                         "type": "object",
                         "properties": {
-                            "op": {"type": "string", "enum": ["update_node", "add_sfx_node", "attach_fx_node", "add_sticky", "delete_node", "connect"]},
+                            "op": {"type": "string", "enum": ["update_node", "add_sfx_node", "add_bgm_node", "attach_fx_node", "add_sticky", "delete_node", "connect", "auto_layout", "set_lock"]},
                             "node_id": {"type": "string"},
                             "target_node_id": {"type": "string"},
+                            "scene_group_id": {"type": "string"},
                             "label": {"type": "string"},
                             "data_patch": {"type": "object"},
                             "media_asset_id": {"type": "string"},
+                            "media_name": {"type": "string"},
+                            "query": {"type": "string"},
+                            "track_type": {"type": "string"},
                             "preset": {"type": "string"},
+                            "locked": {"type": "boolean"},
+                            "generation_mode": {"type": "string", "enum": ["per_line", "seed_audio_omni", "hybrid"]},
                         },
                     },
                 },
@@ -887,6 +894,60 @@ async def execute_tool(
 
         for op_item in ops:
             op = str(op_item.get("op") or "update_node")
+            if op == "auto_layout":
+                gen_mode = str(op_item.get("generation_mode") or "per_line")
+                if gen_mode not in {"per_line", "seed_audio_omni", "hybrid"}:
+                    gen_mode = "per_line"
+                await generate_ai_director_canvas(
+                    session,
+                    app_state.plugin_registry,
+                    eff_ep_id,
+                    preserve_locked=True,
+                    auto_bind_assets=True,
+                    generation_mode=gen_mode,
+                )
+                await session.refresh(ep)
+                reloaded_graph = (
+                    CanvasGraph.model_validate(ep.canvas_graph_json)
+                    if ep.canvas_graph_json
+                    else CanvasGraph(episode_id=eff_ep_id)
+                )
+                all_ids = [n.id for n in reloaded_graph.nodes]
+                record_audit_log(
+                    session,
+                    user=user,
+                    action="agent.canvas_auto_layout",
+                    resource_type="episode",
+                    resource_id=ep.episode_id,
+                    detail={"generation_mode": gen_mode, "snapshot_id": snap.snapshot_id, "node_count": len(all_ids)},
+                )
+                await session.commit()
+                return {
+                    "ok": True,
+                    "changed_node_ids": all_ids,
+                    "skipped_locked": [n.id for n in reloaded_graph.nodes if n.locked],
+                    "applied_summaries": ["已为你铺开全剧画布并保留锁定卡片"],
+                    "undo_snapshot_id": snap.snapshot_id,
+                    "version": ep.version,
+                    "summary": f"已为你铺开全剧画布（共 {len(all_ids)} 张卡片，已保留锁定节点）",
+                }
+            if op == "set_lock":
+                target = node_map.get(
+                    str(op_item.get("node_id") or op_item.get("target_node_id") or op_item.get("scene_group_id") or "")
+                )
+                if target is None:
+                    continue
+                want_lock = bool(op_item.get("locked", True))
+                target.locked = want_lock
+                changed_ids.append(target.id)
+                if target.type == CanvasNodeType.SCENE_GROUP_NODE:
+                    for child in graph.nodes:
+                        if child.parent_id == target.id:
+                            child.locked = want_lock
+                            changed_ids.append(child.id)
+                t_lbl = str(target.data.get("title") or target.data.get("label") or target.id)
+                applied_summaries.append(f"已{'锁定' if want_lock else '解锁'}「{t_lbl}」")
+                continue
             nid = str(op_item.get("node_id") or "")
             if op == "update_node":
                 node = node_map.get(nid)
@@ -915,48 +976,67 @@ async def execute_tool(
                 node_map.pop(nid, None)
                 changed_ids.append(nid)
                 applied_summaries.append(f"删除未锁定卡片 {nid}")
-            elif op == "add_sfx_node":
-                anchor = node_map.get(str(op_item.get("target_node_id") or ""))
-                if anchor is not None and anchor.locked:
-                    # Do NOT mutate locked anchor, still allow adding standalone SFX beside it if explicitly non-destructive?
-                    # Strict rule per report: report locked anchor clearly if user asked to attach to locked node
-                    pass
-                new_id = f"node-sfx-ai-{uuid.uuid4().hex[:6]}"
-                base_x = (anchor.position.x + 280) if anchor else 320
-                base_y = anchor.position.y if anchor else 180
-                lbl = str(op_item.get("label") or "AI 推荐音效")
-                sfx_node = CanvasNode(
+            elif op in {"add_sfx_node", "add_bgm_node"}:
+                anchor = node_map.get(str(op_item.get("target_node_id") or op_item.get("scene_group_id") or ""))
+                is_bgm = op == "add_bgm_node" or str(op_item.get("track_type") or "") == TrackType.BGM.value
+                is_scene_anchor = anchor is not None and anchor.type == CanvasNodeType.SCENE_GROUP_NODE
+                parent_id = (
+                    anchor.id
+                    if is_scene_anchor
+                    else (anchor.parent_id if anchor is not None else None)
+                )
+                new_id = f"node-{'bgm' if is_bgm else 'sfx'}-ai-{uuid.uuid4().hex[:6]}"
+                base_x = (anchor.position.x + 280) if (anchor and not is_scene_anchor) else 80
+                base_y = anchor.position.y if (anchor and not is_scene_anchor) else (60 if is_bgm else 180)
+                lbl = str(op_item.get("label") or ("AI 推荐配乐" if is_bgm else "AI 推荐音效"))
+                media_name = str(op_item.get("media_name") or lbl)
+                track_type_val = (
+                    TrackType.BGM.value
+                    if is_bgm
+                    else str(op_item.get("track_type") or TrackType.SFX_ANCHORED.value)
+                )
+                data_patch = dict(op_item.get("data_patch") or {})
+                media_node = CanvasNode(
                     id=new_id,
                     type=CanvasNodeType.MUSIC_SFX_NODE,
                     position=XYPosition(x=base_x, y=base_y),
-                    parent_id=anchor.parent_id if anchor else None,
+                    parent_id=parent_id,
                     generated_by="ai_agent",
                     locked=False,
                     data={
                         "label": lbl,
-                        "track_type": TrackType.SFX_ANCHORED.value,
+                        "track_type": track_type_val,
                         "media_asset_id": op_item.get("media_asset_id"),
-                        "media_name": lbl,
-                        "query": lbl,
-                        "gain_db": float((op_item.get("data_patch") or {}).get("gain_db", -4.0)),
-                        "auto_ducking": False,
-                        "duration_ms": int((op_item.get("data_patch") or {}).get("duration_ms", 3000)),
+                        "media_name": media_name,
+                        "query": str(op_item.get("query") or lbl),
+                        "gain_db": float(data_patch.get("gain_db", -10.0 if is_bgm else -4.0)),
+                        "auto_ducking": bool(data_patch.get("auto_ducking", is_bgm)),
+                        "duration_ms": int(data_patch.get("duration_ms", 30000 if is_bgm else 3000)),
                     },
                 )
-                graph.nodes.append(sfx_node)
-                node_map[new_id] = sfx_node
+                graph.nodes.append(media_node)
+                node_map[new_id] = media_node
                 changed_ids.append(new_id)
-                if anchor is not None:
+                if anchor is not None and not is_scene_anchor:
                     graph.edges.append(
                         CanvasEdge(
                             id=f"e-ai-{anchor.id}-{new_id}",
                             source=anchor.id,
                             target=new_id,
-                            label="锚定SFX",
+                            label="配乐" if is_bgm else "锚定SFX",
                             animated=False,
                         )
                     )
-                applied_summaries.append(f"新增锚定音效卡「{lbl}」")
+                if is_scene_anchor:
+                    changed_ids.append(anchor.id)
+                    scene_lbl = str(anchor.data.get("title") or anchor.data.get("label") or anchor.id)
+                    applied_summaries.append(
+                        f"已将{'配乐' if is_bgm else '音效'}「{lbl}」挂到场次「{scene_lbl}」"
+                    )
+                else:
+                    applied_summaries.append(
+                        f"新增{'配乐' if is_bgm else '锚定音效'}卡「{lbl}」"
+                    )
             elif op == "attach_fx_node":
                 anchor = node_map.get(str(op_item.get("target_node_id") or ""))
                 if anchor is not None and anchor.locked:

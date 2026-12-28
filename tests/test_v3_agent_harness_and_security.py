@@ -356,3 +356,322 @@ async def test_v3_agent_harness_full_lifecycle(tmp_path: Path) -> None:
                 )
             ).json()
             assert v_mcp["result"]["isError"] is True
+
+
+async def test_chitchat_greeting_no_tools_and_suggested_actions(tmp_path: Path) -> None:
+    from app.main import create_app
+    from app.plugins.limiter import InMemoryConcurrencyLimiter
+    from app.services.storage import InMemoryStorageService
+
+    app = create_app(
+        settings=_make_settings(tmp_path, "agent_chitchat.db"),
+        storage=InMemoryStorageService(),
+        limiter=InMemoryConcurrencyLimiter(),
+    )
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            setup = await client.post(
+                "/api/v1/auth/setup-admin",
+                json={"username": "director", "password": "director_password_123", "display_name": "陈导"},
+            )
+            assert setup.status_code == 201
+            hdr = {"Authorization": f"Bearer {setup.json()['access_token']}"}
+            client.cookies.clear()
+
+            qs = await client.post(
+                "/api/v1/agent/quick-start",
+                json={"prompt": "陈默：门锁是从里面反锁的。\n林夏：茶水已经凉透了。"},
+                headers=hdr,
+            )
+            assert qs.status_code == 201
+            sess_id = qs.json()["session_id"]
+
+            # Verify quick-start welcome message carries proactive suggested_actions
+            detail0 = (await client.get(f"/api/v1/agent/sessions/{sess_id}", headers=hdr)).json()
+            welcome_acts = detail0["messages"][0]["tool_result"]["suggested_actions"]
+            assert isinstance(welcome_acts, list) and len(welcome_acts) >= 2
+
+            # Greeting must NOT invoke tools or expose English tool names
+            resp = await client.post(
+                f"/api/v1/agent/sessions/{sess_id}/messages",
+                json={"content": "你好", "mode": "execute"},
+                headers=hdr,
+            )
+            assert resp.status_code == 200
+            evts = _parse_sse(resp.text)
+            assert not any(e == "tool_start" for e, _ in evts)
+            msg = next(d for e, d in evts if e == "assistant_message")
+            assert msg["tool_calls"] == []
+            for forbidden in ("inspect_episode_state", "read_canvas_selection", "patch_canvas_nodes"):
+                assert forbidden not in msg["content"]
+            acts = msg["tool_result"]["suggested_actions"]
+            assert isinstance(acts, list) and len(acts) >= 2
+
+
+async def test_react_multi_turn_search_then_attach_bgm(tmp_path: Path) -> None:
+    from app.main import create_app
+    from app.models.tables import MediaAssetRow
+    from app.plugins.limiter import InMemoryConcurrencyLimiter
+    from app.services.storage import InMemoryStorageService
+
+    app = create_app(
+        settings=_make_settings(tmp_path, "agent_react.db"),
+        storage=InMemoryStorageService(),
+        limiter=InMemoryConcurrencyLimiter(),
+    )
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            setup = await client.post(
+                "/api/v1/auth/setup-admin",
+                json={"username": "director", "password": "director_password_123", "display_name": "陈导"},
+            )
+            assert setup.status_code == 201
+            hdr = {"Authorization": f"Bearer {setup.json()['access_token']}"}
+            client.cookies.clear()
+
+            qs = await client.post(
+                "/api/v1/agent/quick-start",
+                json={"prompt": "【第一幕】\n陈默：雨夜里这座老钟表铺有点古怪。\n【第二幕】\n林夏：门锁是从里面反锁的。"},
+                headers=hdr,
+            )
+            assert qs.status_code == 201
+            qdata = qs.json()
+            proj_id = qdata["project_id"]
+            ep_id = qdata["episode_id"]
+            sess_id = qdata["session_id"]
+
+            # Seed 2 explicit scene groups so Scene 2 targeting is deterministically verified
+            canvas0 = (await client.get(f"/api/v1/episodes/{ep_id}/canvas", headers=hdr)).json()
+            existing_groups = [n for n in canvas0["nodes"] if n["type"] == "scene_group_node"]
+            if len(existing_groups) < 2:
+                canvas0["nodes"].append(
+                    {
+                        "id": "group-scene-2",
+                        "type": "scene_group_node",
+                        "position": {"x": 920, "y": 40},
+                        "generated_by": "human",
+                        "locked": False,
+                        "data": {"title": "第二幕 · 密室对峙", "scene_id": "scene-2", "collapsed": False},
+                    }
+                )
+                put_res = await client.put(f"/api/v1/episodes/{ep_id}/canvas", json=canvas0, headers=hdr)
+                assert put_res.status_code == 200
+
+            # Seed a real local BGM asset in DB so step 1 search returns its real media_asset_id
+            real_asset_id = "asset-bgm-rainy-suspense-01"
+            async with app.state.session_factory() as s:
+                s.add(
+                    MediaAssetRow(
+                        media_asset_id=real_asset_id,
+                        project_id=proj_id,
+                        name="悬疑雨夜大提琴 BGM",
+                        kind="bgm",
+                        master_s3_key="test/master.wav",
+                        preview_s3_key="test/preview.opus",
+                        peaks_s3_key="test/peaks.json",
+                        duration_ms=42000,
+                        sample_rate=48000,
+                        channels=2,
+                        mime_type="audio/wav",
+                        tags_json=["悬疑", "雨夜", "bgm", "大提琴"],
+                    )
+                )
+                await s.commit()
+
+            # Compound request: search first, then attach REAL media_asset_id to scene 2
+            resp = await client.post(
+                f"/api/v1/agent/sessions/{sess_id}/messages",
+                json={
+                    "content": "先帮我查查曲库里有没有悬疑雨夜 BGM，挑一首最搭的挂到第 2 场",
+                    "mode": "execute",
+                },
+                headers=hdr,
+            )
+            assert resp.status_code == 200
+            evts = _parse_sse(resp.text)
+            tool_order = [d["name"] for e, d in evts if e == "tool_start"]
+            assert tool_order == ["search_audio_assets", "patch_canvas_nodes"], f"Unexpected order: {tool_order}"
+
+            msg = next(d for e, d in evts if e == "assistant_message")
+            assert isinstance(msg["tool_result"]["suggested_actions"], list)
+            assert len(msg["tool_result"]["suggested_actions"]) >= 1
+
+            canvas_after = (await client.get(f"/api/v1/episodes/{ep_id}/canvas", headers=hdr)).json()
+            scene_groups = [n for n in canvas_after["nodes"] if n["type"] == "scene_group_node"]
+            assert len(scene_groups) >= 2
+            target_scene_id = scene_groups[1]["id"]
+            attached = [
+                n
+                for n in canvas_after["nodes"]
+                if n["type"] == "music_sfx_node"
+                and n.get("data", {}).get("media_asset_id") == real_asset_id
+                and n.get("parent_id") == target_scene_id
+            ]
+            assert len(attached) == 1, f"Expected BGM attached to scene 2 ({target_scene_id}), got nodes: {canvas_after['nodes']}"
+
+
+async def test_mcp_approval_guardrail_blocks_without_confirm(tmp_path: Path) -> None:
+    from sqlalchemy import select
+
+    from app.main import create_app
+    from app.models.tables import AgentApprovalRow, EpisodeRow
+    from app.plugins.limiter import InMemoryConcurrencyLimiter
+    from app.services.storage import InMemoryStorageService
+
+    app = create_app(
+        settings=_make_settings(tmp_path, "mcp_guard.db"),
+        storage=InMemoryStorageService(),
+        limiter=InMemoryConcurrencyLimiter(),
+    )
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            setup = await client.post(
+                "/api/v1/auth/setup-admin",
+                json={"username": "director", "password": "director_password_123", "display_name": "陈导"},
+            )
+            assert setup.status_code == 201
+            hdr = {"Authorization": f"Bearer {setup.json()['access_token']}"}
+            client.cookies.clear()
+
+            qs = await client.post(
+                "/api/v1/agent/quick-start",
+                json={"prompt": "陈默：先做个测试。\n林夏：好的。"},
+                headers=hdr,
+            )
+            assert qs.status_code == 201
+            ep_id = qs.json()["episode_id"]
+
+            # Verify tools/list advertises optional confirm param on high-risk tools
+            mcp_list = (
+                await client.post(
+                    "/api/v1/agent/mcp",
+                    json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                    headers=hdr,
+                )
+            ).json()
+            by_name = {t["name"]: t for t in mcp_list["result"]["tools"]}
+            for risk_tool in ("run_audio_synthesis", "sync_canvas_to_timeline", "trigger_review_or_export"):
+                assert "confirm" in by_name[risk_tool]["inputSchema"]["properties"]
+
+            # Without confirm=true: sync_canvas_to_timeline creates pending approval and does NOT mutate timeline
+            call_blocked = (
+                await client.post(
+                    "/api/v1/agent/mcp",
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/call",
+                        "params": {"name": "sync_canvas_to_timeline", "arguments": {"episode_id": ep_id}},
+                    },
+                    headers=hdr,
+                )
+            ).json()
+            assert call_blocked["result"]["isError"] is False
+            payload = json.loads(call_blocked["result"]["content"][0]["text"])
+            assert payload["requires_approval"] is True
+            assert payload["approval_id"]
+
+            async with app.state.session_factory() as s:
+                ap_rows = list((await s.execute(select(AgentApprovalRow))).scalars().all())
+                assert len(ap_rows) == 1
+                assert ap_rows[0].status == "pending"
+                ep_row = await s.get(EpisodeRow, ep_id)
+                assert ep_row is not None and ep_row.timeline_json is None
+
+            # Also verify run_audio_synthesis without confirm=true is gated
+            synth_blocked = (
+                await client.post(
+                    "/api/v1/agent/mcp",
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "run_audio_synthesis",
+                            "arguments": {"episode_id": ep_id, "takes_count": 2},
+                        },
+                    },
+                    headers=hdr,
+                )
+            ).json()
+            synth_payload = json.loads(synth_blocked["result"]["content"][0]["text"])
+            assert synth_payload["requires_approval"] is True
+
+            # With explicit confirm=true: sync_canvas_to_timeline executes cleanly
+            call_ok = (
+                await client.post(
+                    "/api/v1/agent/mcp",
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 4,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "sync_canvas_to_timeline",
+                            "arguments": {"episode_id": ep_id, "confirm": True},
+                        },
+                    },
+                    headers=hdr,
+                )
+            ).json()
+            assert call_ok["result"]["isError"] is False
+            ok_payload = json.loads(call_ok["result"]["content"][0]["text"])
+            assert ok_payload["ok"] is True
+
+            async with app.state.session_factory() as s:
+                ep_row_after = await s.get(EpisodeRow, ep_id)
+                assert ep_row_after is not None and ep_row_after.timeline_json is not None
+
+
+async def test_agent_lock_scene_via_chat(tmp_path: Path) -> None:
+    from app.main import create_app
+    from app.plugins.limiter import InMemoryConcurrencyLimiter
+    from app.services.storage import InMemoryStorageService
+
+    app = create_app(
+        settings=_make_settings(tmp_path, "agent_lock_scene.db"),
+        storage=InMemoryStorageService(),
+        limiter=InMemoryConcurrencyLimiter(),
+    )
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            setup = await client.post(
+                "/api/v1/auth/setup-admin",
+                json={"username": "director", "password": "director_password_123", "display_name": "陈导"},
+            )
+            assert setup.status_code == 201
+            hdr = {"Authorization": f"Bearer {setup.json()['access_token']}"}
+            client.cookies.clear()
+
+            qs = await client.post(
+                "/api/v1/agent/quick-start",
+                json={"prompt": "陈默：雨夜里这座老钟表铺有点古怪。\n林夏：门锁是从里面反锁的。"},
+                headers=hdr,
+            )
+            assert qs.status_code == 201
+            ep_id = qs.json()["episode_id"]
+            sess_id = qs.json()["session_id"]
+
+            lock_resp = await client.post(
+                f"/api/v1/agent/sessions/{sess_id}/messages",
+                json={"content": "锁定第 1 场音频", "mode": "execute"},
+                headers=hdr,
+            )
+            assert lock_resp.status_code == 200
+            evts = _parse_sse(lock_resp.text)
+            assert any(e == "canvas_patch" for e, _ in evts)
+
+            canvas_locked = (await client.get(f"/api/v1/episodes/{ep_id}/canvas", headers=hdr)).json()
+            scene_groups = [n for n in canvas_locked["nodes"] if n["type"] == "scene_group_node"]
+            assert scene_groups and scene_groups[0]["locked"] is True
+            s1_children = [n for n in canvas_locked["nodes"] if n.get("parent_id") == scene_groups[0]["id"]]
+            assert s1_children and all(n["locked"] is True for n in s1_children)
+
+            unlock_resp = await client.post(
+                f"/api/v1/agent/sessions/{sess_id}/messages",
+                json={"content": "解锁第 1 场音频", "mode": "execute"},
+                headers=hdr,
+            )
+            assert unlock_resp.status_code == 200
+            canvas_unlocked = (await client.get(f"/api/v1/episodes/{ep_id}/canvas", headers=hdr)).json()
+            scene_groups2 = [n for n in canvas_unlocked["nodes"] if n["type"] == "scene_group_node"]
+            assert scene_groups2 and scene_groups2[0]["locked"] is False

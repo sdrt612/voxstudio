@@ -30,16 +30,20 @@ voxstudio/
 │   ├── api/                           # FastAPI 核心服务、SQLModel、Alembic、RustFS、插件管线、DAW 导出器
 │   │   └── app/
 │   │       ├── agents/                # 内建 Agent 编排（AI 声音导演 canvas_director_agent / 剪辑节奏 / 广播质检 / 语义配乐）
-│   │       ├── routers/               # REST & SSE 路由（含 prompts.py 三层提示词与 Skill 中心）
+│   │       ├── harness/               # v3.1 轻量 Python Agent Harness（loop.py 20步ReAct / tools.py 10工具 / mcp_server.py 审批门禁 / context.py）
+│   │       ├── routers/               # REST & SSE 路由（含 agent_chat.py AI副导演、prompts.py 三层提示词中心）
 │   │       └── services/              # RustFS 存储、edit_locks.py、prompt_registry.py、canvas_compiler.py、delivery_package.py、DAW 导出
 │   └── web/                           # Next.js 15 (App Router, PWA) 前端工作台
 │       └── src/
 │           ├── app/invite/[token]/    # 内网免邮件一次性邀请链接入驻页 (/invite/[token])
-│           ├── components/layout/     # AppShell（3 项精简导航 + 工作台设置抽屉）与 EpisodeWorkflowBar 4 步条
-│           ├── components/projects/   # 专辑级项目管理、封面/节目包装、+ 成员弹窗与栏目模板克隆 (/)
+│           ├── app/login/             # 三态独立登录 / 首次管理员初始化页 (/login)
+│           ├── components/layout/     # AppShell（4 项精简导航 + 深海暗色外壳 + 工作台设置抽屉）与 3 步 EpisodeWorkflowBar（含 Step 1 文字/画布切换）
+│           ├── components/home/       # StudioHomeWorkspace 声音创作台（三合一居中开工框 / 行号编辑区 / 实时预估时长 / 16:9 海报卡片）(/)
+│           ├── components/agent/      # AI 副导演抽屉（AgentDrawer / ApprovalCard / PlanCard / toolLabels.ts 人话引导与中文折叠细节）
+│           ├── components/projects/   # 专辑级项目管理、ProjectCoverArt（含 16:9 氛围海报封面）、+ 成员弹窗与栏目模板克隆 (/projects)
 │           ├── components/script/     # QuickProduceHero 一键初版、voiceCards 听感音色卡与剧本台 (/script)
-│           ├── components/canvas/     # @xyflow/react L1/L2 两级无限画布与分镜表 (/canvas)
-│           ├── components/timeline/   # 专业全屏 Web DAW 多轨时间轴、ClipDetailEditor 单轨精修、调音台与右侧抽屉 (/timeline)
+│           ├── components/canvas/     # @xyflow/react L1/L2 两级无限画布（L1 分镜卡 / 声波条 / 锁卡 / 贝塞尔连线 / 单行工具栏 / useCanvasAgentBridge.ts）(/canvas)
+│           ├── components/timeline/   # 三色语义 Web DAW 多轨时间轴（人声青 / 音效琥珀 / 配乐翠绿）、自动展开双栏 ClipDetailEditor 精剪器 (/timeline)
 │           ├── components/prompts/    # 三层四作用域可编辑提示词 & Skill 中心 (/prompts)
 │           ├── components/team/       # 私有云成员、邀请链接、用户组与配额、审计日志管理台 (/team)
 │           ├── components/preferences/# 个人快捷键预设与云端偏好漫游 (/preferences)
@@ -49,7 +53,7 @@ voxstudio/
 │           ├── components/review/     # 广电三审三校 / Agent / 插件计量看板 (/review)
 │           ├── components/assets/     # 声音确权、可见性隔离与曲库音效资产库 (/assets)
 │           ├── components/plugins/    # 插件注册中心配置台 (/plugins)
-│           └── lib/                   # api.ts（Refresh Cookie）、useAutoSave、useEpisodeLock、keybindings 与 audio-engine/
+│           └── lib/                   # api-modules/（6 域模块化 API 客户端）、api.ts、useAutoSave、useEpisodeLock、keybindings 与 audio-engine/
 ├── workers/
 │   └── media/                         # 纯 CPU 音频工程引擎（FFmpeg + Pedalboard + pyloudnorm + soundfile + Celery）
 ├── adapters/                          # 可选外部真实插件 HTTP 参考适配器（零 GPU 依赖）
@@ -101,6 +105,11 @@ voxstudio/
 - **内建 Agent 编排 (`/api/v1/agents/*`)**：剪辑节奏指导与自动收紧长停顿（`/editing-advice`）、全剧广播质检报告（`/qa-report`：优先检测最新成片母带响度 `latest_master`，支持 `check_raw_mix=true` 跳过响度拉平检测真实原始混音）、场景配乐/音效语义推荐（`/recommend-music`：解析 `LLMPlugin` 扩展关键词并融合 `pgvector` 本地语义检索）。
 - **插件注册中心 (`/api/v1/plugins/*`)**：6 大能力热插拔 CRUD（受 `admin`/`producer` 权限保护）、Valkey 限流调度、SSRF 安全外链回拉、后处理钩子、异步轮询与 HMAC Webhook；**内置预配置 MiniMax M Plan 插件（`minimax-llm` + `minimax-tts`）**，支持在 `/plugins` 顶部单输入框填入 API Key（`POST /api/v1/plugins/presets/minimax/api-key`）一键 Fernet 加密保存并同时启用（默认 `api.minimax.cn`，`MiniMax-M2.5` OpenAI 兼容协议 + `speech-2.8-hd` T2A V2 协议，自动剥离 `<think>` 标签、转换多音字 `pronunciation_dict.tone`、解码 Hex 无损 WAV 入库）。
 - **双流媒资库 (`/api/v1/media/*`)**：双流入库（JSON/上传）、声音确权、PostgreSQL `pgvector` HNSW 双语语义向量检索（`vox-bilingual-hash-128`，SQLite 自动降级兼容）、Opus 预览流代理、波形 `peaks.json`、视频参考轨上传与**真 HTTP 206 Partial Content 分片流式播放**。
+- **AI 副导演与标准 MCP 端点 (`/api/v1/agent/*`)**：
+  - `POST /api/v1/agent/quick-start`：支持一句灵感或粘贴整篇现成稿件自动建项、拆场、铺画布并创建配对 Agent 会话，首条欢迎消息直接汇报场次数并附带可点击的下一步引导按钮。
+  - `/sessions` 与 SSE `/sessions/{id}/messages`：基于 PostgreSQL 树状消息与快照的 **20 步多轮 ReAct 循环（“先查再改”）**，只读工具返回的真实 `media_asset_id`/`scene_group_id`/`node_id` 自动回灌下一轮推理；问候/新手引导走零工具快路径并结合缺音进度主动带路；支持 `/steer` 插话/中止、`/fork` 树状分叉、`/undo` 一键快照回滚与对话指令直接锁定/解锁场次（`set_lock`）。
+  - `/approvals/{id}/decide`：付费批量生成、时间轴覆盖同步、三审阶段推进与交付包打包统一暂停生成网页审批卡（支持「确认执行 / 试听预览 / 取消」）。
+  - `POST /api/v1/agent/mcp`：标准 JSON-RPC 2.0 端点暴露 10 大导演工具；高风险/付费工具（`run_audio_synthesis`、`sync_canvas_to_timeline`、`trigger_review_or_export`）内置审批门禁，未传 `confirm: true` 时强制拦截执行并创建待审批 `AgentApprovalRow` 推送至画布右侧「AI 副导演」审批卡。
 - **混音渲染、交付与 DAW 导出 (`/api/v1/render/*`)**：基于 `numpy.memmap` + 30s 分块混合 + LRU 资产缓存的低内存无损广播级成片渲染（支持 `skip_loudness_norm` 与 `isolate_dsp`）、广电与新媒体一键合规交付包 ZIP（`POST /episodes/{id}/delivery-package`、`GET .../delivery-package/{delivery_id}`：内含 `-23 LUFS` 48kHz/24-bit 母带 WAV、`-16 LUFS` 192k AAC M4A 播客版含封面与 `FFMETADATA1` 章节标记、`.srt`/`.lrc` 字幕、纯 Python `%PDF-1.4` 签字质检报告、UTF-8 中文 `.html` 报告与 `manifest.json`）、智能卡时长助手（`POST /episodes/{id}/clock-fit`：自动测算偏差并给出气口/垫乐/无损变速策略）、`.rpp` / `.sesx` / `.zip` 打包导出（支持 Celery 异步 `export_daw_task`）与安全下载代理。
 
 ## 外部真实插件参考适配器 (`adapters/`)
@@ -110,6 +119,18 @@ voxstudio/
 - [adapters/indextts-adapter/](file:///home/threejs/voxstudio/adapters/indextts-adapter/README.md)：独立 IndexTTS HTTP Adapter（缺上游默认返回 `503`；二进制 `audio/*` 响应通过 `soundfile`/`wave` 读取真实时长与采样率）
 - [adapters/vst-agent/](file:///home/threejs/voxstudio/adapters/vst-agent/README.md)：可选远程 VST3 宿主微代理（`_VSTPluginPool` 多插件注册、每插件 `asyncio.Lock` 并发互斥、`VST_ISOLATE_PROCESS=true` 进程隔离与 `raw_state_b64` 快照）
 - [adapters/jimeng-cli-adapter/](file:///home/threejs/voxstudio/adapters/jimeng-cli-adapter/README.md)：**即梦 `dreamina-canvas` CLI 桥接适配器**（零逆向、零 GPU，复用宿主机 OAuth 登录态暴露 **Seed Audio 1.5** `omni-dubbing`/`text-reading` 与 **SeedMusic 1.0 Preview** `30–360s` 音乐生成；内置 `--credit-ceiling` 积分安全上限与退出码 `20` 幂等恢复；支持 `per_line` 逐句精配与 `seed_audio_omni` 多角色含音效场次直出双模式编排）
+
+## 3 步极简创作主线与旗舰工作台（v3.1）
+
+从广播剧导演与后期剪辑师的真实心智出发，v3.1 将全站工作流收束为 **3 步极简主线 + 3 大高颜值核心界面**（深海暗色板 `#0a0f18` / `#101724` / `#1e293b` + Studio Cyan `#22d3ee`）：
+
+```text
+① 写稿与配音（文字视图 ⇄ 画布视图）  →  ② 多轨精剪（三色分层 + 自动展开单轨精剪器）  →  ③ 审片与广电交付
+```
+
+- **工作室首页（`/` · 声音创作台）**：合并打架入口为唯一居中创作框——顶部 4 形态标签切换（精品广播剧 / 广播节目 / 有声小说 / 视频配音）+ 带行号（`01`–`05`…）的灵感/剧本一体化编辑区（自动识别一句话灵感或现成稿件行数）+ 风格氛围/实时预估时长/`48kHz · 24bit`/更多设置快捷栏 + 单一青色主按钮「开始创作」；下方 16:9 氛围海报最近作品卡附带制作进度条，整卡点击直达上次位置，彻底隐藏运维/Mock LLM 监控与零待办提示。
+- **导演画布 × AI 副导演（`/canvas`）**：顶栏收束为 **3 步导航 + `文字视图 | 画布视图` 切换**；画布上方压缩为 **1 条 40px 极简工具栏**（无线角色音色与本场声场收进「角色与声场」浮层），移除重复「AI 自动导演」并统一为右侧「AI 副导演」；L1 分镜导演卡展示时长、对称声波条、角色色点、FX/BGM 标签、音效线索与前 2 句台词摘录，支持卡片级加锁/解锁与快速试听，采用柔和贝塞尔连线与左下角缩放 HUD；AI 副导演全面去代码化（英文工具名折叠进默认收起的「查看执行细节」），方案卡与审批卡升级为祖母绿确认卡（含「应用到画布 / 确认执行 / 试听预览」）。
+- **三色语义多轨 + 自动展开双栏单轨精剪器（`/timeline`）**：严格执行三色视觉层级——**人声青（`#22d3ee` / `#38bdf8`）、音效与底噪琥珀（`#f59e0b` / `#d97706`）、背景配乐翠绿（`#10b981`）**，轨道头左侧加粗 `3.5px` 色条，播放头统一 Studio Cyan；点击任意片段自动展开双栏「单轨精剪器」（左控：Take 胶囊切换、`RotaryKnob` 增益旋钮、起止时间码、淡入/淡出滑块与曲线、语速滑块；右波：随轨道语义着色的高清波形/频谱与圆形肩点手柄淡入淡出曲线），点击空白处或按 `Esc` 自动收起。
 
 ## 完整创作闭环升级（四大模块）
 
@@ -199,3 +220,8 @@ cd apps/api && ../../.venv/bin/alembic upgrade head
   - **P0 全站鉴权与部署加固**：补齐全部 10 个业务路由的显式项目/角色权限校验（OpenAPI 121 条路径自动遍历 401 审计零漏网）；HMAC `/webhooks/{plugin_id}` 独立挂载；`COOKIE_SECURE` 环境变量控制 Cookie 安全位；`strict` 生产模式下默认 `PLUGIN_SECRET_KEY` 拒绝启动；补齐 Alembic `0004_prompts_rbac_and_prefs` 与 `0005_agent_harness` 正式迁移并完成在线 PostgreSQL 升级。
   - **三层入口与真实登出修复**：拆分独立三态登录/初始化页 `/login`、制作人开工驾驶舱 `/`（含「一句需求，直接开工」大对话框、4 形态快捷卡片、最近作品、待审与编辑锁、后台任务与引擎状态）与作品集 `/projects`；侧边栏升级为 4 项（首页 / 作品集 / 当前创作台 / 素材资产库）；新增 `vox_logged_out` Cookie 与 `/api/v1/auth/enter-single-user`，彻底统一前后端会话状态并修复退出登录幽灵复活为管理员的问题。
   - **轻量 Python Agent Harness 与无限画布副导演**：新增 `agent_sessions`、`agent_messages`（`parent_id` 树状分叉）、`agent_approvals` 三表及双端契约；内置 `apps/api/app/harness/`（上下文自动压缩、运行中插话纠偏/中止、轻重模型路由）与 **10 个核心导演工具**（5 读 + 5 受控写，硬跳过锁定节点、修改前自动留快照支持一键撤销、付费批量与覆盖同步必弹确认卡、耗时任务丢后台队列不卡聊）；`api.ts` 按域拆分为 6 个模块（`apps/web/src/lib/api-modules/`）；无限画布接入右侧可折叠 `AgentDrawer`（Plan/Execute 双模式、框选上下文、高亮变动卡片、`ApprovalCard` / `PlanCard`）；暴露标准 MCP JSON-RPC 2.0 端点 `POST /api/v1/agent/mcp` 供外部 OpenCode / DeepSeek Harness 远程调用。
+- [x] **v3.1 广播剧导演视角重构、20 步多轮 ReAct 循环与 MCP 审批加固**：
+  - **20 步多轮 ReAct 循环与“先查再改”**：`loop.py` 升级为 `MAX_REACT_STEPS = 20` 的多轮推理循环，只读工具观测结果（含真实 `media_asset_id`/`scene_group_id`）实时回灌下一轮；离线兜底分支同样支持两步检索并挂载曲库 BGM/音效；`tools.py` 新增 `add_bgm_node`、`auto_layout`（一键铺开全剧画布并保留锁卡）与 `set_lock`（对话直接锁定/解锁场次与子卡片）。
+  - **外部 MCP 高风险工具审批门禁**：`mcp_server.py` 为 `run_audio_synthesis`、`sync_canvas_to_timeline`、`trigger_review_or_export` 声明 `confirm` 参数；未传 `confirm: true` 时先校验 RBAC，拦截执行并落库待审批 `AgentApprovalRow` 推送至画布右侧「AI 副导演」审批卡。
+  - **画布 ↔ 副导演联动 Hook 解耦与「4 刀减法」**：抽离 `useCanvasAgentBridge.ts` 独立管理抽屉状态、URL 同步、高亮计时与任务回填；首页合并为单一三合一居中创作框；顶栏 4 步收束为 3 步并在 Step 1 提供 `文字视图 | 画布视图` 无缝切换；画布 4 排按钮压成 1 行 40px 工具栏并删除重名「AI 自动导演」；AI 副导演增设问候/引导零工具快路径、中文执行细节默认折叠（`toolLabels.ts`）与主动下一步建议按钮。
+  - **三大核心界面旗舰视觉与效率升级（对标广播剧导演工作台）**：首页落地行号剧本编辑区、实时预估时长与 16:9 氛围海报封面卡（`ProjectCoverArt size="banner"`）；画布 L1 分镜卡升级声波条、角色色点、音效线索/台词摘录、加锁按钮、贝塞尔连线与缩放 HUD，审批/方案卡升级祖母绿确认卡并带「试听预览」；多轨台统一青/琥珀/翠绿三色分层与 `3.5px` 轨头色条，点选片段自动展开双栏 `ClipDetailEditor` 单轨精剪器（Take 切换、`RotaryKnob` 增益旋钮、淡入淡出曲线手柄、语速滑块），点击空白或按 `Esc` 自动收起；通过 pytest（`test_v3_agent_harness_and_security.py` 7/7）、Vitest（48/48）、`tsc`/`next build`（15/15 路由）及 Playwright 1440×900 真机截图验收。

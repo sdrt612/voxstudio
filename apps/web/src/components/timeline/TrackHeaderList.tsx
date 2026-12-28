@@ -123,11 +123,11 @@ export function TrackHeaderList({
   };
 
   return (
-    <div className="flex w-[228px] shrink-0 flex-col border-r border-[#252934] bg-[#14161b]">
+    <div className="flex w-[228px] shrink-0 flex-col border-r border-[#1e293b] bg-[#0e1420]">
       {/* Ruler corner header */}
       <div
         style={{ height: RULER_H }}
-        className="flex items-center justify-between border-b border-[#252934] bg-[#16181e] px-2.5"
+        className="flex items-center justify-between border-b border-[#1e293b] bg-[#0f1520] px-2.5"
       >
         <button
           type="button"
@@ -153,15 +153,15 @@ export function TrackHeaderList({
             key={track.track_id}
             style={{ height: layout.height }}
             onClick={() => onSelectTrack(track.track_id)}
-            className={`group relative flex flex-col justify-between border-b border-[#1f222a] px-2.5 ${
+            className={`group relative flex flex-col justify-between border-b border-[#1e293b] px-2.5 ${
               layout.collapsed ? "py-1" : "py-1.5"
             } cursor-pointer transition ${
-              isSelected ? "bg-[#1a1d25]" : isAudible ? "bg-[#14161b] hover:bg-[#171a20]" : "bg-[#101115] opacity-60"
+              isSelected ? "bg-[#151e30]" : isAudible ? "bg-[#0e1420] hover:bg-[#131b2b]" : "bg-[#0b1019] opacity-60"
             }`}
           >
-            {/* Accent left rail */}
+            {/* Accent left rail (3-color broadcast hierarchy) */}
             <span
-              className="absolute bottom-0 left-0 top-0 w-[3px]"
+              className="absolute bottom-0 left-0 top-0 w-[3.5px]"
               style={{ backgroundColor: isAudible ? accent : "#3f3f46" }}
             />
 

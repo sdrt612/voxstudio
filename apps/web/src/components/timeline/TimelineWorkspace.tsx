@@ -628,6 +628,12 @@ export function TimelineWorkspace() {
         else groupSelected();
         return;
       }
+      if (e.key === "Escape") {
+        setBottomDrawer((d) => (d === "clip" ? "closed" : d));
+        setTakeMenu(null);
+        setCtxMenu(null);
+        return;
+      }
       if (matchKeyEvent(e, keybindings.play_pause)) { e.preventDefault(); void togglePlay(); }
       else if (matchKeyEvent(e, keybindings.tool_select)) setTool("select");
       else if (matchKeyEvent(e, keybindings.tool_blade)) { setTool("blade"); splitAtPlayhead(); }
@@ -1039,9 +1045,21 @@ export function TimelineWorkspace() {
 
   const totalClips = timelinePresent?.tracks.reduce((acc, t) => acc + t.clips.length, 0) ?? 0;
 
+  const handleSelectClipFromCanvas = useCallback(
+    (trackId: string | null, clipId: string | null) => {
+      setSelectedClip(trackId, clipId);
+      if (clipId !== null) {
+        setBottomDrawer((cur) => (cur === "closed" ? "clip" : cur));
+      } else {
+        setBottomDrawer((cur) => (cur === "clip" ? "closed" : cur));
+      }
+    },
+    [setSelectedClip],
+  );
+
   return (
     <div
-      className="flex h-full min-h-0 flex-col overflow-hidden bg-[#0e0f12] text-zinc-100"
+      className="flex h-full min-h-0 flex-col overflow-hidden bg-[#0b0f17] text-slate-100"
       onClick={() => setCtxMenu(null)}
     >
       <EpisodeWorkflowBar
@@ -1569,8 +1587,11 @@ export function TimelineWorkspace() {
                 takeCountMap={takeCountMap}
                 annotations={annotations}
                 onSeek={(ms) => { setPlayheadMs(ms); syncVideo(ms); }}
-                onSelectClip={setSelectedClip}
-                onSelectTrack={(tid) => setSelectedClip(tid, null)}
+                onSelectClip={handleSelectClipFromCanvas}
+                onSelectTrack={(tid) => {
+                  setSelectedClip(tid, null);
+                  setBottomDrawer((cur) => (cur === "clip" ? "closed" : cur));
+                }}
                 onSelectClips={setSelectedClips}
                 onToggleClipSelection={toggleClipSelection}
                 onUpdateTimeline={(next, push) => {
@@ -1670,6 +1691,11 @@ export function TimelineWorkspace() {
               clipDisplayName={selectedClipLabel}
               onUpdateTimeline={(next, push) => { setTimeline(next, push); setLastSavedText("未保存"); }}
               onSelectClip={setSelectedClip}
+              onSwitchTake={(lineId, take) => {
+                if (selectedTrackId && selectedClipId) {
+                  handleSwitchTakeInPlace(selectedTrackId, selectedClipId, lineId, take);
+                }
+              }}
               onFlash={flash}
               onClose={() => setBottomDrawer("closed")}
             />

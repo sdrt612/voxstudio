@@ -20,11 +20,11 @@ export const SNAP_THRESHOLD_PX = 9;
 export const MIN_CLIP_MS = 100;
 
 export const TRACK_COLORS: Record<string, string> = {
-  dialogue_main: "#0ea5e9",
-  dialogue_overlap: "#8b5cf6",
-  sfx_anchored: "#f59e0b",
-  bgm: "#10b981",
-  room_tone: "#64748b",
+  dialogue_main: "#22d3ee",    // Studio Cyan — 人声主轨
+  dialogue_overlap: "#38bdf8", // Sky Cyan — 人声叠声
+  sfx_anchored: "#f59e0b",     // Warm Amber — 音效拟音
+  room_tone: "#d97706",        // Deep Amber — 环境底噪
+  bgm: "#10b981",              // Vivid Emerald — 背景配乐
 };
 
 /**

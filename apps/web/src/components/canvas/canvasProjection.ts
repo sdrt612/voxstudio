@@ -1,6 +1,27 @@
 import type { Edge, Node } from "@xyflow/react";
 import type { LineTake, ReviewAnnotation, ScriptIR } from "@voxstudio/contracts";
 
+import { stripPromptDirective } from "@/lib/audio-engine/clipEditorUtils";
+
+function buildDeterministicWaveBars(seedText: string, barCount = 40): number[] {
+  let seed = 2166136261;
+  for (let i = 0; i < seedText.length; i++) {
+    seed ^= seedText.charCodeAt(i);
+    seed = Math.imul(seed, 16777619);
+  }
+  const bars: number[] = [];
+  for (let i = 0; i < barCount; i++) {
+    seed = Math.imul(seed ^ (i + 17), 16777619);
+    const n = ((seed >>> 0) % 1000) / 1000;
+    // Envelope shapes peaks realistically toward speech phrases (quieter ends, rhythmic pauses)
+    const edge = Math.sin((Math.PI * (i + 0.5)) / barCount);
+    const phrase = 0.55 + 0.45 * Math.abs(Math.sin(i * 0.42 + (seed % 7) * 0.1));
+    const amp = Math.max(0.14, Math.min(1.0, (0.2 + 0.8 * n) * edge * phrase * 1.35));
+    bars.push(Number(amp.toFixed(2)));
+  }
+  return bars;
+}
+
 export interface CharacterColorToken {
   hex: string;
   bg: string;
@@ -288,6 +309,10 @@ export interface SceneSummary {
   totalMat: number;
   pct: number;
   status: EffectiveNodeStatus;
+  locked: boolean;
+  previewLines: Array<{ speaker: string; text: string }>;
+  sfxSummary: string | null;
+  waveBars: number[];
   characters: SceneCharacterChip[];
   atmosphereSummary: {
     bgmLabel?: string;
@@ -303,6 +328,7 @@ export function buildSceneSummaries(
   charRegistry: CharacterRegistry,
   scriptIr?: ScriptIR | null,
   annotations?: readonly ReviewAnnotation[] | null,
+  nodeMeta?: Record<string, { locked?: boolean }>,
 ): { scenes: SceneSummary[]; ungroupedCount: number } {
   const groups = nodes
     .filter((n) => n.type === "scene_group_node")
@@ -434,6 +460,50 @@ export function buildSceneSummaries(
       : undefined;
     const fxLabels = fxNodes.map((fn) => String((fn.data ?? {})["label"] ?? (fn.data ?? {})["preset"] ?? "FX"));
 
+    const locked = Boolean(
+      nodeMeta?.[grp.id]?.locked ||
+        d["locked"] ||
+        (takeNodes.length > 0 && takeNodes.every((tn) => Boolean(nodeMeta?.[tn.id]?.locked))),
+    );
+
+    const previewLines: Array<{ speaker: string; text: string }> = [];
+    if (scriptScene && scriptScene.lines.length > 0) {
+      for (const ln of scriptScene.lines) {
+        if (previewLines.length >= 2) break;
+        const clean = stripPromptDirective(ln.text).trim();
+        if (!clean) continue;
+        const entry = charRegistry.byCharacterId[ln.character_id];
+        previewLines.push({
+          speaker: entry?.name ?? "角色",
+          text: clean.slice(0, 68),
+        });
+      }
+    } else {
+      for (const tn of takeNodes) {
+        if (previewLines.length >= 2) break;
+        const td = (tn.data ?? {}) as Record<string, unknown>;
+        const clean = stripPromptDirective(String(td["text"] ?? "")).trim();
+        if (!clean) continue;
+        const ch = resolveTakeCharacter(tn, charRegistry, edges);
+        previewLines.push({ speaker: ch.name, text: clean.slice(0, 68) });
+      }
+    }
+
+    const cueLabels: string[] = [];
+    for (const sn of sfxNodes.slice(0, 3)) {
+      const sd = (sn.data ?? {}) as Record<string, unknown>;
+      const lbl = String(sd["label"] ?? sd["media_name"] ?? sd["query"] ?? "").replace(/^(音效|SFX)[:：]\s*/i, "").trim();
+      if (lbl && !cueLabels.includes(lbl)) cueLabels.push(lbl);
+    }
+    if (cueLabels.length === 0 && roomToneLabel) {
+      cueLabels.push(roomToneLabel.replace(/^(底噪|Room\s*Tone)[:：]\s*/i, "").trim());
+    }
+    const sfxSummary = cueLabels.length > 0 ? cueLabels.join("、") : null;
+    const waveBars = buildDeterministicWaveBars(
+      `${grp.id}:${d["title"] ?? ""}:${previewLines.map((p) => p.text).join("|")}:${totalDurationMs}`,
+      40,
+    );
+
     return {
       groupId: grp.id,
       index: idx + 1,
@@ -458,6 +528,10 @@ export function buildSceneSummaries(
       totalMat,
       pct,
       status,
+      locked,
+      previewLines,
+      sfxSummary,
+      waveBars,
       characters,
       atmosphereSummary: {
         bgmLabel,
@@ -497,7 +571,7 @@ export function projectOverviewFlow(
     return {
       id: summary.groupId,
       type: "scene_director_card",
-      position: { x: 60 + col * 390, y: 48 + row * 230 },
+      position: { x: 60 + col * 410, y: 56 + row * 310 },
       data,
       selected: selectedSceneId === summary.groupId,
       draggable: false,
@@ -515,9 +589,9 @@ export function projectOverviewFlow(
       target: dst.groupId,
       sourceHandle: "next",
       targetHandle: "prev",
-      type: "smoothstep",
+      type: "default",
       animated: false,
-      style: { stroke: "#3f4656", strokeWidth: 1.75 },
+      style: { stroke: "#38bdf8", strokeWidth: 1.75, strokeOpacity: 0.45 },
     });
   }
 

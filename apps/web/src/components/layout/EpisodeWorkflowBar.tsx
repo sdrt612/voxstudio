@@ -19,19 +19,18 @@ import type { AutoSaveStatus } from "@/lib/useAutoSave";
 export type EpisodeStepKey = "script" | "canvas" | "timeline" | "review";
 
 interface StepDef {
-  key: EpisodeStepKey;
+  id: "write" | "timeline" | "review";
   num: string;
   label: string;
   path: string;
-  optional?: boolean;
+  match: EpisodeStepKey[];
   icon: typeof FileText;
 }
 
 const STEPS: StepDef[] = [
-  { key: "script", num: "①", label: "剧本与配音", path: "/script", icon: FileText },
-  { key: "canvas", num: "②", label: "导演画布", path: "/canvas", optional: true, icon: Workflow },
-  { key: "timeline", num: "③", label: "多轨精剪", path: "/timeline", icon: SlidersHorizontal },
-  { key: "review", num: "④", label: "审片与导出", path: "/review", icon: ClipboardCheck },
+  { id: "write", num: "①", label: "写稿与配音", path: "/script", match: ["script", "canvas"], icon: FileText },
+  { id: "timeline", num: "②", label: "多轨精剪", path: "/timeline", match: ["timeline"], icon: SlidersHorizontal },
+  { id: "review", num: "③", label: "审片与导出", path: "/review", match: ["review"], icon: ClipboardCheck },
 ];
 
 export interface EpisodeWorkflowBarProps {
@@ -86,7 +85,7 @@ export function EpisodeWorkflowBar({
   };
 
   return (
-    <header className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-[#252934] bg-[#14161b] px-3">
+    <header className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-[#1e293b] bg-[#0c121d] px-3">
       {/* Left: Back to Portfolio + Compact Project / Episode Pill */}
       <div className="flex min-w-0 shrink-0 items-center gap-2">
         <button
@@ -133,40 +132,74 @@ export function EpisodeWorkflowBar({
         )}
       </div>
 
-      {/* Center: Single-Episode 4-Step Workflow Strip */}
-      <nav aria-label="单集创作流程" className="flex shrink-0 items-center gap-0.5 rounded-lg border border-[#252934] bg-[#0e0f12] p-0.5">
-        {STEPS.map((st, idx) => {
-          const Icon = st.icon;
-          const isActive = st.key === activeStep;
-          return (
-            <div key={st.key} className="flex items-center">
-              <button
-                type="button"
-                onClick={() => {
-                  if (!isActive) void navigate(buildStepHref(st.path));
-                }}
-                className={`inline-flex h-7 items-center gap-1 rounded-md px-2.5 text-[11px] font-medium transition whitespace-nowrap ${
-                  isActive
-                    ? "bg-sky-500/20 text-sky-300 ring-1 ring-sky-500/40"
-                    : "text-zinc-400 hover:bg-[#1a1d24] hover:text-zinc-100"
-                }`}
-              >
-                <span className={isActive ? "text-sky-300" : "text-zinc-500"}>{st.num}</span>
-                <Icon className="hidden h-3 w-3 sm:inline" />
-                <span>{st.label}</span>
-                {st.optional && (
-                  <span className="hidden rounded bg-zinc-800 px-1 py-0 text-[9px] font-normal text-zinc-400 lg:inline">
-                    可选
-                  </span>
+      {/* Center: Single-Episode 3-Step Workflow Strip + Step 1 View Switcher */}
+      <div className="flex shrink-0 items-center gap-2">
+        <nav aria-label="单集创作流程" className="flex shrink-0 items-center gap-0.5 rounded-lg border border-[#252934] bg-[#0e0f12] p-0.5">
+          {STEPS.map((st, idx) => {
+            const Icon = st.icon;
+            const isActive = st.match.includes(activeStep);
+            return (
+              <div key={st.id} className="flex items-center">
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!isActive) void navigate(buildStepHref(st.path));
+                  }}
+                  className={`inline-flex h-7 items-center gap-1 rounded-md px-2.5 text-[11px] font-medium transition whitespace-nowrap ${
+                    isActive
+                      ? "bg-cyan-500/15 text-cyan-300 ring-1 ring-cyan-400/40"
+                      : "text-slate-400 hover:bg-[#141d2e] hover:text-slate-100"
+                  }`}
+                >
+                  <span className={isActive ? "text-sky-300" : "text-zinc-500"}>{st.num}</span>
+                  <Icon className="hidden h-3 w-3 sm:inline" />
+                  <span>{st.label}</span>
+                </button>
+                {idx < STEPS.length - 1 && (
+                  <span className="px-0.5 text-[10px] text-zinc-700">›</span>
                 )}
-              </button>
-              {idx < STEPS.length - 1 && (
-                <span className="px-0.5 text-[10px] text-zinc-700">›</span>
-              )}
-            </div>
-          );
-        })}
-      </nav>
+              </div>
+            );
+          })}
+        </nav>
+
+        {(activeStep === "script" || activeStep === "canvas") && (
+          <div
+            role="group"
+            aria-label="切换写稿视图"
+            className="flex shrink-0 items-center rounded-lg border border-[#252934] bg-[#0e0f12] p-0.5 text-[11px]"
+          >
+            <button
+              type="button"
+              onClick={() => {
+                if (activeStep !== "script") void navigate(buildStepHref("/script"));
+              }}
+              className={`inline-flex h-7 items-center gap-1 rounded-md px-2 font-medium transition whitespace-nowrap ${
+                activeStep === "script"
+                  ? "bg-[#232836] text-white shadow-sm"
+                  : "text-zinc-400 hover:text-zinc-200"
+              }`}
+            >
+              <FileText className="h-3 w-3" />
+              <span>文字视图</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                if (activeStep !== "canvas") void navigate(buildStepHref("/canvas"));
+              }}
+              className={`inline-flex h-7 items-center gap-1 rounded-md px-2 font-medium transition whitespace-nowrap ${
+                activeStep === "canvas"
+                  ? "bg-[#232836] text-white shadow-sm"
+                  : "text-zinc-400 hover:text-zinc-200"
+              }`}
+            >
+              <Workflow className="h-3 w-3" />
+              <span>画布视图</span>
+            </button>
+          </div>
+        )}
+      </div>
 
       {/* Right: Soft Lock / Subtle Auto-Save Status + Page-Specific Primary Actions */}
       <div className="flex min-w-0 shrink-0 items-center gap-2">

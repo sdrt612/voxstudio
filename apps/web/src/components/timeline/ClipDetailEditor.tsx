@@ -3,6 +3,7 @@
 import type {
   AudioClip,
   FadeCurve,
+  LineTake,
   PluginConfig,
   ScriptLine,
   TimelineJSON,
@@ -26,6 +27,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
+import { RotaryKnob } from "@/components/audio-ui/RotaryKnob";
 import { api } from "@/lib/api";
 import {
   applyRangeGainDip,
@@ -38,6 +40,16 @@ import {
 } from "@/lib/audio-engine/clipEditorUtils";
 import { evaluateEnvelopeDb, formatTimecode } from "@/lib/audio-engine/envelope";
 import { webAudioEngine } from "@/lib/audio-engine/WebAudioEngine";
+
+import { TRACK_COLORS } from "./timelineGeometry";
+
+function hexToRgbaLocal(hex: string, alpha: number): string {
+  const h = hex.replace("#", "");
+  const r = parseInt(h.slice(0, 2), 16) || 34;
+  const g = parseInt(h.slice(2, 4), 16) || 211;
+  const b = parseInt(h.slice(4, 6), 16) || 238;
+  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+}
 
 const CURVE_OPTIONS: Array<{ value: FadeCurve; label: string }> = [
   { value: "linear", label: "线性" },
@@ -72,6 +84,7 @@ export function ClipDetailEditor({
   clipDisplayName,
   onUpdateTimeline,
   onSelectClip,
+  onSwitchTake,
   onFlash,
   onClose,
 }: {
@@ -83,6 +96,7 @@ export function ClipDetailEditor({
   clipDisplayName: string;
   onUpdateTimeline: (next: TimelineJSON, pushHistory?: boolean) => void;
   onSelectClip: (trackId: string | null, clipId: string | null) => void;
+  onSwitchTake?: (lineId: string, take: LineTake) => void;
   onFlash: (msg: string, isError?: boolean) => void;
   onClose: () => void;
 }) {
@@ -203,10 +217,10 @@ export function ClipDetailEditor({
     const bodyH = H - rulerH;
     const midY = bodyY + bodyH / 2;
 
-    // Background
-    ctx.fillStyle = "#0b0d11";
+    // Background (deep studio navy)
+    ctx.fillStyle = "#090e17";
     ctx.fillRect(0, 0, W, H);
-    ctx.fillStyle = "#13161d";
+    ctx.fillStyle = "#0d1421";
     ctx.fillRect(0, 0, W, rulerH);
 
     // Millisecond ruler grid
@@ -309,9 +323,10 @@ export function ClipDetailEditor({
         const halfAmp = bodyH * 0.45;
         const baseOffsetS = selectedClip.source_offset_ms / 1000;
         const maxClipsPx: number[] = [];
+        const accentHex = TRACK_COLORS[selectedTrack?.track_type ?? "dialogue_main"] ?? "#22d3ee";
 
-        ctx.fillStyle = "rgba(56, 189, 248, 0.34)";
-        ctx.strokeStyle = "#38bdf8";
+        ctx.fillStyle = hexToRgbaLocal(accentHex, 0.34);
+        ctx.strokeStyle = accentHex;
         ctx.lineWidth = 1;
         ctx.beginPath();
         const tops = new Float32Array(W);
@@ -360,7 +375,7 @@ export function ClipDetailEditor({
           ctx.moveTo(px, tops[px]!);
           ctx.lineTo(px, bots[px]!);
         }
-        ctx.strokeStyle = "rgba(125, 211, 252, 0.72)";
+        ctx.strokeStyle = hexToRgbaLocal(accentHex, 0.8);
         ctx.stroke();
 
         // Red clipping point markers
@@ -373,12 +388,13 @@ export function ClipDetailEditor({
         }
       }
 
-      // Draw Fade-In / Fade-Out curves shading
+      // Luminous interactive Fade-In / Fade-Out curves + circular shoulder handles
+      const curveHex = TRACK_COLORS[selectedTrack?.track_type ?? "dialogue_main"] ?? "#22d3ee";
       if (selectedClip.fade_in_ms > 0 && selectedClip.fade_in_ms > winStartMs) {
         const fxEnd = Math.min(W, ((selectedClip.fade_in_ms - winStartMs) / spanMs) * W);
         const fxStart = Math.max(0, ((0 - winStartMs) / spanMs) * W);
-        ctx.strokeStyle = "#fde047";
-        ctx.lineWidth = 1.6;
+        ctx.strokeStyle = curveHex;
+        ctx.lineWidth = 2;
         ctx.beginPath();
         const stepsN = Math.max(8, Math.round(fxEnd - fxStart));
         for (let i = 0; i <= stepsN; i++) {
@@ -386,18 +402,28 @@ export function ClipDetailEditor({
           const ms = winStartMs + (px / W) * spanMs;
           const frac = ms / Math.max(1, selectedClip.fade_in_ms);
           const g = evaluateFadeShape(frac, selectedClip.fade_in_curve ?? "s_curve", false);
-          const py = bodyY + (1 - g) * (bodyH - 4) + 2;
+          const py = bodyY + (1 - g) * (bodyH - 12) + 6;
           if (i === 0) ctx.moveTo(px, py);
           else ctx.lineTo(px, py);
         }
         ctx.stroke();
+        // Shoulder handle dot
+        if (selectedClip.fade_in_ms <= winEndMs) {
+          ctx.fillStyle = curveHex;
+          ctx.strokeStyle = "#090e17";
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          ctx.arc(fxEnd, bodyY + 6, 4.5, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+        }
       }
       const foStartMs = clipDurMs - selectedClip.fade_out_ms;
       if (selectedClip.fade_out_ms > 0 && foStartMs < winEndMs) {
         const fxStart = Math.max(0, ((foStartMs - winStartMs) / spanMs) * W);
         const fxEnd = Math.min(W, ((clipDurMs - winStartMs) / spanMs) * W);
-        ctx.strokeStyle = "#fde047";
-        ctx.lineWidth = 1.6;
+        ctx.strokeStyle = curveHex;
+        ctx.lineWidth = 2;
         ctx.beginPath();
         const stepsN = Math.max(8, Math.round(fxEnd - fxStart));
         for (let i = 0; i <= stepsN; i++) {
@@ -405,11 +431,21 @@ export function ClipDetailEditor({
           const ms = winStartMs + (px / W) * spanMs;
           const frac = (ms - foStartMs) / Math.max(1, selectedClip.fade_out_ms);
           const g = evaluateFadeShape(frac, selectedClip.fade_out_curve ?? "s_curve", true);
-          const py = bodyY + (1 - g) * (bodyH - 4) + 2;
+          const py = bodyY + (1 - g) * (bodyH - 12) + 6;
           if (i === 0) ctx.moveTo(px, py);
           else ctx.lineTo(px, py);
         }
         ctx.stroke();
+        // Shoulder handle dot
+        if (foStartMs >= winStartMs) {
+          ctx.fillStyle = curveHex;
+          ctx.strokeStyle = "#090e17";
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          ctx.arc(fxStart, bodyY + 6, 4.5, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+        }
       }
 
       // Volume envelope line overlay (matches EDL edits live!)
@@ -622,22 +658,27 @@ export function ClipDetailEditor({
   };
 
   const hasRange = Boolean(selection && selection.endMs - selection.startMs >= 15);
+  const trackAccent = TRACK_COLORS[selectedTrack?.track_type ?? "dialogue_main"] ?? "#22d3ee";
+  const maxFadeMs = Math.max(100, Math.min(3000, Math.floor(clipDurMs / 2)));
 
   return (
-    <div className="flex h-full min-h-0 flex-col bg-[#12141a] text-zinc-100">
+    <div className="flex h-full min-h-0 flex-col bg-[#0b1019] text-slate-100">
       {/* Top Toolbar */}
-      <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-[#252934] bg-[#161920] px-3 text-[11px]">
+      <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-[#1e293b] bg-[#0e1420] px-3 text-[11px]">
         <div className="flex min-w-0 items-center gap-2">
-          <span className="inline-flex shrink-0 items-center gap-1 rounded bg-sky-500/20 px-1.5 py-0.5 font-medium text-sky-300">
+          <span
+            className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 font-medium"
+            style={{ backgroundColor: hexToRgbaLocal(trackAccent, 0.18), color: trackAccent }}
+          >
             <AudioWaveform className="h-3 w-3" />
-            单轨精修
+            单轨精剪器
           </span>
-          <span className="truncate font-medium text-zinc-100">
-            {selectedClip ? clipDisplayName || "音频片段" : "请在上方时间轴选中或双击任意片段"}
+          <span className="truncate font-medium text-white">
+            {selectedClip ? clipDisplayName || "音频片段" : "请在上方时间轴选中任意片段"}
           </span>
           {selectedClip && (
-            <span className="hidden shrink-0 font-mono text-[10px] text-zinc-500 sm:inline">
-              {(selectedClip.duration_ms / 1000).toFixed(2)}s · Slip {(selectedClip.source_offset_ms / 1000).toFixed(2)}s
+            <span className="hidden shrink-0 font-mono text-[10px] text-slate-400 sm:inline">
+              {selectedTrack?.name ?? ""} · {(selectedClip.duration_ms / 1000).toFixed(2)}s
             </span>
           )}
         </div>
@@ -731,11 +772,174 @@ export function ClipDetailEditor({
       </div>
 
       {!selectedClip ? (
-        <div className="flex flex-1 items-center justify-center text-xs text-zinc-500">
-          双击时间轴上任意音频片段，或选中后按 <kbd className="mx-1 rounded border border-zinc-700 bg-zinc-900 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300">E</kbd> 开启单轨毫秒级精修
+        <div className="flex flex-1 items-center justify-center text-xs text-slate-500">
+          点击时间轴上任意音频片段，或按 <kbd className="mx-1 rounded border border-[#243248] bg-[#0e1420] px-1.5 py-0.5 font-mono text-[10px] text-slate-300">E</kbd> 展开单轨精剪器
         </div>
       ) : (
-        <div className="relative flex min-h-0 flex-1 flex-col">
+        <div className="flex min-h-0 flex-1 overflow-hidden">
+          {/* Left Fixed Precision Control Panel (Take / Gain Knob / Trim / Fade / Rate) */}
+          <aside className="daw-scroll flex w-[252px] shrink-0 flex-col gap-3 overflow-y-auto border-r border-[#1e293b] bg-[#0e1420] p-3 text-[11px]">
+            {/* Take Switcher Pills */}
+            {linkedLine && linkedLine.takes.length > 0 && (
+              <div className="space-y-1.5">
+                <div className="text-[10px] font-medium text-slate-400">版本切换 (Take)</div>
+                <div className="flex flex-wrap gap-1.5">
+                  {linkedLine.takes.slice(0, 4).map((t, idx) => {
+                    const active = t.take_id === linkedLine.active_take_id;
+                    return (
+                      <button
+                        key={t.take_id}
+                        type="button"
+                        onClick={() => onSwitchTake?.(linkedLine.line_id, t)}
+                        className={`rounded-md px-2.5 py-1 text-[10px] font-semibold transition ${
+                          active
+                            ? "bg-cyan-400 text-slate-950 shadow-[0_0_10px_rgba(34,211,238,0.3)]"
+                            : "border border-[#243248] bg-[#131b2b] text-slate-300 hover:border-cyan-400/50 hover:text-white"
+                        }`}
+                      >
+                        {active ? `✓ Take ${idx + 1}` : `Take ${idx + 1}`}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* Gain Rotary Knob + Live dB */}
+            <div className="flex items-center gap-3 rounded-lg border border-[#1d283a] bg-[#090e17] px-2.5 py-2">
+              <RotaryKnob
+                value={selectedClip.gain_db}
+                min={-24}
+                max={12}
+                step={0.5}
+                defaultValue={0}
+                bipolar
+                size={38}
+                accentColor={trackAccent}
+                formatValue={(v) => `${v >= 0 ? "+" : ""}${v.toFixed(1)} dB`}
+                onChange={(next) => patchClipFields({ gain_db: next })}
+              />
+              <div className="min-w-0">
+                <div className="text-[10px] text-slate-400">片段增益</div>
+                <div className="font-mono text-sm font-semibold text-white">
+                  {selectedClip.gain_db >= 0 ? "+" : ""}
+                  {selectedClip.gain_db.toFixed(1)} dB
+                </div>
+                <div className="text-[9px] text-slate-500">上下拖旋钮 · 双击归零</div>
+              </div>
+            </div>
+
+            {/* Trim Timecode Readout */}
+            <div className="space-y-1 text-[10px]">
+              <div className="flex items-center justify-between text-slate-400">
+                <span>起止时间</span>
+                <span className="font-mono text-slate-200">
+                  {formatTimecode(selectedClip.start_ms).slice(3, 11)} –{" "}
+                  {formatTimecode(selectedClip.start_ms + selectedClip.duration_ms).slice(3, 11)}
+                </span>
+              </div>
+            </div>
+
+            {/* Fade In */}
+            <div className="space-y-1">
+              <div className="flex items-center justify-between text-[10px]">
+                <span className="text-slate-400">
+                  淡入：<span className="font-mono text-slate-100">{(selectedClip.fade_in_ms / 1000).toFixed(2)}s</span>
+                </span>
+                <div className="flex gap-0.5">
+                  {CURVE_OPTIONS.map((o) => (
+                    <button
+                      key={o.value}
+                      type="button"
+                      onClick={() => patchClipFields({ fade_in_curve: o.value })}
+                      className={`rounded px-1.5 py-0.5 text-[9px] ${
+                        (selectedClip.fade_in_curve ?? "s_curve") === o.value
+                          ? "bg-cyan-500/20 text-cyan-300"
+                          : "text-slate-500 hover:text-slate-200"
+                      }`}
+                    >
+                      {o.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={maxFadeMs}
+                step={10}
+                value={Math.min(maxFadeMs, selectedClip.fade_in_ms)}
+                onChange={(e) => patchClipFields({ fade_in_ms: Number(e.target.value) })}
+                className="h-1 w-full cursor-pointer accent-cyan-400"
+              />
+            </div>
+
+            {/* Fade Out */}
+            <div className="space-y-1">
+              <div className="flex items-center justify-between text-[10px]">
+                <span className="text-slate-400">
+                  淡出：<span className="font-mono text-slate-100">{(selectedClip.fade_out_ms / 1000).toFixed(2)}s</span>
+                </span>
+                <div className="flex gap-0.5">
+                  {CURVE_OPTIONS.map((o) => (
+                    <button
+                      key={o.value}
+                      type="button"
+                      onClick={() => patchClipFields({ fade_out_curve: o.value })}
+                      className={`rounded px-1.5 py-0.5 text-[9px] ${
+                        (selectedClip.fade_out_curve ?? "s_curve") === o.value
+                          ? "bg-cyan-500/20 text-cyan-300"
+                          : "text-slate-500 hover:text-slate-200"
+                      }`}
+                    >
+                      {o.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={maxFadeMs}
+                step={10}
+                value={Math.min(maxFadeMs, selectedClip.fade_out_ms)}
+                onChange={(e) => patchClipFields({ fade_out_ms: Number(e.target.value) })}
+                className="h-1 w-full cursor-pointer accent-cyan-400"
+              />
+            </div>
+
+            {/* Playback Rate */}
+            <div className="space-y-1">
+              <div className="flex items-center justify-between text-[10px] text-slate-400">
+                <span>
+                  语速：
+                  <span className="font-mono text-slate-100">
+                    {(selectedClip.playback_rate ?? 1).toFixed(2)}x
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => patchClipFields({ playback_rate: 1.0 })}
+                  className="text-[9px] text-slate-500 hover:text-cyan-300"
+                >
+                  复位
+                </button>
+              </div>
+              <input
+                type="range"
+                min={0.75}
+                max={1.35}
+                step={0.05}
+                value={selectedClip.playback_rate ?? 1}
+                onChange={(e) => patchClipFields({ playback_rate: Number(e.target.value) })}
+                onDoubleClick={() => patchClipFields({ playback_rate: 1.0 })}
+                className="h-1 w-full cursor-pointer accent-cyan-400"
+              />
+            </div>
+          </aside>
+
+          {/* Right High-DPI Waveform / Spectrogram Stage */}
+          <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
           {/* Word / Subtitle Alignment Strip */}
           {wordSegments.length > 0 && (
             <div className="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-[#1f232e] bg-[#0f1116] px-2 py-1">
@@ -894,7 +1098,7 @@ export function ClipDetailEditor({
 
           {/* Horizontal Scroll Bar when zoomed */}
           {zoom > 1 && (
-            <div className="flex h-4 shrink-0 items-center gap-2 border-t border-[#1e222c] bg-[#0f1116] px-2 text-[9px] text-zinc-500">
+            <div className="flex h-4 shrink-0 items-center gap-2 border-t border-[#1e293b] bg-[#0b1019] px-2 text-[9px] text-slate-500">
               <span>位置</span>
               <input
                 type="range"
@@ -903,12 +1107,13 @@ export function ClipDetailEditor({
                 step={0.005}
                 value={scrollFrac}
                 onChange={(e) => setScrollFrac(Number(e.target.value))}
-                className="h-1 flex-1 accent-sky-400"
+                className="h-1 flex-1 accent-cyan-400"
               />
               <span className="font-mono">{(winStartMs / 1000).toFixed(2)}s–{(winEndMs / 1000).toFixed(2)}s</span>
               <span className="hidden sm:inline">· 按住 Alt 拖拽滑移素材 (Slip)</span>
             </div>
           )}
+          </div>
         </div>
       )}
     </div>

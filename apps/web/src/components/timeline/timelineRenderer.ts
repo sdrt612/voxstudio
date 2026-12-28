@@ -128,14 +128,14 @@ export function drawTimelineCanvas(
   const layoutList = getTrackLayout(timeline.tracks);
   const clipGeometryMap = new Map<string, { cx: number; cy: number; cw: number; ch: number }>();
 
-  // Neutral deep graphite DAW background (no SaaS slate blue)
-  ctx.fillStyle = "#0e0f12";
+  // Broadcast dark slate DAW backdrop
+  ctx.fillStyle = "#0b0f17";
   ctx.fillRect(0, 0, canvasW, canvasH);
 
   // Ruler bar
-  ctx.fillStyle = "#16181e";
+  ctx.fillStyle = "#0f1520";
   ctx.fillRect(0, 0, canvasW, RULER_H);
-  ctx.strokeStyle = "#252934";
+  ctx.strokeStyle = "#1e293b";
   ctx.beginPath();
   ctx.moveTo(0, RULER_H - 0.5);
   ctx.lineTo(canvasW, RULER_H - 0.5);
@@ -211,10 +211,10 @@ export function drawTimelineCanvas(
     const accent = TRACK_COLORS[track.track_type] ?? "#0ea5e9";
     const isAudible = anySolo ? track.solo : !track.muted;
 
-    ctx.fillStyle = tIdx % 2 === 0 ? "#121419" : "#0e0f12";
+    ctx.fillStyle = tIdx % 2 === 0 ? "#101724" : "#0c111b";
     ctx.fillRect(0, y, canvasW, trH);
 
-    ctx.strokeStyle = "#1f222a";
+    ctx.strokeStyle = "#1e293b";
     ctx.beginPath();
     ctx.moveTo(0, y + trH - 0.5);
     ctx.lineTo(canvasW, y + trH - 0.5);
@@ -273,9 +273,11 @@ export function drawTimelineCanvas(
       roundedRectPath(ctx, cx + 0.5, cy + 0.5, Math.max(1, cw - 1), ch - 1, 5.5);
       ctx.clip();
 
-      // Top colored header strip (BandLab/Soundtrap aesthetic)
+      // Top colored header strip (crisp 3-color broadcast hierarchy)
       if (!layout.collapsed) {
-        ctx.fillStyle = isAudible ? hexToRgba(accent, 0.36) : "rgba(82, 82, 91, 0.35)";
+        ctx.fillStyle = isAudible
+          ? hexToRgba(accent, isSel ? 0.78 : 0.42)
+          : "rgba(82, 82, 91, 0.35)";
         ctx.fillRect(cx, cy, cw, headerH);
       }
 
@@ -615,16 +617,16 @@ export function drawTimelineCanvas(
 
       ctx.restore();
 
-      // Clean refined outer border
+      // Clean refined outer border (luminous accent ring when selected)
       roundedRectPath(ctx, cx, cy, cw, ch, 6);
       ctx.strokeStyle = isSel
-        ? "#ffffff"
+        ? accent
         : clip.group_id
           ? "#c084fc"
           : isClipHovered
             ? "rgba(255,255,255,0.65)"
-            : hexToRgba(effectiveColor, 0.65);
-      ctx.lineWidth = isSel ? 1.6 : 1;
+            : hexToRgba(effectiveColor, 0.7);
+      ctx.lineWidth = isSel ? 2 : 1;
       ctx.stroke();
       ctx.lineWidth = 1;
 
@@ -772,15 +774,15 @@ export function drawTimelineCanvas(
     ctx.lineWidth = 1;
   }
 
-  // Playhead
+  // Studio Cyan Playhead
   const phX = (playheadMs / 1000) * pxPerSec;
-  ctx.strokeStyle = "#f43f5e";
+  ctx.strokeStyle = "#22d3ee";
   ctx.lineWidth = 1.6;
   ctx.beginPath();
   ctx.moveTo(phX, 0);
   ctx.lineTo(phX, canvasH);
   ctx.stroke();
-  ctx.fillStyle = "#f43f5e";
+  ctx.fillStyle = "#22d3ee";
   ctx.beginPath();
   ctx.moveTo(phX - 6, 0);
   ctx.lineTo(phX + 6, 0);

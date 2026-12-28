@@ -1,19 +1,20 @@
 "use client";
 
-import type { PluginConfig, Project, ProjectMode, ReviewStage } from "@voxstudio/contracts";
+import type { Project, ProjectMode } from "@voxstudio/contracts";
 import {
   Activity,
   ArrowRight,
   BookOpen,
   Clapperboard,
   ClipboardCheck,
-  Cpu,
+  Clock,
   Lock,
   Mic,
   Play,
-  Plus,
   Radio,
+  SlidersHorizontal,
   Sparkles,
+  Zap,
 } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
@@ -26,45 +27,45 @@ import { useVoxStore } from "@/lib/store";
 
 const MODE_META: Record<
   ProjectMode,
-  { label: string; desc: string; icon: typeof Radio; cardCls: string; iconCls: string }
+  { label: string; desc: string; placeholder: string; icon: typeof Radio }
 > = {
   radio_drama: {
     label: "精品广播剧",
     desc: "多角色合演 · 空间声场 · 拟音混音",
+    placeholder:
+      "【第 1 场 · 午夜钟表铺】雨夜，室外暴雨。\n[音效：低沉的风声、落地大摆钟滴答作响]\n旁白（沉稳）：雨夜里，整条老街只剩下这间铺子还亮着灯。\n陈默（压低）：门锁是从里面反锁的……林夏，你来听听这声响。",
     icon: Radio,
-    cardCls: "hover:border-sky-500/45 hover:bg-sky-500/[0.06]",
-    iconCls: "bg-sky-500/15 text-sky-300 ring-sky-500/30",
   },
   radio_program: {
-    label: "普通广播节目",
-    desc: "1–6 位主播 · 新闻/脱口秀/DJ/访谈",
+    label: "广播节目",
+    desc: "1–6 位主播 · 新闻 / 脱口秀 / DJ / 访谈",
+    placeholder:
+      "输入节目主题，或直接粘贴口播稿…\n例如：晚高峰双人交通台脱口秀，聊聊最近有趣的城市新闻，节奏轻松自然带笑声。",
     icon: Mic,
-    cardCls: "hover:border-violet-500/45 hover:bg-violet-500/[0.06]",
-    iconCls: "bg-violet-500/15 text-violet-300 ring-violet-500/30",
   },
   audiobook: {
     label: "有声小说",
-    desc: "长篇连载 · 角色圣经 · 统一响度",
+    desc: "长篇连载 · 统一音色 · 广播级响度",
+    placeholder:
+      "粘贴一章小说正文，或写一段开篇梗概…\n例如：江南古镇雨夜，旧书店推门进来一位撑油纸伞的陌生客人。",
     icon: BookOpen,
-    cardCls: "hover:border-amber-500/45 hover:bg-amber-500/[0.06]",
-    iconCls: "bg-amber-500/15 text-amber-300 ring-amber-500/30",
   },
   video_dubbing: {
-    label: "影视/视频配音",
-    desc: "参考视频对口型 · 自由精剪",
+    label: "视频配音",
+    desc: "解说口播 · 参考视频对口型精剪",
+    placeholder:
+      "粘贴解说词或脚本，或描述要配的视频风格…\n例如：30 秒科技新品开箱旁白，干脆利落有节奏感。",
     icon: Clapperboard,
-    cardCls: "hover:border-emerald-500/45 hover:bg-emerald-500/[0.06]",
-    iconCls: "bg-emerald-500/15 text-emerald-300 ring-emerald-500/30",
   },
 };
 
-const STAGE_LABEL: Record<ReviewStage, { label: string; cls: string }> = {
-  draft: { label: "草稿", cls: "bg-zinc-700/40 text-zinc-300" },
-  review_1: { label: "初审中", cls: "bg-sky-500/15 text-sky-300" },
-  review_2: { label: "复审中", cls: "bg-amber-500/15 text-amber-300" },
-  review_3: { label: "终审中", cls: "bg-violet-500/15 text-violet-300" },
-  final: { label: "定稿", cls: "bg-emerald-500/15 text-emerald-300" },
-};
+const STYLE_OPTIONS = [
+  { value: "", label: "自动识别风格" },
+  { value: "悬疑紧张", label: "悬疑 / 紧张" },
+  { value: "沉稳新闻", label: "沉稳 / 新闻" },
+  { value: "轻松脱口秀", label: "轻松 / 脱口秀" },
+  { value: "温情治愈", label: "温情 / 治愈" },
+] as const;
 
 const ROLE_LABELS: Record<string, string> = {
   super_admin: "超级管理员",
@@ -77,13 +78,6 @@ const ROLE_LABELS: Record<string, string> = {
   reviewer_3: "终审员",
   viewer: "旁听",
   member: "成员",
-};
-
-const JOB_STATUS_META: Record<string, { label: string; cls: string }> = {
-  queued: { label: "排队中", cls: "bg-zinc-700/40 text-zinc-300" },
-  running: { label: "执行中", cls: "bg-sky-500/15 text-sky-300" },
-  succeeded: { label: "已完成", cls: "bg-emerald-500/15 text-emerald-300" },
-  failed: { label: "失败", cls: "bg-rose-500/15 text-rose-300" },
 };
 
 const JOB_TYPE_LABEL: Record<string, string> = {
@@ -104,36 +98,60 @@ function formatDateShort(iso: string): string {
   }
 }
 
+function estimateDurationLabel(raw: string): string {
+  const chars = raw.replace(/\s+/g, "").length;
+  if (chars === 0) return "预估 02:30";
+  const sec = Math.max(8, Math.round(chars / 4.2));
+  const mm = String(Math.floor(sec / 60)).padStart(2, "0");
+  const ss = String(sec % 60).padStart(2, "0");
+  return `预估 ${mm}:${ss}`;
+}
+
+function deriveProjectProgress(proj: Project): {
+  pct: number;
+  statusLabel: string;
+  barCls: string;
+} {
+  const stage = proj.latest_stage ?? "draft";
+  const latestEp = proj.episodes[proj.episodes.length - 1] ?? proj.episodes[0];
+  if (stage === "final") {
+    return { pct: 100, statusLabel: "已定稿 · 可交付", barCls: "bg-emerald-400" };
+  }
+  if (stage === "review_1" || stage === "review_2" || stage === "review_3") {
+    return { pct: 82, statusLabel: "三审流转中", barCls: "bg-cyan-400" };
+  }
+  if (latestEp?.has_timeline) {
+    return { pct: 64, statusLabel: "可进入多轨精剪", barCls: "bg-cyan-400" };
+  }
+  return { pct: 28, statusLabel: "草稿制作中", barCls: "bg-cyan-400/80" };
+}
+
 export function StudioHomeWorkspace() {
   const router = useRouter();
   const { currentUser: authUser, activeProjectId, activeEpisodeId, setActiveSelection } = useVoxStore();
 
   const [projects, setProjects] = useState<Project[]>([]);
   const [jobs, setJobs] = useState<AsyncJobDTO[]>([]);
-  const [plugins, setPlugins] = useState<PluginConfig[]>([]);
   const [lockMap, setLockMap] = useState<Record<string, EpisodeLockInfo>>({});
   const [loading, setLoading] = useState(true);
-  const [quickBusy, setQuickBusy] = useState(false);
+
+  const [selectedMode, setSelectedMode] = useState<ProjectMode>("radio_drama");
+  const [styleMood, setStyleMood] = useState("");
   const [briefInput, setBriefInput] = useState("");
   const [briefBusy, setBriefBusy] = useState(false);
   const [briefError, setBriefError] = useState<string | null>(null);
-
   const [createOpen, setCreateOpen] = useState(false);
-  const [createDefaultMode, setCreateDefaultMode] = useState<ProjectMode>("radio_drama");
 
   const loadData = useCallback(async () => {
     setLoading(true);
     try {
-      const [projList, jobList, pluginList] = await Promise.all([
+      const [projList, jobList] = await Promise.all([
         api.listProjects().catch(() => [] as Project[]),
         api.listJobs({ limit: 6 }).catch(() => [] as AsyncJobDTO[]),
-        api.listPlugins().catch(() => [] as PluginConfig[]),
       ]);
       setProjects(projList);
       setJobs(jobList);
-      setPlugins(pluginList);
 
-      // Probe live edit locks on up to 5 most recent episodes
       const recentEps = projList
         .flatMap((p) => p.episodes.map((ep) => ({ ep, projectTitle: p.title })))
         .sort((a, b) => (b.ep.updated_at || "").localeCompare(a.ep.updated_at || ""))
@@ -208,29 +226,22 @@ export function StudioHomeWorkspace() {
       .filter((x): x is NonNullable<typeof x> => x !== null);
   }, [lockMap, projects]);
 
-  const enabledCorePlugins = useMemo(
-    () =>
-      plugins.filter(
-        (pl) => pl.enabled && (pl.capability === "tts" || pl.capability === "llm" || pl.capability === "media_search"),
-      ),
-    [plugins],
+  const activeJobs = useMemo(
+    () => jobs.filter((j) => j.status === "queued" || j.status === "running"),
+    [jobs],
   );
 
-  const isAdmin = Boolean(
-    !authUser ||
-      authUser.is_system_admin ||
-      authUser.role === "super_admin" ||
-      authUser.role === "admin",
-  );
+  const lineCount = useMemo(() => Math.max(5, briefInput.split("\n").length), [briefInput]);
+  const detectLabel = useMemo(() => {
+    const trimmed = briefInput.trim();
+    if (!trimmed) return "";
+    const lines = trimmed.split("\n").length;
+    if (lines === 1 && trimmed.length <= 40) return "一句话灵感";
+    return `现成稿件 · ${lines} 行`;
+  }, [briefInput]);
 
-  const displayName = authUser?.display_name || "创作者";
-  const groupName = authUser?.groups?.[0]?.name;
   const roleLabel = ROLE_LABELS[authUser?.role ?? "super_admin"] ?? authUser?.role ?? "成员";
-
-  const handleOpenCreate = (mode: ProjectMode) => {
-    setCreateDefaultMode(mode);
-    setCreateOpen(true);
-  };
+  const activeModeMeta = MODE_META[selectedMode];
 
   const handleCreateSubmit = async (data: {
     title: string;
@@ -282,40 +293,17 @@ export function StudioHomeWorkspace() {
     );
   };
 
-  const handleQuickProduceCta = async () => {
-    if (!resumeTarget) {
-      handleOpenCreate("radio_drama");
-      return;
-    }
-    setQuickBusy(true);
-    try {
-      const nextNum = resumeTarget.project.episodes.length + 1;
-      const newEp = await api.createEpisode(
-        resumeTarget.project.project_id,
-        `第 ${nextNum} 期 · 快速稿件`,
-      );
-      setActiveSelection(resumeTarget.project.project_id, newEp.episode_id);
-      router.push(
-        `/script?projectId=${encodeURIComponent(resumeTarget.project.project_id)}&episodeId=${encodeURIComponent(newEp.episode_id)}`,
-      );
-    } catch {
-      router.push(
-        `/script?projectId=${encodeURIComponent(resumeTarget.project.project_id)}&episodeId=${encodeURIComponent(resumeTarget.episode.episode_id)}`,
-      );
-    } finally {
-      setQuickBusy(false);
-    }
-  };
-
-  const handleBriefQuickStart = async (e: React.FormEvent) => {
+  const handleStartCreation = async (e: React.FormEvent) => {
     e.preventDefault();
-    const text = briefInput.trim();
-    if (!text || briefBusy) return;
+    const raw = briefInput.trim();
+    if (!raw || briefBusy) return;
     setBriefBusy(true);
     setBriefError(null);
+    const promptToSend = styleMood ? `【风格氛围：${styleMood}】\n${raw}` : raw;
     try {
       const res = await api.agentQuickStart({
-        prompt: text,
+        prompt: promptToSend,
+        mode: selectedMode,
         auto_generate_canvas: true,
       });
       setActiveSelection(res.project_id, res.episode_id);
@@ -327,253 +315,291 @@ export function StudioHomeWorkspace() {
     }
   };
 
-  return (
-    <div className="mx-auto max-w-6xl space-y-6 pb-8">
-      {/* Section 1: Top Hero Action Bar */}
-      <section className="relative overflow-hidden rounded-2xl border border-[#252a36] bg-gradient-to-br from-[#141822] via-[#12151c] to-[#0f1116] px-6 py-5">
-        <div
-          className="pointer-events-none absolute right-0 top-0 h-48 w-96 opacity-30"
-          style={{
-            background: "radial-gradient(circle at 75% 20%, rgba(56, 189, 248, 0.35), transparent 65%)",
-          }}
-        />
-        <div className="relative flex flex-col justify-between gap-4 md:flex-row md:items-center">
-          <div className="space-y-1.5">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="rounded-md bg-sky-500/15 px-2 py-0.5 text-[10px] font-medium text-sky-300 ring-1 ring-sky-500/30">
-                {roleLabel}
-              </span>
-              {groupName && (
-                <span className="rounded-md border border-[#2b3040] bg-[#191d27] px-2 py-0.5 text-[10px] text-zinc-300">
-                  {groupName}
-                </span>
-              )}
-              <span className="text-[11px] text-zinc-500">工作室总控台</span>
-            </div>
-            <h1 className="text-xl font-semibold tracking-tight text-white">
-              欢迎回来，{displayName}
-            </h1>
-            <p className="text-xs text-zinc-400">
-              {resumeTarget
-                ? `上次编辑：《${resumeTarget.project.title}》 · ${resumeTarget.episode.title}`
-                : "选择节目形态新建首个声音作品，或粘贴稿件一键生成初版。"}
-            </p>
-          </div>
+  const hasAlerts = reviewItems.length > 0 || lockedEntries.length > 0;
 
-          <div className="flex flex-wrap items-center gap-2.5">
-            {resumeTarget && (
-              <button
-                type="button"
-                onClick={handleContinueLast}
-                className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-[#2f3546] bg-[#1a1e28] px-4 text-xs font-medium text-zinc-100 transition hover:border-sky-400/50 hover:text-white"
-              >
-                <Play className="h-3.5 w-3.5 fill-current text-sky-400" />
-                <span>继续上次剪辑</span>
-              </button>
-            )}
-            <button
-              type="button"
-              disabled={quickBusy}
-              onClick={() => void handleQuickProduceCta()}
-              className="inline-flex h-9 items-center gap-1.5 rounded-xl bg-sky-500 px-4 text-xs font-semibold text-slate-950 transition hover:bg-sky-400 disabled:opacity-60"
-            >
-              <Sparkles className="h-3.5 w-3.5" />
-              <span>{quickBusy ? "正在创建…" : "粘贴稿件，一键出初版"}</span>
-            </button>
+  return (
+    <div className="mx-auto max-w-5xl space-y-7 pb-10">
+      {/* Studio Page Header */}
+      <header className="flex flex-wrap items-end justify-between gap-4 pt-1">
+        <div className="space-y-1">
+          <div className="flex items-center gap-2.5">
+            <h1 className="text-2xl font-bold tracking-tight text-white">声音创作台</h1>
+            <span className="rounded-md bg-cyan-500/12 px-2 py-0.5 text-[10px] font-medium text-cyan-300 ring-1 ring-cyan-400/25">
+              {roleLabel}
+            </span>
           </div>
+          <p className="text-xs text-slate-400">
+            广播剧 · 广播节目 · 有声小说 · 视频配音 · AI 辅助制作与多轨精剪
+          </p>
         </div>
 
-        {/* v3.0 One-Sentence Quick-Start Dialog Box */}
-        <form onSubmit={(e) => void handleBriefQuickStart(e)} className="relative mt-4 space-y-2">
-          <div className="flex flex-col gap-2 rounded-xl border border-[#2c3345] bg-[#0c0e13]/90 p-2 sm:flex-row sm:items-center">
-            <input
-              type="text"
-              className="min-w-0 flex-1 bg-transparent px-2.5 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-500 outline-none"
-              placeholder="一句需求，直接开工：例如「做一段深夜钟表铺悬疑广播剧，陈默与林夏对话，加暴雨与钟声」…"
-              value={briefInput}
-              onChange={(e) => setBriefInput(e.target.value)}
-            />
+        {resumeTarget && (
+          <button
+            type="button"
+            onClick={handleContinueLast}
+            className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#243248] bg-[#101724] px-3 text-xs font-medium text-slate-200 transition hover:border-cyan-400/50 hover:text-white"
+          >
+            <Play className="h-3 w-3 fill-current text-cyan-400" />
+            <span className="max-w-[220px] truncate">继续上次：《{resumeTarget.project.title}》</span>
+          </button>
+        )}
+      </header>
+
+      {/* Hero Broadcast Creation Console (Line-Numbered Script / Idea Box) */}
+      <section className="relative overflow-hidden rounded-2xl border border-[#1e293b] bg-[#101724] p-5 shadow-[0_18px_50px_rgba(0,0,0,0.45)]">
+        <div
+          className="pointer-events-none absolute -top-24 left-1/3 h-48 w-[460px] opacity-20"
+          style={{
+            background: "radial-gradient(circle, rgba(34, 211, 238, 0.5), transparent 70%)",
+          }}
+        />
+        <form onSubmit={(e) => void handleStartCreation(e)} className="relative space-y-4">
+          {/* Segmented Mode Bar */}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div
+              role="tablist"
+              aria-label="选择创作形态"
+              className="flex flex-wrap items-center gap-1 rounded-xl border border-[#1e293b] bg-[#0a0f18] p-1"
+            >
+              {(Object.keys(MODE_META) as ProjectMode[]).map((mode) => {
+                const meta = MODE_META[mode];
+                const Icon = meta.icon;
+                const active = selectedMode === mode;
+                return (
+                  <button
+                    key={mode}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    onClick={() => setSelectedMode(mode)}
+                    className={`inline-flex h-8 items-center gap-1.5 rounded-lg px-3.5 text-xs font-medium transition ${
+                      active
+                        ? "bg-cyan-500/15 text-cyan-300 ring-1 ring-cyan-400/45 shadow-[0_0_12px_rgba(34,211,238,0.14)]"
+                        : "text-slate-400 hover:bg-[#141c2c] hover:text-slate-100"
+                    }`}
+                  >
+                    <Icon className="h-3.5 w-3.5" />
+                    <span>{meta.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+            <span className="hidden text-[11px] text-slate-500 sm:inline">{activeModeMeta.desc}</span>
+          </div>
+
+          {/* Line-Numbered Script / Idea Editor Pane */}
+          <div className="relative overflow-hidden rounded-xl border border-[#1c2638] bg-[#090e17] transition focus-within:border-cyan-400/60 focus-within:shadow-[0_0_0_1px_rgba(34,211,238,0.2)]">
+            {detectLabel && (
+              <span className="pointer-events-none absolute right-3 top-2.5 z-10 rounded bg-cyan-500/12 px-2 py-0.5 text-[10px] font-medium text-cyan-300 ring-1 ring-cyan-400/25">
+                {detectLabel}
+              </span>
+            )}
+            <div className="flex">
+              <div
+                aria-hidden="true"
+                className="select-none border-r border-[#172030] bg-[#080c14] px-3 py-3 text-right font-mono text-[12px] leading-[1.7] text-slate-600"
+              >
+                {Array.from({ length: Math.min(lineCount, 12) }).map((_, i) => (
+                  <div key={i}>{String(i + 1).padStart(2, "0")}</div>
+                ))}
+              </div>
+              <textarea
+                rows={5}
+                value={briefInput}
+                onChange={(e) => setBriefInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                    e.preventDefault();
+                    void handleStartCreation(e);
+                  }
+                }}
+                placeholder={activeModeMeta.placeholder}
+                className="w-full resize-none bg-transparent px-3.5 py-3 font-sans text-[13px] leading-[1.7] text-slate-100 placeholder:text-slate-600 outline-none"
+              />
+            </div>
+          </div>
+
+          {/* Bottom Studio Quick-Param Bar */}
+          <div className="flex flex-wrap items-center justify-between gap-2.5">
+            <div className="flex flex-wrap items-center gap-2 text-[11px]">
+              <select
+                aria-label="风格氛围"
+                value={styleMood}
+                onChange={(e) => setStyleMood(e.target.value)}
+                className="h-8 rounded-lg border border-[#243248] bg-[#0c1320] px-2.5 text-[11px] text-slate-200 outline-none transition hover:border-slate-500 focus:border-cyan-400"
+              >
+                {STYLE_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value} className="bg-[#0c1320]">
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+
+              <span className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#243248] bg-[#0c1320] px-2.5 font-mono text-[11px] text-slate-300">
+                <Clock className="h-3.5 w-3.5 text-cyan-400/80" />
+                {estimateDurationLabel(briefInput)}
+              </span>
+
+              <span className="hidden h-8 items-center gap-1 rounded-lg border border-[#243248] bg-[#0c1320] px-2.5 font-mono text-[10px] text-emerald-300/90 sm:inline-flex">
+                <Zap className="h-3 w-3" />
+                48kHz · 24bit
+              </span>
+
+              <button
+                type="button"
+                onClick={() => setCreateOpen(true)}
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-transparent px-2 text-[11px] text-slate-400 transition hover:border-[#243248] hover:bg-[#0c1320] hover:text-slate-100"
+              >
+                <SlidersHorizontal className="h-3.5 w-3.5" />
+                <span>更多设置</span>
+              </button>
+            </div>
+
             <button
               type="submit"
               disabled={!briefInput.trim() || briefBusy}
-              className="inline-flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-lg bg-gradient-to-r from-sky-400 to-teal-400 px-4 text-xs font-semibold text-slate-950 transition hover:brightness-110 disabled:opacity-50"
+              className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-cyan-400 px-5 text-xs font-semibold text-slate-950 shadow-[0_0_20px_rgba(34,211,238,0.28)] transition hover:bg-cyan-300 disabled:opacity-45 disabled:shadow-none"
             >
               <Sparkles className="h-3.5 w-3.5" />
-              <span>{briefBusy ? "正在创建画布…" : "开工并打开 AI 画布"}</span>
+              <span>{briefBusy ? "正在排布初版…" : "开始创作"}</span>
             </button>
           </div>
+
           {briefError && <div className="text-[11px] text-rose-300">{briefError}</div>}
         </form>
       </section>
 
-      {/* Section 2: 4 Program Mode Quick-Start Cards */}
-      <section className="space-y-3">
-        <div className="flex items-center justify-between">
-          <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
-            快速新建创作
-          </h2>
-          <span className="text-[11px] text-zinc-500">点击卡片直接启动对应形态工作流</span>
-        </div>
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
-          {(Object.keys(MODE_META) as ProjectMode[]).map((mode) => {
-            const meta = MODE_META[mode];
-            const Icon = meta.icon;
-            return (
-              <button
-                key={mode}
-                type="button"
-                onClick={() => handleOpenCreate(mode)}
-                className={`group flex flex-col justify-between gap-3 rounded-xl border border-[#232834] bg-[#13161d] p-4 text-left transition ${meta.cardCls}`}
-              >
-                <div className="flex items-start justify-between">
-                  <span
-                    className={`flex h-9 w-9 items-center justify-center rounded-lg ring-1 ${meta.iconCls}`}
-                  >
-                    <Icon className="h-4 w-4" />
-                  </span>
-                  <Plus className="h-4 w-4 text-zinc-600 transition group-hover:text-zinc-200" />
+      {/* Active Background Jobs Strip (ONLY visible when running/queued) */}
+      {activeJobs.length > 0 && (
+        <section className="rounded-xl border border-cyan-500/25 bg-cyan-500/[0.06] px-4 py-3">
+          <div className="mb-2 flex items-center gap-1.5 text-xs font-medium text-cyan-200">
+            <Activity className="h-3.5 w-3.5 animate-pulse" />
+            <span>正在后台处理 ({activeJobs.length})</span>
+          </div>
+          <div className="space-y-2">
+            {activeJobs.map((job) => (
+              <div key={job.job_id} className="space-y-1 text-[11px]">
+                <div className="flex items-center justify-between text-slate-200">
+                  <span>{JOB_TYPE_LABEL[job.job_type] ?? job.job_type}</span>
+                  <span className="font-mono text-cyan-300">{job.progress_pct}%</span>
                 </div>
-                <div className="space-y-1">
-                  <div className="text-sm font-medium text-zinc-100">{meta.label}</div>
-                  <div className="text-[11px] text-zinc-500">{meta.desc}</div>
+                <div className="h-1 w-full overflow-hidden rounded-full bg-[#1a2434]">
+                  <div
+                    className="h-full rounded-full bg-cyan-400 transition-all"
+                    style={{ width: `${Math.max(5, Math.min(100, job.progress_pct))}%` }}
+                  />
                 </div>
-              </button>
-            );
-          })}
-        </div>
-      </section>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
 
-      {/* Section 3: Recent Projects Row */}
-      <section className="space-y-3">
+      {/* Poster-Style Recent Projects Grid */}
+      <section className="space-y-3.5">
         <div className="flex items-center justify-between">
-          <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
-            最近作品
+          <h2 className="text-xs font-semibold tracking-wider text-slate-400">
+            最近作品{recentProjects.length > 0 ? ` · ${recentProjects.length} 个活跃` : ""}
           </h2>
           <Link
             href="/projects"
-            className="inline-flex items-center gap-1 text-xs font-medium text-sky-400 transition hover:text-sky-300"
+            className="inline-flex items-center gap-1 text-xs font-medium text-cyan-400 transition hover:text-cyan-300"
           >
-            <span>查看全部作品</span>
+            <span>查看全部</span>
             <ArrowRight className="h-3.5 w-3.5" />
           </Link>
         </div>
 
         {loading && recentProjects.length === 0 ? (
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
             {[0, 1, 2, 3].map((idx) => (
               <div
                 key={idx}
-                className="h-44 animate-pulse rounded-xl border border-[#222632] bg-[#13161d]"
+                className="h-52 animate-pulse rounded-xl border border-[#1e293b] bg-[#101724]"
               />
             ))}
           </div>
         ) : recentProjects.length === 0 ? (
-          <div className="flex flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-[#2a3040] bg-[#12151b] py-10 text-center">
-            <p className="text-xs text-zinc-400">还没有创作项目，从上方选择一种节目形态开始吧。</p>
-            <button
-              type="button"
-              onClick={() => handleOpenCreate("radio_drama")}
-              className="mt-1 inline-flex items-center gap-1.5 rounded-lg bg-sky-500/15 px-3 py-1.5 text-xs font-medium text-sky-300 ring-1 ring-sky-500/30 hover:bg-sky-500/25"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              <span>新建第一个作品</span>
-            </button>
+          <div className="rounded-xl border border-dashed border-[#243248] bg-[#0e1420] py-10 text-center text-xs text-slate-500">
+            暂无作品，在上方输入一句灵感或粘贴稿件即可开始。
           </div>
         ) : (
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
             {recentProjects.map((proj) => {
-              const stageMeta = STAGE_LABEL[proj.latest_stage ?? "draft"];
               const modeMeta = MODE_META[proj.mode];
-              const firstEpId = proj.episodes[0]?.episode_id ?? "";
+              const latestEp = proj.episodes[proj.episodes.length - 1] ?? proj.episodes[0];
+              const epId = latestEp?.episode_id ?? "";
+              const targetPath = latestEp?.has_timeline ? "/timeline" : "/script";
+              const prog = deriveProjectProgress(proj);
               return (
-                <div
+                <button
                   key={proj.project_id}
-                  className="flex flex-col justify-between gap-3 rounded-xl border border-[#232834] bg-[#13161d] p-3.5 transition hover:border-[#343b4d]"
+                  type="button"
+                  onClick={() => {
+                    setActiveSelection(proj.project_id, epId);
+                    router.push(
+                      epId
+                        ? `${targetPath}?projectId=${encodeURIComponent(proj.project_id)}&episodeId=${encodeURIComponent(epId)}`
+                        : "/projects",
+                    );
+                  }}
+                  className="group overflow-hidden rounded-xl border border-[#1e293b] bg-[#101724] text-left shadow-lg transition hover:-translate-y-0.5 hover:border-cyan-400/55 hover:shadow-[0_12px_30px_rgba(0,0,0,0.45)]"
                 >
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setActiveSelection(proj.project_id, firstEpId);
-                      router.push(
-                        firstEpId
-                          ? `/script?projectId=${encodeURIComponent(proj.project_id)}&episodeId=${encodeURIComponent(firstEpId)}`
-                          : "/projects",
-                      );
-                    }}
-                    className="flex items-start gap-3 text-left"
-                  >
-                    <ProjectCoverArt
-                      projectId={proj.project_id}
-                      title={proj.title}
-                      mode={proj.mode}
-                      coverUrl={proj.cover_url}
-                      coverPreset={proj.cover_preset}
-                      size="sm"
-                    />
-                    <div className="min-w-0 flex-1 space-y-1">
-                      <div className="truncate text-xs font-semibold text-zinc-100">
+                  <ProjectCoverArt
+                    projectId={proj.project_id}
+                    title={proj.title}
+                    mode={proj.mode}
+                    coverUrl={proj.cover_url}
+                    coverPreset={proj.cover_preset}
+                    size="banner"
+                  />
+                  <div className="space-y-2 p-3.5">
+                    <div>
+                      <div className="truncate text-sm font-semibold text-white group-hover:text-cyan-100">
                         {proj.title}
                       </div>
-                      <div className="flex flex-wrap items-center gap-1">
-                        <span className="rounded bg-[#1f2430] px-1.5 py-0.5 text-[10px] text-zinc-400">
-                          {modeMeta.label}
-                        </span>
-                        <span className={`rounded px-1.5 py-0.5 text-[10px] ${stageMeta.cls}`}>
-                          {stageMeta.label}
-                        </span>
-                      </div>
-                      <div className="text-[10px] text-zinc-500">
-                        {proj.episode_count ?? proj.episodes.length} 集 · {formatDateShort(proj.updated_at)}
+                      <div className="mt-0.5 truncate text-[11px] text-slate-400">
+                        {latestEp ? `EP${latestEp.episode_number} · ` : ""}
+                        {modeMeta.label}
+                        {proj.episode_count && proj.episode_count > 1 ? ` · ${proj.episode_count} 集` : ""}
                       </div>
                     </div>
-                  </button>
 
-                  <div className="flex items-center gap-1.5 border-t border-[#202430] pt-2.5">
-                    <Link
-                      href={
-                        firstEpId
-                          ? `/script?projectId=${encodeURIComponent(proj.project_id)}&episodeId=${encodeURIComponent(firstEpId)}`
-                          : "/projects"
-                      }
-                      onClick={() => setActiveSelection(proj.project_id, firstEpId)}
-                      className="flex-1 rounded-md border border-[#2a3040] bg-[#191c25] py-1 text-center text-[10px] font-medium text-zinc-300 transition hover:border-sky-500/40 hover:text-white"
-                    >
-                      剧本
-                    </Link>
-                    <Link
-                      href={
-                        firstEpId
-                          ? `/timeline?projectId=${encodeURIComponent(proj.project_id)}&episodeId=${encodeURIComponent(firstEpId)}`
-                          : "/projects"
-                      }
-                      onClick={() => setActiveSelection(proj.project_id, firstEpId)}
-                      className="flex-1 rounded-md border border-[#2a3040] bg-[#191c25] py-1 text-center text-[10px] font-medium text-zinc-300 transition hover:border-sky-500/40 hover:text-white"
-                    >
-                      时间轴
-                    </Link>
+                    <div className="space-y-1.5 pt-0.5">
+                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#1a2434]">
+                        <div
+                          className={`h-full rounded-full transition-all ${prog.barCls}`}
+                          style={{ width: `${prog.pct}%` }}
+                        />
+                      </div>
+                      <div className="flex items-center justify-between gap-2 text-[10px] text-slate-400">
+                        <span className="truncate">{prog.statusLabel}</span>
+                        <span className="shrink-0 font-mono text-slate-500">
+                          {formatDateShort(proj.updated_at).split(" ")[0]}
+                        </span>
+                      </div>
+                    </div>
                   </div>
-                </div>
+                </button>
               );
             })}
           </div>
         )}
       </section>
 
-      {/* Section 4: Bottom 2-Column Live Collaboration & Engine Panel */}
-      <section className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-        {/* Left: Pending Reviews & Live Edit Locks */}
-        <div className="rounded-xl border border-[#232834] bg-[#13161d] p-4">
+      {/* Conditional Pending Reviews & Edit Locks (hidden when empty) */}
+      {hasAlerts && (
+        <section className="rounded-xl border border-[#1e293b] bg-[#101724] p-4">
           <div className="mb-3 flex items-center justify-between">
-            <h3 className="flex items-center gap-1.5 text-xs font-semibold text-zinc-200">
-              <ClipboardCheck className="h-4 w-4 text-sky-400" />
-              <span>待我审核 / 协作锁状态</span>
+            <h3 className="flex items-center gap-1.5 text-xs font-semibold text-slate-200">
+              <ClipboardCheck className="h-4 w-4 text-cyan-400" />
+              <span>待我审核与协作中</span>
             </h3>
-            <span className="text-[10px] text-zinc-500">
+            <span className="text-[10px] text-slate-500">
               {reviewItems.length} 待审 · {lockedEntries.length} 编辑中
             </span>
           </div>
-
-          <div className="space-y-2">
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
             {lockedEntries.map(({ episodeId, lock, project, episodeTitle }) => (
               <Link
                 key={`lock-${episodeId}`}
@@ -584,20 +610,19 @@ export function StudioHomeWorkspace() {
                 <div className="flex min-w-0 items-center gap-2">
                   <Lock className="h-3.5 w-3.5 shrink-0 text-amber-300" />
                   <div className="min-w-0">
-                    <div className="truncate font-medium text-zinc-200">
+                    <div className="truncate font-medium text-slate-200">
                       {project.title} · {episodeTitle}
                     </div>
                     <div className="text-[10px] text-amber-300/90">
-                      {lock.display_name} 正在编辑本集
+                      {lock.display_name} 正在编辑
                     </div>
                   </div>
                 </div>
-                <ArrowRight className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
+                <ArrowRight className="h-3.5 w-3.5 shrink-0 text-slate-500" />
               </Link>
             ))}
 
-            {reviewItems.slice(0, 5).map(({ project, episode }) => {
-              const stageMeta = STAGE_LABEL[episode.review_stage];
+            {reviewItems.slice(0, 6).map(({ project, episode }) => {
               const isMine = authUser?.role === episode.review_stage;
               return (
                 <Link
@@ -606,118 +631,31 @@ export function StudioHomeWorkspace() {
                   onClick={() => setActiveSelection(project.project_id, episode.episode_id)}
                   className={`flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs transition ${
                     isMine
-                      ? "border-sky-500/35 bg-sky-500/[0.08] hover:border-sky-400/55"
-                      : "border-[#222733] bg-[#101218] hover:border-[#343b4d]"
+                      ? "border-cyan-500/35 bg-cyan-500/[0.08] hover:border-cyan-400/55"
+                      : "border-[#1e293b] bg-[#0b111c] hover:border-[#2e3d56]"
                   }`}
                 >
                   <div className="min-w-0">
-                    <div className="truncate font-medium text-zinc-200">
+                    <div className="truncate font-medium text-slate-200">
                       {project.title} · {episode.title}
                     </div>
-                    <div className="text-[10px] text-zinc-500">
+                    <div className="text-[10px] text-slate-500">
                       更新于 {formatDateShort(episode.updated_at)}
                     </div>
                   </div>
-                  <span className={`shrink-0 rounded px-2 py-0.5 text-[10px] ${stageMeta.cls}`}>
-                    {stageMeta.label}
+                  <span className="shrink-0 rounded bg-cyan-500/15 px-2 py-0.5 text-[10px] text-cyan-300">
+                    待审核
                   </span>
                 </Link>
               );
             })}
-
-            {reviewItems.length === 0 && lockedEntries.length === 0 && (
-              <div className="rounded-lg border border-dashed border-[#242936] py-6 text-center text-[11px] text-zinc-500">
-                当前没有待审核剧集或冲突编辑锁，一切就绪。
-              </div>
-            )}
           </div>
-        </div>
-
-        {/* Right: Background Jobs & AI Engines */}
-        <div className="rounded-xl border border-[#232834] bg-[#13161d] p-4">
-          <div className="mb-3 flex items-center justify-between">
-            <h3 className="flex items-center gap-1.5 text-xs font-semibold text-zinc-200">
-              <Activity className="h-4 w-4 text-emerald-400" />
-              <span>后台任务与 AI 引擎</span>
-            </h3>
-            {isAdmin && (
-              <Link href="/plugins" className="text-[10px] text-sky-400 hover:text-sky-300">
-                管理引擎 →
-              </Link>
-            )}
-          </div>
-
-          <div className="space-y-3">
-            {/* Enabled AI Engines */}
-            <div className="flex flex-wrap gap-1.5">
-              {enabledCorePlugins.length > 0 ? (
-                enabledCorePlugins.slice(0, 6).map((pl) => (
-                  <span
-                    key={pl.plugin_id}
-                    className="inline-flex items-center gap-1.5 rounded-full border border-[#272d3b] bg-[#101218] px-2.5 py-1 text-[10px] text-zinc-300"
-                  >
-                    <Cpu className="h-3 w-3 text-sky-400" />
-                    <span className="max-w-28 truncate">{pl.name}</span>
-                    <span className="text-zinc-500">{pl.capability.toUpperCase()}</span>
-                  </span>
-                ))
-              ) : (
-                <span className="text-[11px] text-zinc-500">正在加载引擎状态…</span>
-              )}
-            </div>
-
-            {/* Recent Async Jobs */}
-            <div className="space-y-1.5 border-t border-[#202430] pt-3">
-              {jobs.length > 0 ? (
-                jobs.map((job) => {
-                  const st = JOB_STATUS_META[job.status] ?? {
-                    label: job.status,
-                    cls: "bg-zinc-700/40 text-zinc-300",
-                  };
-                  return (
-                    <div
-                      key={job.job_id}
-                      className="space-y-1 rounded-lg border border-[#222733] bg-[#101218] px-3 py-2"
-                    >
-                      <div className="flex items-center justify-between gap-2 text-[11px]">
-                        <span className="truncate font-medium text-zinc-200">
-                          {JOB_TYPE_LABEL[job.job_type] ?? job.job_type}
-                        </span>
-                        <span className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] ${st.cls}`}>
-                          {st.label} · {job.progress_pct}%
-                        </span>
-                      </div>
-                      <div className="h-1 w-full overflow-hidden rounded-full bg-[#222733]">
-                        <div
-                          className={`h-full rounded-full transition-all ${
-                            job.status === "failed"
-                              ? "bg-rose-400"
-                              : job.status === "succeeded"
-                                ? "bg-emerald-400"
-                                : "bg-sky-400"
-                          }`}
-                          style={{ width: `${Math.max(4, Math.min(100, job.progress_pct))}%` }}
-                        />
-                      </div>
-                      {job.message && (
-                        <div className="truncate text-[10px] text-zinc-500">{job.message}</div>
-                      )}
-                    </div>
-                  );
-                })
-              ) : (
-                <div className="rounded-lg border border-dashed border-[#242936] py-5 text-center text-[11px] text-zinc-500">
-                  暂无近期后台渲染或批量配音任务
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
-      </section>
+        </section>
+      )}
 
       <ProjectCreateModal
         open={createOpen}
-        defaultMode={createDefaultMode}
+        defaultMode={selectedMode}
         onClose={() => setCreateOpen(false)}
         onSubmit={handleCreateSubmit}
       />

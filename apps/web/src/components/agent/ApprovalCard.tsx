@@ -1,15 +1,19 @@
 "use client";
 
 import type { AgentApproval } from "@voxstudio/contracts";
-import { AlertTriangle, CheckCircle2, Loader2, ShieldAlert, XCircle } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Loader2, ShieldAlert, Volume2, XCircle } from "lucide-react";
 import { useState } from "react";
+
+import { getToolHumanMeta } from "./toolLabels";
 
 export function ApprovalCard({
   approval,
   onDecide,
+  onAudition,
 }: {
   approval: AgentApproval;
   onDecide: (approvalId: string, decision: "approve" | "reject") => Promise<void>;
+  onAudition?: () => void;
 }) {
   const [busy, setBusy] = useState<"approve" | "reject" | null>(null);
   const cost = approval.estimated_cost ?? {};
@@ -33,31 +37,31 @@ export function ApprovalCard({
 
   return (
     <div
-      className={`rounded-xl border p-3 text-xs ${
+      className={`rounded-xl border p-3.5 text-xs ${
         isPending
-          ? "border-amber-500/45 bg-amber-500/[0.08]"
+          ? "border-emerald-400/45 bg-[#0c1a1d] shadow-[0_0_20px_rgba(16,185,129,0.12)]"
           : approval.status === "executed" || approval.status === "approved"
             ? "border-emerald-500/35 bg-emerald-500/[0.06]"
             : approval.status === "failed"
               ? "border-rose-500/40 bg-rose-500/[0.08]"
-              : "border-[#2a3040] bg-[#13161e]"
+              : "border-[#1e293b] bg-[#101724]"
       }`}
     >
       <div className="flex items-start justify-between gap-2">
-        <div className="flex items-center gap-1.5 font-semibold text-zinc-100">
+        <div className="flex items-center gap-1.5 font-semibold text-white">
           {isPending ? (
-            <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-amber-300" />
+            <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-emerald-300" />
           ) : approval.status === "executed" || approval.status === "approved" ? (
             <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
           ) : approval.status === "failed" ? (
             <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-rose-400" />
           ) : (
-            <XCircle className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
+            <XCircle className="h-3.5 w-3.5 shrink-0 text-slate-400" />
           )}
           <span>{approval.title}</span>
         </div>
-        <span className="shrink-0 rounded bg-black/30 px-1.5 py-0.5 font-mono text-[9px] text-zinc-300">
-          {approval.tool_name}
+        <span className="shrink-0 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[9px] text-emerald-200">
+          {getToolHumanMeta(approval.tool_name).category}
         </span>
       </div>
 
@@ -93,25 +97,37 @@ export function ApprovalCard({
       </div>
 
       {isPending ? (
-        <div className="mt-2.5 flex items-center gap-2">
+        <div className="mt-3 space-y-1.5">
           <button
             type="button"
             disabled={busy !== null}
             onClick={() => void handle("approve")}
-            className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg bg-amber-400 py-1.5 text-[11px] font-semibold text-slate-950 transition hover:bg-amber-300 disabled:opacity-60"
+            className="inline-flex w-full items-center justify-center gap-1 rounded-lg bg-emerald-400 py-1.5 text-[11px] font-semibold text-slate-950 transition hover:bg-emerald-300 disabled:opacity-60"
           >
             {busy === "approve" && <Loader2 className="h-3 w-3 animate-spin" />}
             <span>确认执行</span>
           </button>
-          <button
-            type="button"
-            disabled={busy !== null}
-            onClick={() => void handle("reject")}
-            className="inline-flex items-center justify-center gap-1 rounded-lg border border-[#323848] bg-[#181c26] px-3 py-1.5 text-[11px] text-zinc-300 transition hover:border-zinc-500 hover:text-white disabled:opacity-60"
-          >
-            {busy === "reject" && <Loader2 className="h-3 w-3 animate-spin" />}
-            <span>取消</span>
-          </button>
+          <div className="flex items-center gap-1.5">
+            {onAudition && (
+              <button
+                type="button"
+                onClick={onAudition}
+                className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg border border-emerald-400/35 bg-[#102226] py-1 text-[11px] text-emerald-200 transition hover:border-emerald-300/60"
+              >
+                <Volume2 className="h-3 w-3" />
+                <span>试听预览</span>
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={busy !== null}
+              onClick={() => void handle("reject")}
+              className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg border border-[#243248] bg-[#101724] py-1 text-[11px] text-slate-300 transition hover:border-slate-500 hover:text-white disabled:opacity-60"
+            >
+              {busy === "reject" && <Loader2 className="h-3 w-3 animate-spin" />}
+              <span>取消</span>
+            </button>
+          </div>
         </div>
       ) : (
         <div className="mt-2 text-[10px] text-zinc-400">

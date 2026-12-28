@@ -159,7 +159,7 @@ describe("canvasProjection", () => {
     expect(overview.displayNodes).toHaveLength(2);
     expect(overview.displayNodes.every((n) => n.type === "scene_director_card")).toBe(true);
     expect(overview.displayEdges).toHaveLength(1);
-    expect(overview.displayEdges[0]!.type).toBe("smoothstep");
+    expect(overview.displayEdges[0]!.type).toBe("default");
     // Scene 1 does not contain 林夏 so it should be dimmed
     expect(overview.displayNodes[0]!.data["dimmed"]).toBe(true);
     expect(overview.displayNodes[1]!.data["dimmed"]).toBe(false);

@@ -8,6 +8,9 @@ import type {
 } from "@voxstudio/contracts";
 import {
   Bot,
+  Check,
+  ChevronDown,
+  ChevronRight,
   GitBranch,
   Loader2,
   Plug,
@@ -16,7 +19,6 @@ import {
   Sparkles,
   Square,
   Undo2,
-  Wrench,
   X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -25,6 +27,7 @@ import { api, type AsyncJobDTO } from "@/lib/api";
 
 import { ApprovalCard } from "./ApprovalCard";
 import { PlanCard, type PlanCardData } from "./PlanCard";
+import { getToolHumanMeta } from "./toolLabels";
 
 export interface SelectedNodeChip {
   id: string;
@@ -32,12 +35,18 @@ export interface SelectedNodeChip {
   locked?: boolean;
 }
 
+interface SuggestedAction {
+  label: string;
+  prompt: string;
+  mode?: AgentSessionMode;
+}
+
 const QUICK_PROMPTS = [
-  "检查本集缺音和锁定节点状态",
-  "按悬疑防串音规范给选中卡片出方案",
+  "一键铺开全剧画布",
+  "补齐本集缺失配音",
+  "查一首悬疑配乐挂到第 1 场",
   "语气压低一点，加远处警笛声",
-  "挂电话外放失真 FX 并出两版盲听",
-  "增量同步画布至时间轴",
+  "同步进多轨时间轴",
 ] as const;
 
 export function AgentDrawer({
@@ -50,6 +59,7 @@ export function AgentDrawer({
   onCanvasPatched,
   onEpisodeRestored,
   onActiveJobsChange,
+  onAuditionSelection,
 }: {
   open: boolean;
   onClose: () => void;
@@ -60,6 +70,7 @@ export function AgentDrawer({
   onCanvasPatched: (changedNodeIds: string[], skippedLocked: string[]) => void;
   onEpisodeRestored: () => Promise<void> | void;
   onActiveJobsChange?: (jobs: AsyncJobDTO[]) => void;
+  onAuditionSelection?: () => void;
 }) {
   const [sessions, setSessions] = useState<AgentSession[]>([]);
   const [activeSession, setActiveSession] = useState<AgentSession | null>(null);
@@ -76,6 +87,7 @@ export function AgentDrawer({
   const [error, setError] = useState<string | null>(null);
   const [mcpInfoOpen, setMcpInfoOpen] = useState(false);
   const [forkParentId, setForkParentId] = useState<string | null>(null);
+  const [expandedDetails, setExpandedDetails] = useState<Set<string>>(() => new Set());
 
   const feedEndRef = useRef<HTMLDivElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
@@ -174,6 +186,15 @@ export function AgentDrawer({
     return counts;
   }, [allMessages]);
 
+  const toggleDetails = (messageId: string) => {
+    setExpandedDetails((prev) => {
+      const next = new Set(prev);
+      if (next.has(messageId)) next.delete(messageId);
+      else next.add(messageId);
+      return next;
+    });
+  };
+
   const handleNewSession = async () => {
     if (!episodeId) return;
     setError(null);
@@ -209,7 +230,7 @@ export function AgentDrawer({
     setInput("");
     setError(null);
     setRunning(true);
-    setStreamingNote("正在思考并检索上下文…");
+    setStreamingNote("正在思考…");
 
     const ctrl = new AbortController();
     abortRef.current = ctrl;
@@ -230,11 +251,9 @@ export function AgentDrawer({
             const um = data.user_message as unknown as AgentMessage;
             setBranchMessages((prev) => [...prev, um]);
           } else if (evt === "thinking") {
-            setStreamingNote(
-              `正在规划（${String(data.model_plugin_id || "director")} · ${effMode === "plan" ? "仅方案" : "执行"}）…`,
-            );
+            setStreamingNote(effMode === "plan" ? "正在思考并整理方案…" : "正在思考并规划步骤…");
           } else if (evt === "tool_start") {
-            setStreamingNote(`正在执行工具 ${String(data.name || "")}…`);
+            setStreamingNote(getToolHumanMeta(String(data.name || "")).running);
           } else if (evt === "canvas_patch") {
             const changed = Array.isArray(data.changed_node_ids)
               ? (data.changed_node_ids as string[])
@@ -285,7 +304,7 @@ export function AgentDrawer({
     if (!msg) return;
     setSteerInput("");
     await api.steerAgentRun(activeSession.session_id, { action: "steer", message: msg }).catch(() => undefined);
-    setStreamingNote(`已插话纠偏：「${msg.slice(0, 20)}」`);
+    setStreamingNote(`已补充指令：「${msg.slice(0, 20)}」`);
   };
 
   const handleApprove = async (approvalId: string, decision: "approve" | "reject") => {
@@ -339,7 +358,7 @@ export function AgentDrawer({
   const visibleJobs = jobs.filter((j) => j.status === "queued" || j.status === "running").slice(0, 3);
 
   return (
-    <aside className="flex h-full w-[360px] shrink-0 flex-col border-l border-[#252a36] bg-[#12151c] text-zinc-100">
+    <aside className="flex h-full w-[360px] shrink-0 flex-col border-l border-[#1e293b] bg-[#0d131f] text-slate-100">
       {/* Header */}
       <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-[#252a36] px-3">
         <div className="flex min-w-0 items-center gap-2">
@@ -347,9 +366,6 @@ export function AgentDrawer({
             <Bot className="h-3.5 w-3.5" />
           </span>
           <span className="truncate text-xs font-semibold text-white">AI 副导演</span>
-          <span className="rounded bg-violet-500/15 px-1.5 py-0.5 text-[9px] text-violet-300">
-            v3.0
-          </span>
         </div>
         <div className="flex items-center gap-1">
           <button
@@ -358,7 +374,7 @@ export function AgentDrawer({
             className={`rounded p-1 transition ${
               mcpInfoOpen ? "bg-sky-500/20 text-sky-300" : "text-zinc-400 hover:bg-[#1d222d] hover:text-zinc-100"
             }`}
-            title="MCP 外部接入地址"
+            title="外部工具接入地址"
           >
             <Plug className="h-3.5 w-3.5" />
           </button>
@@ -384,11 +400,11 @@ export function AgentDrawer({
       {/* MCP Popover */}
       {mcpInfoOpen && (
         <div className="border-b border-[#252a36] bg-[#0e1117] px-3 py-2 text-[10px] text-zinc-300">
-          <div className="font-semibold text-sky-300">标准 MCP 外部插座（10 大导演工具）</div>
+          <div className="font-semibold text-sky-300">外部 MCP 接入地址</div>
           <code className="mt-1 block rounded bg-[#181d27] px-2 py-1 text-[10px] text-zinc-200">
             POST /api/v1/agent/mcp
           </code>
-          <p className="mt-1 text-zinc-500">支持 OpenCode / DeepSeek Harness 携带 Bearer JWT 远程调用。</p>
+          <p className="mt-1 text-zinc-500">支持外部助理携带登录令牌调用，涉及付费或覆盖操作会自动生成确认卡。</p>
         </div>
       )}
 
@@ -421,7 +437,7 @@ export function AgentDrawer({
                 : "text-zinc-400 hover:text-zinc-200"
             }`}
           >
-            仅讨论方案 (Plan)
+            仅出方案
           </button>
           <button
             type="button"
@@ -432,7 +448,7 @@ export function AgentDrawer({
                 : "text-zinc-400 hover:text-zinc-200"
             }`}
           >
-            允许直接修改
+            直接帮我改
           </button>
         </div>
 
@@ -445,7 +461,7 @@ export function AgentDrawer({
               {lockedSelCount > 0 ? `（含 ${lockedSelCount} 张锁定保护）` : ""}
             </span>
           ) : (
-            <span className="text-zinc-500">提示：框选画布卡片可精准带入上下文</span>
+            <span className="text-zinc-500">点选或框选卡片，可针对性调整语气、音效与混响</span>
           )}
           {forkParentId && (
             <button
@@ -459,7 +475,7 @@ export function AgentDrawer({
         </div>
       </div>
 
-      {/* Live Background Celery Jobs (Non-Blocking!) */}
+      {/* Live Background Celery Jobs */}
       {visibleJobs.length > 0 && (
         <div className="space-y-1.5 border-b border-[#222734] bg-[#0e1218] px-3 py-2">
           {visibleJobs.map((j) => (
@@ -489,12 +505,17 @@ export function AgentDrawer({
           const toolRes = (msg.tool_result ?? {}) as {
             plan_card?: PlanCardData | null;
             approval_ids?: string[];
+            suggested_actions?: SuggestedAction[];
           };
           const planCard = toolRes.plan_card ?? null;
           const linkedApprovals = (toolRes.approval_ids ?? [])
             .map((id) => approvalById.get(id))
             .filter((x): x is AgentApproval => Boolean(x));
+          const suggestedActions = Array.isArray(toolRes.suggested_actions)
+            ? toolRes.suggested_actions.filter((a) => a && a.label && a.prompt)
+            : [];
           const childCount = branchChildCounts.get(msg.message_id) ?? 0;
+          const detailsOpen = expandedDetails.has(msg.message_id);
 
           return (
             <div key={msg.message_id} className={`flex flex-col ${isUser ? "items-end" : "items-start"}`}>
@@ -512,18 +533,44 @@ export function AgentDrawer({
                 )}
                 <div className="whitespace-pre-wrap break-words">{msg.content}</div>
 
-                {/* Tool call chips */}
-                {msg.tool_calls.length > 0 && (
-                  <div className="mt-2 flex flex-wrap gap-1">
-                    {msg.tool_calls.map((tc, idx) => (
-                      <span
-                        key={idx}
-                        className="inline-flex items-center gap-1 rounded bg-[#0f131b] px-1.5 py-0.5 font-mono text-[9px] text-zinc-400"
-                      >
-                        <Wrench className="h-2.5 w-2.5 text-teal-400" />
-                        {String(tc.name || "tool")}
-                      </span>
-                    ))}
+                {/* Collapsed-by-default human-friendly execution details */}
+                {!isUser && msg.tool_calls.length > 0 && (
+                  <div className="mt-2">
+                    <button
+                      type="button"
+                      onClick={() => toggleDetails(msg.message_id)}
+                      className="inline-flex items-center gap-1 rounded bg-[#10141c] px-1.5 py-0.5 text-[10px] text-zinc-400 transition hover:text-zinc-200"
+                    >
+                      {detailsOpen ? (
+                        <ChevronDown className="h-3 w-3" />
+                      ) : (
+                        <ChevronRight className="h-3 w-3" />
+                      )}
+                      <span>查看执行细节 ({msg.tool_calls.length} 步)</span>
+                    </button>
+                    {detailsOpen && (
+                      <ul className="mt-1.5 space-y-1 rounded-lg border border-[#222836] bg-[#10141c] px-2.5 py-1.5 text-[10px] text-zinc-300">
+                        {msg.tool_calls.map((tc, idx) => {
+                          const meta = getToolHumanMeta(String(tc.name || ""));
+                          const ok = tc.ok !== false;
+                          return (
+                            <li key={idx} className="flex items-start gap-1.5">
+                              {ok ? (
+                                <Check className="mt-0.5 h-3 w-3 shrink-0 text-emerald-400" />
+                              ) : (
+                                <X className="mt-0.5 h-3 w-3 shrink-0 text-rose-400" />
+                              )}
+                              <div className="min-w-0">
+                                <span className="font-medium text-zinc-200">{meta.label}</span>
+                                {Boolean(tc.summary) && (
+                                  <span className="ml-1 text-zinc-400">· {String(tc.summary)}</span>
+                                )}
+                              </div>
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    )}
                   </div>
                 )}
 
@@ -533,6 +580,7 @@ export function AgentDrawer({
                     <PlanCard
                       plan={planCard}
                       disabled={running}
+                      onAudition={onAuditionSelection}
                       onExecutePlan={() => {
                         const prevUser = [...branchMessages]
                           .reverse()
@@ -551,12 +599,30 @@ export function AgentDrawer({
                         key={ap.approval_id}
                         approval={ap}
                         onDecide={handleApprove}
+                        onAudition={onAuditionSelection}
                       />
                     ))}
                   </div>
                 )}
 
-                {/* Action strip: Undo AI patch / Fork retry */}
+                {/* Clickable Proactive Next-Step Guidance Chips */}
+                {!isUser && suggestedActions.length > 0 && (
+                  <div className="mt-2.5 flex flex-wrap gap-1.5">
+                    {suggestedActions.map((act, idx) => (
+                      <button
+                        key={idx}
+                        type="button"
+                        disabled={running}
+                        onClick={() => void sendMessage(act.prompt, act.mode)}
+                        className="rounded-lg border border-sky-500/35 bg-sky-500/10 px-2.5 py-1 text-[10px] font-medium text-sky-200 transition hover:border-sky-400/65 hover:bg-sky-500/20 disabled:opacity-45"
+                      >
+                        {act.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                {/* Action strip */}
                 <div className="mt-1.5 flex items-center gap-2 text-[9px] text-zinc-500">
                   {msg.undo_snapshot_id && (
                     <button
@@ -629,7 +695,7 @@ export function AgentDrawer({
           <div className="flex items-center gap-1.5">
             <input
               className="h-8 min-w-0 flex-1 rounded-lg border border-sky-500/40 bg-[#151923] px-2.5 text-xs text-zinc-100 outline-none"
-              placeholder="运行中可插话纠偏…"
+              placeholder="运行中可补充新要求…"
               value={steerInput}
               onChange={(e) => setSteerInput(e.target.value)}
               onKeyDown={(e) => {
@@ -644,7 +710,7 @@ export function AgentDrawer({
               onClick={() => void handleSteer("steer")}
               className="h-8 rounded-lg bg-sky-500/20 px-2.5 text-[11px] font-medium text-sky-200 ring-1 ring-sky-500/35 hover:bg-sky-500/30"
             >
-              插话
+              补充
             </button>
             <button
               type="button"
@@ -662,8 +728,8 @@ export function AgentDrawer({
               className="min-w-0 flex-1 resize-none rounded-lg border border-[#2a3040] bg-[#151923] px-2.5 py-1.5 text-xs text-zinc-100 outline-none transition focus:border-sky-400"
               placeholder={
                 mode === "plan"
-                  ? "输入需求，先生成可执行方案（不改画布）…"
-                  : "直接指挥 AI 副导演局部改卡、加音效或出盲听…"
+                  ? "告诉我你想怎么调整，我先帮你理一套方案…"
+                  : "直接说说你想改什么，比如语气、配乐或音效…"
               }
               value={input}
               onChange={(e) => setInput(e.target.value)}

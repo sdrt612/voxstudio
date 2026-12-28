@@ -34,31 +34,28 @@ import {
   ArrowRight,
   Bot,
   ChevronDown,
-  Eye,
-  EyeOff,
   GitCompare,
   Layers,
   LayoutGrid,
-  Loader2,
   MessageSquare,
   Music,
   PackagePlus,
   Play,
   Plus,
   Redo2,
+  SlidersHorizontal,
   Sparkles,
   Square,
   StickyNote,
   Table2,
   Undo2,
   Users,
-  Workflow,
   X,
 } from "lucide-react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import { AgentDrawer, type SelectedNodeChip } from "@/components/agent/AgentDrawer";
+import { AgentDrawer } from "@/components/agent/AgentDrawer";
 import { EpisodeWorkflowBar } from "@/components/layout/EpisodeWorkflowBar";
 import { api, type AsyncJobDTO, type CanvasDiffSummary } from "@/lib/api";
 import { SCENE_PRESET_SPECS, webAudioEngine, type ScenePresetName } from "@/lib/audio-engine/WebAudioEngine";
@@ -93,6 +90,7 @@ import {
 } from "./canvasProjection";
 import { NodeInspectorPanel } from "./NodeInspectorPanel";
 import { StoryboardTableView } from "./StoryboardTableView";
+import { useCanvasAgentBridge } from "./useCanvasAgentBridge";
 
 interface CanvasSnapshot {
   nodes: Node[];
@@ -225,7 +223,6 @@ function InfiniteCanvasInner() {
   const [canvasHydratedVer, setCanvasHydratedVer] = useState(0);
   const episodeLock = useEpisodeLock(episodeId);
   const [materializeJob, setMaterializeJob] = useState<AsyncJobDTO | null>(null);
-  const [highlightedNodeId, setHighlightedNodeId] = useState<string | null>(null);
   const [auditioning, setAuditioning] = useState(false);
   const [aiGenMode, setAiGenMode] = useState<"per_line" | "seed_audio_omni" | "hybrid">("per_line");
   const [applyPackaging, setApplyPackaging] = useState(true);
@@ -243,12 +240,14 @@ function InfiniteCanvasInner() {
   const [highlightFxId, setHighlightFxId] = useState<string | null>(null);
   const [showStickyNodes, setShowStickyNodes] = useState(false);
   const [l2ManualPositions, setL2ManualPositions] = useState<Record<string, { x: number; y: number }>>({});
+  const [zoomPct, setZoomPct] = useState(100);
   const pendingFocusNodeRef = useRef<string | null>(null);
   const skipNextAutoViewportRef = useRef(false);
 
   // Menus & popovers
   const [addMenuOpen, setAddMenuOpen] = useState(false);
   const [recipesOpen, setRecipesOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [customRecipes, setCustomRecipes] = useState<SoundRecipe[]>([]);
   const [newRecipeName, setNewRecipeName] = useState("");
 
@@ -271,43 +270,55 @@ function InfiniteCanvasInner() {
   // Incremental diff sync modal
   const [diffModal, setDiffModal] = useState<CanvasDiffSummary | null>(null);
 
-  // v3.0 AI Co-Director Agent Drawer
-  const agentSessionIdParam = searchParams.get("agentSessionId");
-  const [agentOpen, setAgentOpen] = useState<boolean>(() => Boolean(agentSessionIdParam));
-  const [aiHighlightIds, setAiHighlightIds] = useState<Set<string>>(() => new Set());
-  useEffect(() => {
-    if (agentSessionIdParam) setAgentOpen(true);
-  }, [agentSessionIdParam]);
-
-  const reloadCanvasInPlace = useCallback(
-    async (changedIds?: string[]) => {
-      if (!episodeId) return;
-      try {
-        const g = await api.getCanvas(episodeId);
-        const flow = graphToFlow(g);
-        setNodes(flow.nodes);
-        setEdges(flow.edges);
-        setNodeMeta(flow.nodeMeta);
-        if (changedIds && changedIds.length > 0) {
-          setAiHighlightIds(new Set(changedIds));
-          setHighlightedNodeId(changedIds[0] ?? null);
-          window.setTimeout(() => {
-            setAiHighlightIds(new Set());
-            setHighlightedNodeId(null);
-          }, 4500);
-        }
-      } catch (err) {
-        setError(err instanceof Error ? err.message : "刷新画布失败");
-      }
-    },
-    [episodeId],
-  );
-  const [rippleOnTakeChange, setRippleOnTakeChange] = useState(false);
-
   const flash = useCallback((msg: string) => {
     setNotice(msg);
     window.setTimeout(() => setNotice(null), 3800);
   }, []);
+
+  // v3.0 AI Co-Director bridge hook (drawer state, URL sync, highlights & live patch reload)
+  const agentSessionIdParam = searchParams.get("agentSessionId");
+  const hasSceneGroups = useMemo(
+    () => nodes.some((n) => n.type === "scene_group_node"),
+    [nodes],
+  );
+  const handleGraphLoadedFromAgent = useCallback(
+    (flow: { nodes: Node[]; edges: Edge[]; nodeMeta: Record<string, NodeMeta> }) => {
+      setNodes(flow.nodes);
+      setEdges(flow.edges);
+      setNodeMeta(flow.nodeMeta);
+    },
+    [],
+  );
+  const handleNodeStatusesMerged = useCallback((statuses: Record<string, string>) => {
+    setNodeStatuses((prev) => ({ ...prev, ...statuses }));
+  }, []);
+  const {
+    agentOpen,
+    setAgentOpen,
+    aiHighlightIds,
+    highlightedNodeId,
+    setHighlightedNodeId,
+    reloadCanvasInPlace,
+    selectedAgentNodes,
+    handleCanvasPatched,
+    handleActiveJobsChange,
+  } = useCanvasAgentBridge({
+    episodeId,
+    nodes,
+    nodeMeta,
+    isOverviewMode: activeSceneGroupId === null && hasSceneGroups,
+    selectedSceneCardId,
+    selectedIds,
+    inspectorNodeId,
+    initialSessionId: agentSessionIdParam,
+    graphToFlow,
+    onGraphLoaded: handleGraphLoadedFromAgent,
+    onNodeStatusesMerged: handleNodeStatusesMerged,
+    onFlash: flash,
+    onError: setError,
+  });
+
+  const [rippleOnTakeChange, setRippleOnTakeChange] = useState(false);
 
   const pushHistory = useCallback(() => {
     setPast((prev) => [...prev, { nodes, edges, nodeMeta }].slice(-MAX_CANVAS_HISTORY));
@@ -433,8 +444,8 @@ function InfiniteCanvasInner() {
   // Pure View-Projection derivations
   const charRegistry = useMemo(() => buildCharacterRegistry(nodes, edges, scriptIr), [nodes, edges, scriptIr]);
   const { scenes: sceneSummaries, ungroupedCount } = useMemo(
-    () => buildSceneSummaries(nodes, edges, nodeStatuses, charRegistry, scriptIr, annotations),
-    [nodes, edges, nodeStatuses, charRegistry, scriptIr, annotations],
+    () => buildSceneSummaries(nodes, edges, nodeStatuses, charRegistry, scriptIr, annotations, nodeMeta),
+    [nodes, edges, nodeStatuses, charRegistry, scriptIr, annotations, nodeMeta],
   );
 
   const isOverviewMode = activeSceneGroupId === null && sceneSummaries.length > 0;
@@ -1134,37 +1145,6 @@ function InfiniteCanvasInner() {
     onSave: handleAutoSaveCanvas,
   });
 
-  const handleAiGenerate = async () => {
-    if (!episodeId) return;
-    setBusy(true);
-    setError(null);
-    pushHistory();
-    try {
-      await canvasAutoSave.flushNow();
-      const res = await api.aiGenerateCanvas(episodeId, {
-        preserve_locked: true,
-        auto_bind_assets: true,
-        generation_mode: aiGenMode,
-      });
-      const flow = graphToFlow(res.canvas);
-      setNodes(flow.nodes);
-      setEdges(flow.edges);
-      setNodeMeta(flow.nodeMeta);
-      setCanvasHydratedVer((v) => v + 1);
-      setNodeStatuses({});
-      setL2ManualPositions({});
-      setActiveSceneGroupId(null);
-      setInspectorNodeId(null);
-      flash(
-        `AI 声音导演已生成 ${res.stats.scenes} 场 · ${res.stats.takes} 句对白 · ${res.stats.fx_nodes} 处空间 FX · ${res.stats.sfx_nodes} 处锚定 SFX${res.stats.preserved_locked > 0 ? `（已保留 ${res.stats.preserved_locked} 个锁定节点）` : ""}`,
-      );
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "AI 声音导演生成失败");
-    } finally {
-      setBusy(false);
-    }
-  };
-
   const handleMaterialize = async () => {
     if (!episodeId) return;
     setBusy(true);
@@ -1415,538 +1395,531 @@ function InfiniteCanvasInner() {
       detailFlow.atmosphere.roomTone.length > 0 ||
       detailFlow.atmosphere.sceneFx.length > 0);
 
-  return (
-    <div className="flex h-dvh flex-col overflow-hidden bg-[#0e0f12] text-zinc-100">
-      <EpisodeWorkflowBar
-        activeStep="canvas"
-        projects={projects}
-        projectId={projectId}
-        episodeId={episodeId}
-        onSelectProject={(nextProjId, nextEpId) => {
-          setProjectId(nextProjId);
-          setEpisodeId(nextEpId);
-          useVoxStore.getState().setActiveSelection(nextProjId, nextEpId || null);
-        }}
-        onSelectEpisode={(nextEpId) => {
-          setEpisodeId(nextEpId);
-          useVoxStore.getState().setActiveSelection(projectId || null, nextEpId || null);
-        }}
-        saveStatus={canvasAutoSave.status}
-        saveError={canvasAutoSave.errorMessage}
-        onRetrySave={() => void canvasAutoSave.flushNow()}
-        onBeforeNavigate={() => canvasAutoSave.flushNow()}
-        lockedByName={episodeLock.lockedByName}
-        onTakeoverLock={() => episodeLock.takeoverLock()}
-        rightSlot={
-          <div className="flex items-center gap-1.5">
-            <div className="hidden items-center gap-1.5 rounded-md border border-[#252934] bg-[#0e0f12] px-2 py-1 lg:flex">
-              <div className="h-1.5 w-12 overflow-hidden rounded-full bg-[#252934]">
-                <div
-                  className={`h-full transition-all ${summary.allGreen ? "bg-emerald-400" : "bg-sky-400"}`}
-                  style={{ width: `${summary.pct}%` }}
-                />
+    return (
+      <div className="flex h-dvh flex-col overflow-hidden bg-[#0e0f12] text-zinc-100">
+        <EpisodeWorkflowBar
+          activeStep="canvas"
+          projects={projects}
+          projectId={projectId}
+          episodeId={episodeId}
+          onSelectProject={(nextProjId, nextEpId) => {
+            setProjectId(nextProjId);
+            setEpisodeId(nextEpId);
+            useVoxStore.getState().setActiveSelection(nextProjId, nextEpId || null);
+          }}
+          onSelectEpisode={(nextEpId) => {
+            setEpisodeId(nextEpId);
+            useVoxStore.getState().setActiveSelection(projectId || null, nextEpId || null);
+          }}
+          saveStatus={canvasAutoSave.status}
+          saveError={canvasAutoSave.errorMessage}
+          onRetrySave={() => void canvasAutoSave.flushNow()}
+          onBeforeNavigate={() => canvasAutoSave.flushNow()}
+          lockedByName={episodeLock.lockedByName}
+          onTakeoverLock={() => episodeLock.takeoverLock()}
+          rightSlot={
+            <div className="flex items-center gap-1.5">
+              <div className="hidden items-center gap-1.5 rounded-md border border-[#252934] bg-[#0e0f12] px-2 py-1 lg:flex">
+                <div className="h-1.5 w-10 overflow-hidden rounded-full bg-[#252934]">
+                  <div
+                    className={`h-full transition-all ${summary.allGreen ? "bg-emerald-400" : "bg-sky-400"}`}
+                    style={{ width: `${summary.pct}%` }}
+                  />
+                </div>
+                <span className="font-mono text-[10px] text-emerald-300">
+                  {summary.readyMat}/{summary.totalMat}
+                </span>
               </div>
-              <span className="font-mono text-[10px] text-emerald-300">
-                {summary.readyMat}/{summary.totalMat}
-              </span>
+              <button
+                type="button"
+                disabled={busy || !episodeId}
+                onClick={() => void handleOpenDiffModal()}
+                className={`inline-flex h-7 items-center gap-1.5 rounded-md px-3 text-[11px] font-semibold transition disabled:opacity-50 ${
+                  summary.allGreen
+                    ? "bg-emerald-500 text-slate-950 shadow-[0_0_12px_rgba(16,185,129,0.45)] hover:bg-emerald-400"
+                    : "bg-sky-500 text-slate-950 hover:bg-sky-400"
+                }`}
+              >
+                <GitCompare className="h-3.5 w-3.5" />
+                <span>进入多轨精剪</span>
+                <ArrowRight className="h-3.5 w-3.5" />
+              </button>
             </div>
-            <button
-              type="button"
-              disabled={busy || !episodeId}
-              onClick={() => void handleOpenDiffModal()}
-              className={`inline-flex h-7 items-center gap-1.5 rounded-md px-3 text-[11px] font-semibold transition disabled:opacity-50 ${
-                summary.allGreen
-                  ? "bg-emerald-500 text-slate-950 shadow-[0_0_12px_rgba(16,185,129,0.45)] hover:bg-emerald-400"
-                  : "bg-sky-500 text-slate-950 hover:bg-sky-400"
-              }`}
-            >
-              <GitCompare className="h-3.5 w-3.5" />
-              <span>进入剪辑台</span>
-              <ArrowRight className="h-3.5 w-3.5" />
-            </button>
-          </div>
-        }
-      />
+          }
+        />
 
-      {/* 1) Compact Canvas Actions Toolbar */}
-      <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-[#252934] bg-[#111317] px-3">
-        {/* Left: Canvas/Table Toggle */}
-        <div className="flex min-w-0 items-center gap-2">
-          <div className="flex items-center rounded-md border border-[#2a2f3b] bg-[#0e0f12] p-0.5 text-[11px]">
-            <button
-              type="button"
-              onClick={() => setViewMode("canvas")}
-              className={`inline-flex h-6 items-center gap-1 rounded px-2.5 font-medium transition ${
-                viewMode === "canvas"
-                  ? "bg-[#242936] text-white shadow"
-                  : "text-zinc-400 hover:text-zinc-200"
-              }`}
-            >
-              <Workflow className="h-3.5 w-3.5 text-sky-400" />
-              画布视图
-            </button>
-            <button
-              type="button"
-              onClick={() => setViewMode("table")}
-              className={`inline-flex h-6 items-center gap-1 rounded px-2.5 font-medium transition ${
-                viewMode === "table"
-                  ? "bg-[#242936] text-white shadow"
-                  : "text-zinc-400 hover:text-zinc-200"
-              }`}
-            >
-              <Table2 className="h-3.5 w-3.5 text-emerald-400" />
-              分镜表视图
-            </button>
-          </div>
-        </div>
-
-        {/* Center: AI Director / Generate All Audio / Transport / Undo-Redo / Blind */}
-        <div className="flex items-center gap-1.5">
-          <select
-            className="h-7 rounded-md border border-violet-500/35 bg-[#181b21] px-1.5 text-[10px] text-violet-200 outline-none focus:border-violet-400"
-            value={aiGenMode}
-            onChange={(e) => setAiGenMode(e.target.value as "per_line" | "seed_audio_omni" | "hybrid")}
-            title="切换编排方式：逐句精细配音 / 多角色整场连演 / 混合"
-          >
-            <option value="per_line">逐句精细配音</option>
-            <option value="seed_audio_omni">多角色整场连演</option>
-            <option value="hybrid">混合 (按场次)</option>
-          </select>
-          {Boolean(
-            currentProject?.broadcast_packaging?.intro_jingle_asset_id ||
-              currentProject?.broadcast_packaging?.bed_music_asset_id ||
-              currentProject?.broadcast_packaging?.stinger_asset_id ||
-              currentProject?.broadcast_packaging?.outro_jingle_asset_id,
-          ) && (
-            <label
-              className="hidden items-center gap-1 rounded-md border border-amber-500/30 bg-amber-500/10 px-1.5 py-1 text-[10px] text-amber-200 xl:inline-flex"
-              title="进入剪辑台时自动铺设默认片头/片尾、转场片花与垫乐"
-            >
-              <input
-                type="checkbox"
-                checked={applyPackaging}
-                onChange={(e) => setApplyPackaging(e.target.checked)}
-              />
-              包装
-            </label>
-          )}
-          <button
-            type="button"
-            disabled={busy || !episodeId}
-            onClick={() => void handleAiGenerate()}
-            className="inline-flex h-7 items-center gap-1 rounded-md border border-violet-500/45 bg-violet-500/10 px-2.5 text-[11px] font-medium text-violet-200 transition hover:bg-violet-500/20 disabled:opacity-50"
-            title="自动编排场景氛围、配乐与音效"
-          >
-            {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Bot className="h-3.5 w-3.5" />}
-            AI 自动导演
-          </button>
-          <button
-            type="button"
-            onClick={() => setAgentOpen((v) => !v)}
-            className={`inline-flex h-7 items-center gap-1 rounded-md border px-2.5 text-[11px] font-medium transition ${
-              agentOpen
-                ? "border-teal-400/70 bg-teal-500/20 text-teal-200"
-                : "border-teal-500/40 bg-teal-500/10 text-teal-300 hover:bg-teal-500/20"
-            }`}
-            title="打开右侧 AI 副导演对话抽屉（框选节点局部精修）"
-          >
-            <MessageSquare className="h-3.5 w-3.5" />
-            AI 副导演
-          </button>
-          <button
-            type="button"
-            disabled={busy || !episodeId}
-            onClick={() => void handleMaterialize()}
-            className="inline-flex h-7 items-center gap-1 rounded-md border border-sky-500/45 bg-sky-500/10 px-2.5 text-[11px] font-medium text-sky-200 transition hover:bg-sky-500/20 disabled:opacity-50"
-          >
-            <Sparkles className="h-3.5 w-3.5" />
-            生成全部音频
-          </button>
-          <button
-            type="button"
-            onClick={() => void auditionSelection()}
-            className={`inline-flex h-7 items-center gap-1 rounded-md border px-2.5 text-[11px] font-medium transition ${
-              auditioning
-                ? "border-rose-500/60 bg-rose-500/20 text-rose-200"
-                : "border-[#2a2f3b] bg-[#1b1e25] text-emerald-300 hover:border-emerald-500/50"
-            }`}
-            title="实时串听当前场次或选中节点 (Space)"
-          >
-            {auditioning ? <Square className="h-3 w-3" /> : <Play className="h-3 w-3" />}
-            {auditioning ? "停止" : "串听"}
-          </button>
-          <div className="mx-0.5 flex items-center rounded-md border border-[#2a2f3b] bg-[#1b1e25]">
-            <button
-              type="button"
-              disabled={past.length === 0}
-              onClick={undo}
-              className="inline-flex h-7 w-7 items-center justify-center text-zinc-300 hover:text-white disabled:opacity-35"
-              title="撤销 (Ctrl+Z)"
-            >
-              <Undo2 className="h-3.5 w-3.5" />
-            </button>
-            <button
-              type="button"
-              disabled={future.length === 0}
-              onClick={redo}
-              className="inline-flex h-7 w-7 items-center justify-center border-l border-[#2a2f3b] text-zinc-300 hover:text-white disabled:opacity-35"
-              title="重做 (Ctrl+Shift+Z)"
-            >
-              <Redo2 className="h-3.5 w-3.5" />
-            </button>
-          </div>
-          <button
-            type="button"
-            onClick={() => setBlindMode((v) => !v)}
-            className={`inline-flex h-7 items-center gap-1 rounded-md border px-2 text-[11px] transition ${
-              blindMode
-                ? "border-emerald-400/70 bg-emerald-500/15 text-emerald-300"
-                : "border-[#2a2f3b] bg-[#1b1e25] text-zinc-300 hover:text-white"
-            }`}
-            title="隐藏版本来源做盲听对比"
-          >
-            {blindMode ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
-            盲听
-          </button>
-        </div>
-
-        <div className="hidden items-center text-[10px] text-zinc-500 xl:flex">
-          双击场次卡下钻精调
-        </div>
-      </div>
-
-      {/* 2) 36px Sub-Bar: L1/L2 Breadcrumb + Global Wireless Character Voice Ribbon */}
-      <div className="relative flex h-9 shrink-0 items-center justify-between gap-3 border-b border-[#1e2128] bg-[#111317] px-3 text-[11px]">
-        {/* Left: Breadcrumb & scoped actions */}
-        <div className="flex shrink-0 items-center gap-1.5">
-          {viewMode === "canvas" && isOverviewMode ? (
-            <>
-              <span className="inline-flex items-center gap-1.5 rounded bg-sky-500/15 px-2 py-0.5 font-medium text-sky-300">
-                <Layers className="h-3 w-3" />
-                全剧总览 ({sceneSummaries.length}场)
-              </span>
-              {ungroupedCount > 0 && (
-                <button
-                  type="button"
-                  onClick={() => enterScene("__ungrouped__")}
-                  className="rounded border border-[#2a2f3b] bg-[#181b21] px-2 py-0.5 text-[10px] text-zinc-300 hover:border-sky-400"
-                >
-                  未分组 ({ungroupedCount})
-                </button>
-              )}
-              <span className="hidden text-[10px] text-zinc-500 xl:inline">双击场次卡下钻</span>
-              <button
-                type="button"
-                onClick={() => addCustomNode("scene_group_node")}
-                className="inline-flex items-center gap-1 rounded border border-[#2a2f3b] bg-[#181b21] px-2 py-0.5 text-[10px] text-zinc-300 hover:border-sky-400 hover:text-white"
-              >
-                <Plus className="h-3 w-3" /> 场次框
-              </button>
-              <button
-                type="button"
-                onClick={() => setRecipesOpen((v) => !v)}
-                className="inline-flex items-center gap-1 rounded border border-amber-500/35 bg-amber-500/10 px-2 py-0.5 text-[10px] text-amber-200 hover:bg-amber-500/20"
-              >
-                <PackagePlus className="h-3 w-3" /> 配方库
-              </button>
-            </>
-          ) : viewMode === "canvas" ? (
-            <>
-              {sceneSummaries.length > 0 && (
+        {/* Single Clean 40px Canvas Toolbar */}
+        <div className="relative flex h-10 shrink-0 items-center justify-between gap-2 border-b border-[#252934] bg-[#111317] px-3 text-[11px]">
+          {/* Left: L1/L2 nav + Storyboard + Audition + Undo/Redo */}
+          <div className="flex min-w-0 items-center gap-1.5">
+            {viewMode === "canvas" && isOverviewMode ? (
+              <>
+                <span className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md bg-sky-500/15 px-2 font-medium text-sky-300">
+                  <Layers className="h-3 w-3" />
+                  总览 ({sceneSummaries.length}场)
+                </span>
+                {ungroupedCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => enterScene("__ungrouped__")}
+                    className="h-7 shrink-0 rounded-md border border-[#2a2f3b] bg-[#181b21] px-2 text-[10px] text-zinc-300 hover:border-sky-400"
+                  >
+                    未分组 ({ungroupedCount})
+                  </button>
+                )}
+              </>
+            ) : viewMode === "canvas" && sceneSummaries.length > 0 ? (
+              <>
                 <button
                   type="button"
                   onClick={backToOverview}
-                  className="inline-flex items-center gap-1 rounded border border-[#2a2f3b] bg-[#181b21] px-2 py-0.5 text-[10px] font-medium text-zinc-200 hover:border-sky-400 hover:text-white"
+                  className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-[#2a2f3b] bg-[#181b21] px-2 text-[11px] font-medium text-zinc-200 hover:border-sky-400 hover:text-white"
                 >
-                  <ArrowLeft className="h-3 w-3" /> 全剧总览
+                  <ArrowLeft className="h-3 w-3" />
+                  <span>总览</span>
                 </button>
-              )}
-              {sceneSummaries.length > 0 && (
-                <>
-                  <span className="text-zinc-600">/</span>
-                  <select
-                    className="h-6 rounded border border-[#2a2f3b] bg-[#181b21] px-1.5 text-[11px] font-medium text-sky-200 outline-none focus:border-sky-400"
-                    value={activeSceneGroupId ?? ""}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      if (val) enterScene(val);
-                    }}
-                  >
-                    {sceneSummaries.map((sc) => (
-                      <option key={sc.groupId} value={sc.groupId}>
-                        S{sc.index} · {sc.title} ({sc.dialogueCount}句)
-                      </option>
-                    ))}
-                    {ungroupedCount > 0 && (
-                      <option value="__ungrouped__">未分组节点 ({ungroupedCount})</option>
-                    )}
-                  </select>
-                </>
-              )}
-              {activeSceneSummary && (
-                <button
-                  type="button"
-                  onClick={() => void auditionSelection([activeSceneSummary.groupId])}
-                  className="inline-flex items-center gap-1 rounded bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-300 hover:bg-emerald-500/30"
+                <select
+                  aria-label="切换场次"
+                  className="h-7 max-w-[170px] rounded-md border border-[#2a2f3b] bg-[#181b21] px-1.5 text-[11px] font-medium text-sky-200 outline-none focus:border-sky-400"
+                  value={activeSceneGroupId ?? ""}
+                  onChange={(e) => {
+                    if (e.target.value) enterScene(e.target.value);
+                  }}
                 >
-                  <Play className="h-2.5 w-2.5" /> 试听本场
-                </button>
-              )}
+                  {sceneSummaries.map((sc) => (
+                    <option key={sc.groupId} value={sc.groupId}>
+                      S{sc.index} · {sc.title} ({sc.dialogueCount}句)
+                    </option>
+                  ))}
+                  {ungroupedCount > 0 && (
+                    <option value="__ungrouped__">未分组 ({ungroupedCount})</option>
+                  )}
+                </select>
+              </>
+            ) : null}
 
-              {/* Compact + 添加 dropdown */}
-              <div className="relative">
-                <button
-                  type="button"
-                  onClick={() => setAddMenuOpen((v) => !v)}
-                  className="inline-flex items-center gap-1 rounded border border-[#2a2f3b] bg-[#181b21] px-2 py-0.5 text-[10px] text-zinc-200 hover:border-sky-400"
-                >
-                  <Plus className="h-3 w-3" /> 添加 <ChevronDown className="h-2.5 w-2.5" />
-                </button>
-                {addMenuOpen && (
-                  <div className="absolute left-0 top-7 z-40 w-36 rounded-lg border border-[#2a2f3b] bg-[#181b21] p-1 shadow-2xl">
-                    {([
-                      ["take_compare_node", "对白盲听墙"],
-                      ["audio_fx_node", "空间 / IR FX"],
-                      ["music_sfx_node", "BGM / SFX"],
-                      ["review_sticky_node", "导演便签"],
-                    ] as const).map(([t, lbl]) => (
-                      <button
-                        key={t}
-                        type="button"
-                        onClick={() => addCustomNode(t)}
-                        className="w-full rounded px-2 py-1.5 text-left text-[11px] text-zinc-200 hover:bg-[#252a36] hover:text-white"
-                      >
-                        + {lbl}
-                      </button>
-                    ))}
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setAddMenuOpen(false);
-                        setRecipesOpen(true);
-                      }}
-                      className="mt-0.5 w-full rounded border-t border-[#252934] px-2 py-1.5 text-left text-[11px] text-amber-300 hover:bg-[#252a36]"
-                    >
-                      <PackagePlus className="mr-1 inline h-3 w-3" /> 声音配方库
-                    </button>
-                  </div>
-                )}
-              </div>
+            <button
+              type="button"
+              onClick={() => setViewMode((v) => (v === "canvas" ? "table" : "canvas"))}
+              className={`inline-flex h-7 shrink-0 items-center gap-1 rounded-md border px-2 font-medium transition ${
+                viewMode === "table"
+                  ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-300"
+                  : "border-[#2a2f3b] bg-[#181b21] text-zinc-300 hover:border-zinc-500 hover:text-white"
+              }`}
+              title="在画布与分镜表之间切换"
+            >
+              <Table2 className="h-3.5 w-3.5" />
+              <span>分镜表</span>
+            </button>
 
-              {detailFlow.stickyCount > 0 && (
-                <button
-                  type="button"
-                  onClick={() => setShowStickyNodes((v) => !v)}
-                  className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[10px] transition ${
-                    showStickyNodes
-                      ? "border-yellow-400/60 bg-yellow-500/20 text-yellow-200"
-                      : "border-[#2a2f3b] bg-[#181b21] text-zinc-400 hover:text-yellow-200"
-                  }`}
-                  title="切换是否直接在 L2 画布上展开导演便签节点"
-                >
-                  <StickyNote className="h-2.5 w-2.5" />
-                  便签 {detailFlow.stickyCount}
-                </button>
-              )}
+            <button
+              type="button"
+              onClick={() =>
+                void (activeSceneSummary && viewMode === "canvas" && !isOverviewMode
+                  ? auditionSelection([activeSceneSummary.groupId])
+                  : auditionSelection())
+              }
+              className={`inline-flex h-7 shrink-0 items-center gap-1 rounded-md border px-2 font-medium transition ${
+                auditioning
+                  ? "border-rose-500/60 bg-rose-500/20 text-rose-200"
+                  : "border-[#2a2f3b] bg-[#181b21] text-emerald-300 hover:border-emerald-500/50"
+              }`}
+              title="实时串听当前场次或选中卡片 (Space)"
+            >
+              {auditioning ? <Square className="h-3 w-3" /> : <Play className="h-3 w-3" />}
+              <span>{auditioning ? "停止" : "串听"}</span>
+            </button>
 
+            <div className="flex items-center rounded-md border border-[#2a2f3b] bg-[#181b21]">
               <button
                 type="button"
-                onClick={resetL2Layout}
-                className="inline-flex items-center gap-1 rounded border border-[#2a2f3b] bg-[#181b21] px-2 py-0.5 text-[10px] text-zinc-400 hover:text-white"
-                title="一键重置当前场次正交紧凑排版"
+                disabled={past.length === 0}
+                onClick={undo}
+                className="inline-flex h-7 w-7 items-center justify-center text-zinc-300 hover:text-white disabled:opacity-35"
+                title="撤销 (Ctrl+Z)"
               >
-                <LayoutGrid className="h-2.5 w-2.5" />
-                整理
+                <Undo2 className="h-3.5 w-3.5" />
               </button>
-            </>
-          ) : (
-            <span className="inline-flex items-center gap-1.5 rounded bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
-              <Table2 className="h-3 w-3" />
-              全剧分镜表 ({sceneSummaries.length}场 · {summary.takes}句)
-            </span>
-          )}
-        </div>
-
-        {/* Right: Global Wireless Character Voice Ribbon */}
-        <div className="flex min-w-0 items-center gap-1.5 overflow-x-auto py-0.5">
-          <span className="inline-flex shrink-0 items-center gap-1 text-[10px] text-zinc-500">
-            <Users className="h-3 w-3" />
-            角色音色:
-          </span>
-          {charRegistry.list.map((ch) => {
-            const active = activeCharacterFilter === ch.name;
-            return (
               <button
-                key={ch.key}
                 type="button"
-                onClick={() => toggleCharacterFilter(ch.name)}
-                style={{
-                  borderColor: active ? ch.color.hex : ch.color.border,
-                  backgroundColor: active ? ch.color.bg : "rgba(24,27,33,0.9)",
-                  color: active ? "#ffffff" : ch.color.text,
-                }}
-                className={`inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium transition ${
-                  active ? "ring-1 ring-white/40" : "hover:brightness-125"
-                }`}
-                title={`${ch.name} · ${ch.preferredTtsPluginId}${ch.voiceId ? ` · ${ch.voiceId}` : ""}（点击高亮全剧台词并编辑音色）`}
+                disabled={future.length === 0}
+                onClick={redo}
+                className="inline-flex h-7 w-7 items-center justify-center border-l border-[#2a2f3b] text-zinc-300 hover:text-white disabled:opacity-35"
+                title="重做 (Ctrl+Shift+Z)"
               >
-                <span className="h-1.5 w-1.5 rounded-full" style={{ backgroundColor: ch.color.hex }} />
-                <span>{ch.name}</span>
-                <span className="font-mono text-[9px] opacity-70">{ch.lineCount}</span>
-              </button>
-            );
-          })}
-          <button
-            type="button"
-            onClick={() => addCustomNode("character_voice_node")}
-            className="inline-flex shrink-0 items-center gap-0.5 rounded-full border border-[#2a2f3b] bg-[#181b21] px-2 py-0.5 text-[10px] text-zinc-400 hover:border-amber-400/60 hover:text-amber-200"
-            title="新增角色音色"
-          >
-            <Plus className="h-2.5 w-2.5" /> 音色
-          </button>
-        </div>
-
-        {/* Recipes Popover */}
-        {recipesOpen && (
-          <div className="absolute left-3 top-9 z-40 w-80 space-y-2 rounded-xl border border-[#2a2f3b] bg-[#181b21] p-3 shadow-2xl">
-            <div className="flex items-center justify-between text-xs font-semibold text-white">
-              <span>声音配方（子图模板）</span>
-              <button type="button" onClick={() => setRecipesOpen(false)} className="text-zinc-400 hover:text-white">
-                <X className="h-3.5 w-3.5" />
-              </button>
-            </div>
-            <div className="max-h-56 space-y-1.5 overflow-y-auto">
-              {[...BUILTIN_SOUND_RECIPES, ...customRecipes].map((r) => (
-                <button
-                  key={r.id}
-                  type="button"
-                  onClick={() => insertRecipe(r)}
-                  className="w-full rounded-lg border border-[#2a2f3b] bg-[#111317] p-2 text-left transition hover:border-amber-400"
-                >
-                  <div className="text-xs font-medium text-amber-200">{r.name}</div>
-                  <div className="text-[10px] text-zinc-400">{r.description}</div>
-                </button>
-              ))}
-            </div>
-            <div className="flex gap-1.5 border-t border-[#252934] pt-2">
-              <input
-                className="studio-input flex-1 py-1 text-[11px]"
-                placeholder="框选节点保存为新配方名..."
-                value={newRecipeName}
-                onChange={(e) => setNewRecipeName(e.target.value)}
-              />
-              <button type="button" onClick={handleSaveSelectionRecipe} className="studio-btn-secondary py-1 text-[10px]">
-                保存
+                <Redo2 className="h-3.5 w-3.5" />
               </button>
             </div>
           </div>
-        )}
-      </div>
 
-      {/* 3) L2 Scene Atmosphere Header Strip (promoted BGM / Room Tone / Scene-wide FX) */}
-      {hasAtmosphere && (
-        <div className="flex h-8 shrink-0 items-center gap-2 overflow-x-auto border-b border-[#1e2128] bg-[#14161b]/90 px-3 text-[10px]">
-          <span className="shrink-0 text-zinc-500">本场默认声场:</span>
-          {detailFlow.atmosphere.bgm.map((bgm) => {
-            const d = (bgm.data ?? {}) as Record<string, unknown>;
-            const assetId = d["media_asset_id"] ? String(d["media_asset_id"]) : null;
-            const active = inspectorNodeId === bgm.id;
-            return (
-              <span
-                key={bgm.id}
-                className={`inline-flex shrink-0 items-center gap-1 rounded-md border px-2 py-0.5 transition ${
-                  active
-                    ? "border-cyan-400 bg-cyan-500/20 text-white"
-                    : "border-cyan-500/35 bg-cyan-500/10 text-cyan-200 hover:border-cyan-400"
-                }`}
+          {/* Center: + 添加 dropdown & 角色与声场 popover */}
+          <div className="flex shrink-0 items-center gap-1.5">
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => {
+                  setSettingsOpen(false);
+                  setAddMenuOpen((v) => !v);
+                }}
+                className="inline-flex h-7 items-center gap-1 rounded-md border border-[#2a2f3b] bg-[#181b21] px-2.5 text-[11px] font-medium text-zinc-200 hover:border-sky-400"
               >
-                <button
-                  type="button"
-                  onClick={() => selectNodeForInspector(bgm.id)}
-                  className="inline-flex items-center gap-1"
-                >
-                  <Music className="h-2.5 w-2.5" />
-                  {String(d["label"] ?? "配乐")}
-                </button>
-                {assetId && (
+                <Plus className="h-3.5 w-3.5" />
+                <span>添加</span>
+                <ChevronDown className="h-3 w-3 opacity-70" />
+              </button>
+              {addMenuOpen && (
+                <div className="absolute left-0 top-8 z-40 w-40 rounded-lg border border-[#2a2f3b] bg-[#181b21] p-1 shadow-2xl">
+                  {([
+                    ["scene_group_node", "场次框"],
+                    ["take_compare_node", "对白盲听墙"],
+                    ["audio_fx_node", "空间 / IR FX"],
+                    ["music_sfx_node", "BGM / SFX"],
+                    ["character_voice_node", "角色音色"],
+                    ["review_sticky_node", "导演便签"],
+                  ] as const).map(([t, lbl]) => (
+                    <button
+                      key={t}
+                      type="button"
+                      onClick={() => {
+                        setAddMenuOpen(false);
+                        addCustomNode(t);
+                      }}
+                      className="w-full rounded px-2 py-1.5 text-left text-[11px] text-zinc-200 hover:bg-[#252a36] hover:text-white"
+                    >
+                      + {lbl}
+                    </button>
+                  ))}
                   <button
                     type="button"
-                    onClick={() => void auditionAsset(assetId)}
-                    className="ml-0.5 text-cyan-300 hover:text-white"
-                    title="试听本场 BGM"
+                    onClick={() => {
+                      setAddMenuOpen(false);
+                      setRecipesOpen(true);
+                    }}
+                    className="mt-0.5 w-full rounded border-t border-[#252934] px-2 py-1.5 text-left text-[11px] text-amber-300 hover:bg-[#252a36]"
                   >
-                    <Play className="h-2.5 w-2.5" />
+                    <PackagePlus className="mr-1 inline h-3 w-3" /> 声音配方库
                   </button>
-                )}
-              </span>
-            );
-          })}
-          {detailFlow.atmosphere.roomTone.map((rt) => {
-            const d = (rt.data ?? {}) as Record<string, unknown>;
-            const assetId = d["media_asset_id"] ? String(d["media_asset_id"]) : null;
-            const active = inspectorNodeId === rt.id;
-            return (
-              <span
-                key={rt.id}
-                className={`inline-flex shrink-0 items-center gap-1 rounded-md border px-2 py-0.5 transition ${
-                  active
-                    ? "border-zinc-300 bg-zinc-700/60 text-white"
-                    : "border-zinc-600/50 bg-zinc-800/70 text-zinc-300 hover:border-zinc-400"
+                </div>
+              )}
+            </div>
+
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => {
+                  setAddMenuOpen(false);
+                  setSettingsOpen((v) => !v);
+                }}
+                className={`inline-flex h-7 items-center gap-1 rounded-md border px-2.5 text-[11px] font-medium transition ${
+                  settingsOpen || activeCharacterFilter
+                    ? "border-sky-400/60 bg-sky-500/15 text-sky-200"
+                    : "border-[#2a2f3b] bg-[#181b21] text-zinc-300 hover:border-zinc-500 hover:text-white"
                 }`}
+                title="管理全局角色音色、当前场次声场、盲听与排版选项"
               >
-                <button type="button" onClick={() => selectNodeForInspector(rt.id)}>
-                  {String(d["label"] ?? "环境底噪")}
+                <Users className="h-3.5 w-3.5" />
+                <span>角色与声场</span>
+                <span className="rounded bg-[#0e0f12]/70 px-1 py-0 text-[9px] text-zinc-400">
+                  {charRegistry.list.length}
+                </span>
+                {hasAtmosphere && <span className="h-1.5 w-1.5 rounded-full bg-cyan-400" />}
+              </button>
+
+              {settingsOpen && (
+                <div className="absolute left-1/2 top-8 z-40 w-[340px] -translate-x-1/2 space-y-3 rounded-xl border border-[#2a2f3b] bg-[#161a22] p-3 shadow-2xl">
+                  <div className="flex items-center justify-between text-xs font-semibold text-white">
+                    <span>角色音色与画布设置</span>
+                    <button
+                      type="button"
+                      onClick={() => setSettingsOpen(false)}
+                      className="text-zinc-400 hover:text-white"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+
+                  {/* Character Voices */}
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-[10px] text-zinc-400">
+                      <span>角色音色（点击高亮全剧台词）</span>
+                      <button
+                        type="button"
+                        onClick={() => addCustomNode("character_voice_node")}
+                        className="text-sky-400 hover:text-sky-300"
+                      >
+                        + 新增音色
+                      </button>
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {charRegistry.list.map((ch) => {
+                        const active = activeCharacterFilter === ch.name;
+                        return (
+                          <button
+                            key={ch.key}
+                            type="button"
+                            onClick={() => toggleCharacterFilter(ch.name)}
+                            style={{
+                              borderColor: active ? ch.color.hex : ch.color.border,
+                              backgroundColor: active ? ch.color.bg : "rgba(24,27,33,0.9)",
+                              color: active ? "#ffffff" : ch.color.text,
+                            }}
+                            className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium transition ${
+                              active ? "ring-1 ring-white/40" : "hover:brightness-125"
+                            }`}
+                          >
+                            <span
+                              className="h-1.5 w-1.5 rounded-full"
+                              style={{ backgroundColor: ch.color.hex }}
+                            />
+                            <span>{ch.name}</span>
+                            <span className="font-mono text-[9px] opacity-70">{ch.lineCount}</span>
+                          </button>
+                        );
+                      })}
+                      {charRegistry.list.length === 0 && (
+                        <span className="text-[10px] text-zinc-500">暂无角色音色卡片</span>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Scene Atmosphere (when drilled into L2) */}
+                  {hasAtmosphere && (
+                    <div className="space-y-1.5 border-t border-[#232836] pt-2.5">
+                      <div className="text-[10px] text-zinc-400">本场默认声场</div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {detailFlow.atmosphere.bgm.map((bgm) => {
+                          const d = (bgm.data ?? {}) as Record<string, unknown>;
+                          const assetId = d["media_asset_id"] ? String(d["media_asset_id"]) : null;
+                          return (
+                            <span
+                              key={bgm.id}
+                              className="inline-flex items-center gap-1 rounded-md border border-cyan-500/35 bg-cyan-500/10 px-2 py-0.5 text-[10px] text-cyan-200"
+                            >
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  selectNodeForInspector(bgm.id);
+                                  setSettingsOpen(false);
+                                }}
+                                className="inline-flex items-center gap-1"
+                              >
+                                <Music className="h-2.5 w-2.5" />
+                                {String(d["label"] ?? "配乐")}
+                              </button>
+                              {assetId && (
+                                <button
+                                  type="button"
+                                  onClick={() => void auditionAsset(assetId)}
+                                  className="text-cyan-300 hover:text-white"
+                                  title="试听本场 BGM"
+                                >
+                                  <Play className="h-2.5 w-2.5" />
+                                </button>
+                              )}
+                            </span>
+                          );
+                        })}
+                        {detailFlow.atmosphere.roomTone.map((rt) => {
+                          const d = (rt.data ?? {}) as Record<string, unknown>;
+                          const assetId = d["media_asset_id"] ? String(d["media_asset_id"]) : null;
+                          return (
+                            <span
+                              key={rt.id}
+                              className="inline-flex items-center gap-1 rounded-md border border-zinc-600/50 bg-zinc-800/70 px-2 py-0.5 text-[10px] text-zinc-300"
+                            >
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  selectNodeForInspector(rt.id);
+                                  setSettingsOpen(false);
+                                }}
+                              >
+                                {String(d["label"] ?? "环境底噪")}
+                              </button>
+                              {assetId && (
+                                <button
+                                  type="button"
+                                  onClick={() => void auditionAsset(assetId)}
+                                  className="text-zinc-300 hover:text-white"
+                                  title="试听环境底噪"
+                                >
+                                  <Play className="h-2.5 w-2.5" />
+                                </button>
+                              )}
+                            </span>
+                          );
+                        })}
+                        {detailFlow.atmosphere.sceneFx.map((fx) => (
+                          <span
+                            key={fx.nodeId}
+                            className="inline-flex items-center gap-1 rounded-md border border-purple-500/40 bg-purple-500/12 px-2 py-0.5 text-[10px] text-purple-200"
+                          >
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setInspectorNodeId(fx.nodeId);
+                                setHighlightFxId((prev) => (prev === fx.nodeId ? null : fx.nodeId));
+                                setSettingsOpen(false);
+                              }}
+                              className="inline-flex items-center gap-1"
+                            >
+                              <Sparkles className="h-2.5 w-2.5" />
+                              {fx.label}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void auditionFxNode(fx.nodeId, fx.preset as ScenePresetName)}
+                              className="text-purple-300 hover:text-white"
+                              title="试听空间预设"
+                            >
+                              <Play className="h-2.5 w-2.5" />
+                            </button>
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Compact Options */}
+                  <div className="space-y-2 border-t border-[#232836] pt-2.5 text-[11px]">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-zinc-400">配音编排模式</span>
+                      <select
+                        className="h-6 rounded border border-[#2a2f3b] bg-[#101319] px-1.5 text-[10px] text-zinc-200 outline-none"
+                        value={aiGenMode}
+                        onChange={(e) =>
+                          setAiGenMode(e.target.value as "per_line" | "seed_audio_omni" | "hybrid")
+                        }
+                      >
+                        <option value="per_line">逐句精细配音</option>
+                        <option value="seed_audio_omni">多角色整场连演</option>
+                        <option value="hybrid">混合 (按场次)</option>
+                      </select>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setBlindMode((v) => !v)}
+                        className={`inline-flex items-center gap-1 rounded border px-2 py-1 text-[10px] transition ${
+                          blindMode
+                            ? "border-emerald-400/70 bg-emerald-500/15 text-emerald-300"
+                            : "border-[#2a2f3b] bg-[#101319] text-zinc-300"
+                        }`}
+                      >
+                        <SlidersHorizontal className="h-3 w-3" />
+                        盲听模式：{blindMode ? "开" : "关"}
+                      </button>
+                      {!isOverviewMode && viewMode === "canvas" && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            resetL2Layout();
+                            setSettingsOpen(false);
+                          }}
+                          className="inline-flex items-center gap-1 rounded border border-[#2a2f3b] bg-[#101319] px-2 py-1 text-[10px] text-zinc-300 hover:text-white"
+                        >
+                          <LayoutGrid className="h-3 w-3" />
+                          整理布局
+                        </button>
+                      )}
+                      {detailFlow.stickyCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setShowStickyNodes((v) => !v)}
+                          className={`inline-flex items-center gap-1 rounded border px-2 py-1 text-[10px] transition ${
+                            showStickyNodes
+                              ? "border-yellow-400/60 bg-yellow-500/20 text-yellow-200"
+                              : "border-[#2a2f3b] bg-[#101319] text-zinc-400"
+                          }`}
+                        >
+                          <StickyNote className="h-3 w-3" />
+                          便签 ({detailFlow.stickyCount})
+                        </button>
+                      )}
+                      {Boolean(
+                        currentProject?.broadcast_packaging?.intro_jingle_asset_id ||
+                          currentProject?.broadcast_packaging?.bed_music_asset_id ||
+                          currentProject?.broadcast_packaging?.stinger_asset_id ||
+                          currentProject?.broadcast_packaging?.outro_jingle_asset_id,
+                      ) && (
+                        <label className="inline-flex items-center gap-1 text-[10px] text-amber-200">
+                          <input
+                            type="checkbox"
+                            checked={applyPackaging}
+                            onChange={(e) => setApplyPackaging(e.target.checked)}
+                          />
+                          自动铺包装
+                        </label>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Right: Generate Missing Audio + ONE Unified AI 副导演 Button */}
+          <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              disabled={busy || !episodeId}
+              onClick={() => void handleMaterialize()}
+              className="inline-flex h-7 items-center gap-1 rounded-md border border-sky-500/45 bg-sky-500/10 px-2.5 text-[11px] font-medium text-sky-200 transition hover:bg-sky-500/20 disabled:opacity-50"
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              <span>生成缺失音频</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setAgentOpen((v) => !v)}
+              className={`inline-flex h-7 items-center gap-1 rounded-md border px-2.5 text-[11px] font-medium transition ${
+                agentOpen
+                  ? "border-teal-400/70 bg-teal-500/20 text-teal-200"
+                  : "border-teal-500/40 bg-teal-500/10 text-teal-300 hover:bg-teal-500/20"
+              }`}
+              title="打开右侧 AI 副导演对话抽屉（框选节点局部精修、一键铺开画布）"
+            >
+              <MessageSquare className="h-3.5 w-3.5" />
+              <span>AI 副导演</span>
+            </button>
+          </div>
+
+          {/* Recipes Popover */}
+          {recipesOpen && (
+            <div className="absolute left-1/2 top-10 z-40 w-80 -translate-x-1/2 space-y-2 rounded-xl border border-[#2a2f3b] bg-[#181b21] p-3 shadow-2xl">
+              <div className="flex items-center justify-between text-xs font-semibold text-white">
+                <span>声音配方（子图模板）</span>
+                <button type="button" onClick={() => setRecipesOpen(false)} className="text-zinc-400 hover:text-white">
+                  <X className="h-3.5 w-3.5" />
                 </button>
-                {assetId && (
+              </div>
+              <div className="max-h-56 space-y-1.5 overflow-y-auto">
+                {[...BUILTIN_SOUND_RECIPES, ...customRecipes].map((r) => (
                   <button
+                    key={r.id}
                     type="button"
-                    onClick={() => void auditionAsset(assetId)}
-                    className="ml-0.5 text-zinc-300 hover:text-white"
-                    title="试听环境底噪"
+                    onClick={() => insertRecipe(r)}
+                    className="w-full rounded-lg border border-[#2a2f3b] bg-[#111317] p-2 text-left transition hover:border-amber-400"
                   >
-                    <Play className="h-2.5 w-2.5" />
+                    <div className="text-xs font-medium text-amber-200">{r.name}</div>
+                    <div className="text-[10px] text-zinc-400">{r.description}</div>
                   </button>
-                )}
-              </span>
-            );
-          })}
-          {detailFlow.atmosphere.sceneFx.map((fx) => {
-            const active = highlightFxId === fx.nodeId || inspectorNodeId === fx.nodeId;
-            return (
-              <span
-                key={fx.nodeId}
-                className={`inline-flex shrink-0 items-center gap-1 rounded-md border px-2 py-0.5 transition ${
-                  active
-                    ? "border-purple-400 bg-purple-500/25 text-white"
-                    : "border-purple-500/40 bg-purple-500/12 text-purple-200 hover:border-purple-400"
-                }`}
-              >
-                <button
-                  type="button"
-                  onClick={() => {
-                    setInspectorNodeId(fx.nodeId);
-                    setHighlightFxId((prev) => (prev === fx.nodeId ? null : fx.nodeId));
-                  }}
-                  className="inline-flex items-center gap-1"
-                  title="点击高亮所有挂载此空间 FX 的台词并在右侧编辑"
-                >
-                  <Sparkles className="h-2.5 w-2.5" />
-                  {fx.label}
-                  <span className="font-mono text-[9px] opacity-75">· {fx.mountedTakeIds.length}句</span>
+                ))}
+              </div>
+              <div className="flex gap-1.5 border-t border-[#252934] pt-2">
+                <input
+                  className="studio-input flex-1 py-1 text-[11px]"
+                  placeholder="框选节点保存为新配方名..."
+                  value={newRecipeName}
+                  onChange={(e) => setNewRecipeName(e.target.value)}
+                />
+                <button type="button" onClick={handleSaveSelectionRecipe} className="studio-btn-secondary py-1 text-[10px]">
+                  保存
                 </button>
-                <button
-                  type="button"
-                  onClick={() => void auditionFxNode(fx.nodeId, fx.preset as ScenePresetName)}
-                  className="ml-0.5 text-purple-300 hover:text-white"
-                  title="0ms 实时试听此空间预设"
-                >
-                  <Play className="h-2.5 w-2.5" />
-                </button>
-              </span>
-            );
-          })}
+              </div>
+            </div>
+          )}
         </div>
-      )}
 
       {/* Materialize progress bar / Toast notice / error */}
       {materializeJob && materializeJob.status !== "succeeded" && (
@@ -2010,7 +1983,7 @@ function InfiniteCanvasInner() {
               }}
             />
           ) : (
-            <div className="relative min-w-0 flex-1 bg-[#0e0f12]">
+            <div className="relative min-w-0 flex-1 bg-[#0a0f18]">
               <ReactFlow
                 nodes={
                   aiHighlightIds.size > 0
@@ -2063,30 +2036,76 @@ function InfiniteCanvasInner() {
                   setDropMenu(null);
                   setAddMenuOpen(false);
                   setRecipesOpen(false);
+                  setSettingsOpen(false);
                   setHighlightFxId(null);
                   if (isOverviewMode) setSelectedSceneCardId(null);
                 }}
+                onMoveEnd={(_, vp) => setZoomPct(Math.round(vp.zoom * 100))}
                 minZoom={0.25}
                 maxZoom={1.75}
                 deleteKeyCode={isOverviewMode ? [] : ["Delete", "Backspace"]}
               >
-                <Background color="#20242f" gap={22} size={1} />
+                <Background color="#1d283a" gap={22} size={1.2} />
                 <Controls showInteractive={false} />
                 <MiniMap
                   pannable
                   zoomable
                   nodeColor={(n) => {
-                    if (n.type === "scene_director_card") return "#38bdf8";
+                    if (n.type === "scene_director_card") return "#22d3ee";
                     if (n.type === "take_compare_node") return "#34d399";
                     if (n.type === "audio_fx_node") return "#c084fc";
-                    if (n.type === "music_sfx_node") return "#22d3ee";
+                    if (n.type === "music_sfx_node") return "#f59e0b";
                     if (n.type === "review_sticky_node") return "#fbbf24";
                     return "#71717a";
                   }}
-                  style={{ backgroundColor: "#14161b", border: "1px solid #252934" }}
-                  maskColor="rgba(14, 15, 18, 0.72)"
+                  style={{ backgroundColor: "#0e1420", border: "1px solid #1e293b" }}
+                  maskColor="rgba(10, 15, 24, 0.72)"
                 />
               </ReactFlow>
+
+              {/* Bottom-left studio canvas HUD pill */}
+              <div className="pointer-events-none absolute bottom-3 left-14 z-10 flex items-center gap-2 rounded-lg border border-[#1e293b] bg-[#0e1420]/90 px-2.5 py-1 font-mono text-[10px] text-slate-400 shadow-lg backdrop-blur">
+                <span>平移: 拖拽画布</span>
+                <span className="text-slate-700">|</span>
+                <span>缩放: {zoomPct}%</span>
+                <span className="text-slate-700">|</span>
+                <span className="text-cyan-300/90">{sceneSummaries.length} 个场次</span>
+              </div>
+
+              {/* Empty-canvas friendly guidance overlay */}
+              {nodes.length === 0 && (
+                <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center p-6">
+                  <div className="pointer-events-auto flex max-w-sm flex-col items-center gap-3 rounded-2xl border border-[#283042] bg-[#141822]/95 px-6 py-6 text-center shadow-2xl backdrop-blur">
+                    <span className="flex h-10 w-10 items-center justify-center rounded-xl bg-teal-500/15 text-teal-300 ring-1 ring-teal-500/35">
+                      <Bot className="h-5 w-5" />
+                    </span>
+                    <div className="space-y-1">
+                      <div className="text-sm font-semibold text-white">当前画布暂无场次卡片</div>
+                      <p className="text-[11px] text-zinc-400">
+                        打开 AI 副导演即可根据剧本一键铺开全场次卡片，或先切回文字视图补充内容。
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => setAgentOpen(true)}
+                        className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-teal-400 px-3.5 text-xs font-semibold text-slate-950 transition hover:bg-teal-300"
+                      >
+                        <Sparkles className="h-3.5 w-3.5" />
+                        <span>打开 AI 副导演一键铺开</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => addCustomNode("scene_group_node")}
+                        className="inline-flex h-8 items-center gap-1 rounded-lg border border-[#2d3548] bg-[#1a1f2b] px-3 text-xs text-zinc-200 hover:border-sky-400"
+                      >
+                        <Plus className="h-3.5 w-3.5" />
+                        <span>手动添加场次框</span>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
 
               {/* Drop-on-pane quick-add legal node menu */}
               {dropMenu && (
@@ -2161,49 +2180,11 @@ function InfiniteCanvasInner() {
               projectId={projectId}
               episodeId={episodeId}
               initialSessionId={agentSessionIdParam}
-              selectedNodes={
-                (() => {
-                  const chosen = isOverviewMode
-                    ? selectedSceneCardId
-                      ? [selectedSceneCardId]
-                      : []
-                    : selectedIds.size > 0
-                      ? [...selectedIds]
-                      : inspectorNodeId
-                        ? [inspectorNodeId]
-                        : [];
-                  return chosen
-                    .map((id): SelectedNodeChip | null => {
-                      const found = nodes.find((n) => n.id === id);
-                      if (!found) return null;
-                      const d = (found.data ?? {}) as Record<string, unknown>;
-                      return {
-                        id,
-                        label: String(d.title || d.label || d.character_name || id),
-                        locked: Boolean(nodeMeta[id]?.locked),
-                      };
-                    })
-                    .filter((x): x is SelectedNodeChip => x !== null);
-                })()
-              }
-              onCanvasPatched={(changedIds, skippedLocked) => {
-                void reloadCanvasInPlace(changedIds);
-                flash(
-                  `AI 副导演已局部更新 ${changedIds.length} 张卡片` +
-                    (skippedLocked.length > 0 ? `（已跳过 ${skippedLocked.length} 张锁定卡）` : ""),
-                );
-              }}
+              selectedNodes={selectedAgentNodes}
+              onCanvasPatched={handleCanvasPatched}
               onEpisodeRestored={() => reloadCanvasInPlace()}
-              onActiveJobsChange={(jobList) => {
-                const nextStatuses: Record<string, string> = {};
-                for (const j of jobList) {
-                  const stMap = (j.result?.node_statuses ?? {}) as Record<string, string>;
-                  Object.assign(nextStatuses, stMap);
-                }
-                if (Object.keys(nextStatuses).length > 0) {
-                  setNodeStatuses((prev) => ({ ...prev, ...nextStatuses }));
-                }
-              }}
+              onActiveJobsChange={handleActiveJobsChange}
+              onAuditionSelection={() => void auditionSelection()}
             />
           )}
         </CanvasCtx.Provider>

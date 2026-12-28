@@ -183,22 +183,25 @@ def _build_heuristic_actions(
 
     wants_state = any(k in txt for k in ("状态", "检查", "缺音", "多少", "锁", "概览", "统计", "诊断"))
     wants_skill = any(k in low for k in ("skill", "规范", "秘籍", "防串音", "播音腔", "脱口秀规范"))
-    wants_search = any(k in txt for k in ("找", "搜", "检索", "曲库", "配乐库", "找点")) and any(
+    wants_search = any(k in txt for k in ("找", "搜", "检索", "查", "曲库", "配乐库", "找点", "挑一首")) and any(
         k in txt for k in ("bgm", "配乐", "音乐", "音效", "sfx", "底噪")
     )
+    wants_auto_layout = any(k in txt for k in ("铺开", "一键铺开", "生成全剧画布", "重排全剧画布", "生成画布"))
     wants_sync = any(k in txt for k in ("同步", "入轨", "推到时间轴", "推送时间轴", "更新到时间轴"))
     wants_qa = any(k in low for k in ("质检", "qa", "响度", "lufs", "错字检查"))
     wants_export = any(k in txt for k in ("打包", "交付包", "导出交付"))
     wants_advance = any(k in txt for k in ("初审", "复审", "终审", "定稿", "推进审核"))
-    wants_synth = any(k in txt for k in ("合成", "生成音频", "重新配音", "重配", "出两版", "两版", "双版", "三版", "盲听", "物化"))
+    wants_synth = any(k in txt for k in ("合成", "生成音频", "生成本集", "补齐", "重新配音", "重配", "出两版", "两版", "双版", "三版", "盲听", "物化"))
     wants_script_add = any(k in txt for k in ("新增场次", "加一场", "拆分场次", "拆场"))
+    wants_unlock = any(k in txt for k in ("解锁", "取消锁定"))
+    wants_lock = (not wants_unlock) and any(k in txt for k in ("锁定", "锁住", "加锁"))
 
     emotion = _parse_emotion(txt)
     sfx_cue = _extract_sfx_cue(txt)
     fx_info = _extract_fx_preset(txt)
     takes_count = _extract_takes_count(txt)
 
-    if wants_state:
+    if wants_state and not (wants_lock or wants_unlock):
         calls.append({"name": "inspect_episode_state", "arguments": {}})
         if selected_node_ids:
             calls.append({"name": "read_canvas_selection", "arguments": {"selected_node_ids": selected_node_ids}})
@@ -207,7 +210,7 @@ def _build_heuristic_actions(
         calls.append({"name": "load_creation_skill", "arguments": {"query": txt[:24]}})
 
     if wants_search:
-        q = sfx_cue or ("悬疑" if "悬疑" in txt else "雨夜" if "雨" in txt else "新闻" if "新闻" in txt else txt[:12])
+        q = _extract_search_query(txt)
         calls.append({"name": "search_audio_assets", "arguments": {"query": q}})
 
     # If user explicitly selected canvas nodes and gave creative tweaks
@@ -233,6 +236,20 @@ def _build_heuristic_actions(
 
     # Build proposed canvas patch operations if requested
     patch_ops: list[dict[str, Any]] = []
+    if wants_auto_layout:
+        patch_ops.append({"op": "auto_layout"})
+    if wants_lock or wants_unlock:
+        sc_groups = [n for n in canvas_nodes if n["type"] == CanvasNodeType.SCENE_GROUP_NODE.value]
+        idx_target = _extract_target_scene_index(txt)
+        lock_target_id: str | None = None
+        if idx_target is not None and 1 <= idx_target <= len(sc_groups):
+            lock_target_id = sc_groups[idx_target - 1]["id"]
+        elif selected_node_ids:
+            lock_target_id = selected_node_ids[0]
+        elif sc_groups:
+            lock_target_id = sc_groups[0]["id"]
+        if lock_target_id:
+            patch_ops.append({"op": "set_lock", "target_node_id": lock_target_id, "locked": wants_lock})
     if emotion and target_take_ids:
         for nid in target_take_ids[:8]:
             patch_ops.append(
@@ -384,6 +401,211 @@ def _build_heuristic_actions(
     return calls, ""
 
 
+MAX_REACT_STEPS = 20
+READ_ONLY_TOOLS = {
+    "inspect_episode_state",
+    "read_canvas_selection",
+    "load_creation_skill",
+    "search_audio_assets",
+}
+WRITE_TOOLS = {
+    "patch_script_scenes",
+    "patch_canvas_nodes",
+    "run_audio_synthesis",
+    "sync_canvas_to_timeline",
+    "trigger_review_or_export",
+}
+TOOL_CN_NAME: dict[str, str] = {
+    "inspect_episode_state": "查看本集进度",
+    "read_canvas_selection": "读取选中卡片",
+    "load_creation_skill": "参考创作规范",
+    "search_audio_assets": "检索曲库素材",
+    "propose_director_plan": "整理导演方案",
+    "patch_script_scenes": "更新剧本场次",
+    "patch_canvas_nodes": "调整画布卡片",
+    "run_audio_synthesis": "提交音频生成",
+    "sync_canvas_to_timeline": "同步至时间轴",
+    "trigger_review_or_export": "质检与交付",
+}
+
+_CN_NUM = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
+
+
+def _is_chitchat_or_guidance(text: str) -> bool:
+    txt = text.strip()
+    low = txt.lower().strip("！!？?。.，,~～ ")
+    if not low:
+        return True
+    action_verbs = (
+        "修改", "压低", "加上", "配上", "挂", "搜", "查曲库", "合成", "生成",
+        "同步", "质检", "铺开", "导出", "初审", "复审", "终审", "定稿", "重配",
+        "盲听", "拆场", "新增场次", "删掉", "删除", "挑一首", "补齐", "物化",
+        "锁定", "锁住", "加锁", "解锁",
+    )
+    if any(v in txt for v in action_verbs):
+        return False
+    pure_greetings = {"你好", "您好", "hi", "hello", "hey", "在吗", "哈喽", "早安", "午安", "晚上好", "嗨"}
+    if low in pure_greetings:
+        return True
+    guidance_phrases = (
+        "你能做什么", "你会什么", "怎么用", "接下来干嘛", "下一步", "第一步做什么",
+        "帮我看看接下来做什么", "有什么功能", "新手引导", "怎么开始", "不知道干嘛",
+    )
+    if len(txt) <= 24 and any(p in txt for p in guidance_phrases):
+        return True
+    return False
+
+
+def _extract_target_scene_index(text: str) -> int | None:
+    m = re.search(r"第\s*(\d+)\s*场", text)
+    if m:
+        return int(m.group(1))
+    m_cn = re.search(r"第\s*([一二两三四五六七八九十])\s*场", text)
+    if m_cn:
+        return _CN_NUM.get(m_cn.group(1))
+    m_s = re.search(r"\b[sS](\d+)\b", text)
+    if m_s:
+        return int(m_s.group(1))
+    return None
+
+
+def _extract_search_query(text: str) -> str:
+    m_q = re.search(r"(?:有没有|找一下|搜一下|查一下|查查|搜索)([^\s，。,！!？?]{2,18}?)(?:的)?(?:bgm|配乐|音乐|音效|sfx|底噪)", text, flags=re.IGNORECASE)
+    if m_q and m_q.group(1).strip():
+        cand = m_q.group(1).strip().removeprefix("曲库里的").removeprefix("曲库里").removeprefix("里").strip()
+        if cand:
+            return cand
+    for kw in ("悬疑雨夜", "雨夜", "悬疑", "大提琴", "钢琴", "暴雨", "新闻", "欢快", "警笛", "钟表", "雷声", "咖啡馆", "脱口秀"):
+        if kw in text:
+            return kw
+    sfx_cue = _extract_sfx_cue(text)
+    if sfx_cue:
+        return sfx_cue
+    return text.strip()[:12]
+
+
+def _is_compound_search_and_attach(text: str) -> bool:
+    txt = text.strip()
+    low = txt.lower()
+    has_search = any(k in txt for k in ("找", "搜", "检索", "查", "曲库", "配乐库", "挑一首", "有没有")) and any(
+        k in low for k in ("bgm", "配乐", "音乐", "音效", "sfx", "底噪")
+    )
+    has_attach = any(k in txt for k in ("挂到", "挂在", "配到", "加到", "放到", "给第", "贴到", "绑到"))
+    return has_search and has_attach
+
+
+def _episode_quick_stats(ep_row: EpisodeRow | None) -> dict[str, Any]:
+    if ep_row is None:
+        return {"episode_title": "", "scene_count": 0, "take_count": 0, "missing_take_count": 0, "locked_count": 0, "scene_groups": []}
+    sc_groups: list[dict[str, Any]] = []
+    take_count = 0
+    missing_count = 0
+    locked_count = 0
+    if ep_row.canvas_graph_json:
+        cg = CanvasGraph.model_validate(ep_row.canvas_graph_json)
+        for n in cg.nodes:
+            if n.locked:
+                locked_count += 1
+            if n.type == CanvasNodeType.SCENE_GROUP_NODE:
+                sc_groups.append({"id": n.id, "title": str(n.data.get("title") or n.data.get("label") or n.id)})
+            elif n.type == CanvasNodeType.TAKE_COMPARE_NODE:
+                take_count += 1
+                if not list(n.data.get("takes") or []):
+                    missing_count += 1
+    script_scene_count = 0
+    if ep_row.script_ir_json:
+        script_scene_count = len((ep_row.script_ir_json or {}).get("scenes") or [])
+    return {
+        "episode_title": ep_row.title,
+        "scene_count": max(len(sc_groups), script_scene_count),
+        "take_count": take_count,
+        "missing_take_count": missing_count,
+        "locked_count": locked_count,
+        "scene_groups": sc_groups,
+    }
+
+
+def _build_suggested_actions(ep_stats: dict[str, Any], executed_tools: list[str], mode: str) -> list[dict[str, str]]:
+    take_count = int(ep_stats.get("take_count") or 0)
+    missing_count = int(ep_stats.get("missing_take_count") or 0)
+    if take_count == 0:
+        return [
+            {"label": "一键铺开全剧画布", "prompt": "一键铺开全剧画布", "mode": "execute"},
+            {"label": "查看本集剧本进度", "prompt": "帮我看看本集剧本进度和待办事项", "mode": "plan"},
+        ]
+    if missing_count > 0:
+        actions = [
+            {"label": f"生成缺失配音 ({missing_count} 处)", "prompt": "生成本集全部缺失音频", "mode": "execute"},
+            {"label": "挑一首配乐挂到第 1 场", "prompt": "先帮我查一下曲库里的氛围配乐，挑一首最搭的挂到第 1 场", "mode": "execute"},
+            {"label": "进入多轨剪辑台", "prompt": "增量同步画布至时间轴", "mode": "execute"},
+        ]
+        if "search_audio_assets" in executed_tools and "patch_canvas_nodes" in executed_tools:
+            return [actions[0], actions[2]]
+        return actions
+    return [
+        {"label": "增量同步进多轨剪辑台", "prompt": "增量同步画布至时间轴", "mode": "execute"},
+        {"label": "给第 1 场加氛围音效", "prompt": "先查一下曲库里的雨声或环境音效，挑一条挂到第 1 场", "mode": "execute"},
+        {"label": "运行广电响度质检", "prompt": "运行广电响度质检", "mode": "execute"},
+    ]
+
+
+def _summarize_observation(tool_name: str, res: dict[str, Any]) -> dict[str, Any]:
+    """Preserve real IDs & compact key fields so multi-turn ReAct LLM can act accurately."""
+    if not res.get("ok", True):
+        return {"tool": tool_name, "ok": False, "error": str(res.get("error") or "执行失败")}
+    if tool_name == "search_audio_assets":
+        return {
+            "tool": tool_name,
+            "ok": True,
+            "query": res.get("query"),
+            "local_assets": [
+                {
+                    "media_asset_id": a.get("media_asset_id"),
+                    "name": a.get("name"),
+                    "kind": a.get("kind"),
+                    "duration_ms": a.get("duration_ms"),
+                }
+                for a in (res.get("local_assets") or [])[:8]
+            ],
+            "plugin_hits": [
+                {
+                    "media_asset_id": h.get("media_asset_id") or h.get("id"),
+                    "name": h.get("name") or h.get("title"),
+                    "kind": h.get("kind"),
+                }
+                for h in (res.get("plugin_hits") or [])[:5]
+            ],
+        }
+    if tool_name == "inspect_episode_state":
+        return {
+            "tool": tool_name,
+            "ok": True,
+            "episode_title": res.get("episode_title"),
+            "scene_count": res.get("scene_count"),
+            "scenes": (res.get("scenes") or [])[:12],
+            "missing_take_count": res.get("missing_take_count"),
+            "locked_node_count": res.get("locked_node_count"),
+            "missing_take_node_ids": (res.get("missing_take_node_ids") or [])[:10],
+        }
+    if tool_name == "read_canvas_selection":
+        return {
+            "tool": tool_name,
+            "ok": True,
+            "nodes": (res.get("nodes") or [])[:15],
+            "scene_groups": (res.get("scene_groups") or [])[:10],
+        }
+    if tool_name == "load_creation_skill":
+        return {
+            "tool": tool_name,
+            "ok": True,
+            "skills": [
+                {"skill_id": s.get("skill_id"), "name": s.get("name"), "content_md": str(s.get("content_md") or "")[:360]}
+                for s in (res.get("skills") or [])[:3]
+            ],
+        }
+    return {"tool": tool_name, "ok": True, "summary": res.get("summary") or "已完成"}
+
+
 def _build_system_prompt(mode: str, summary_text: str | None) -> str:
     tools_desc = "\n".join(
         f"- {t.name} ({t.risk}): {t.description} 参数: {json.dumps(t.parameters_schema, ensure_ascii=False)}"
@@ -396,52 +618,62 @@ def _build_system_prompt(mode: str, summary_text: str | None) -> str:
     )
     ctx_block = f"\n历史压缩摘要：\n{summary_text}\n" if summary_text else ""
     return (
-        "你是 VoxStudio 的 AI 副导演（基于无限画布协作），职责是帮导演检查剧集、按 Skill 规范优化剧本、"
-        "对框选的画布卡片打局部补丁（绝不推倒重做）、调度后台音频合成与增量入轨。\n"
+        "你是 VoxStudio 的 AI 副导演，用温暖、简洁、创作者听得懂的中文沟通，严禁在 reply 里出现任何英文函数名或代码标识（如 inspect_episode_state、patch_canvas_nodes）。\n"
+        "你可以进行多轮推理（最多 20 步）：遇到需要「先查再改」的复合指令（例如先查曲库里有没有某类 BGM/音效再挂到第 X 场），"
+        "必须先在当前步调用只读工具（如 search_audio_assets、inspect_episode_state），拿到真实返回的 media_asset_id、scene_group_id 或 node_id 后，"
+        "在下一轮再调用 patch_canvas_nodes（使用 add_bgm_node 或 add_sfx_node 并填入真实 media_asset_id 与 target_node_id）。\n"
+        "若要一键铺开全剧画布，调用 patch_canvas_nodes 并传入 operations=[{\"op\":\"auto_layout\"}]。\n"
         f"{mode_hint}\n{ctx_block}"
         "可用导演工具（仅限这 10 个）：\n"
         f"{tools_desc}\n\n"
         "请严格只输出 JSON 对象：\n"
-        "{\"thought\":\"简短中文思考\",\"tool_calls\":[{\"name\":\"工具名\",\"arguments\":{}}],\"reply\":\"给导演看的中文回复\"}"
+        "{\"thought\":\"简短中文思考\",\"tool_calls\":[{\"name\":\"工具名\",\"arguments\":{}}],\"reply\":\"给创作者看的自然中文回复（不含英文工具名）\"}"
     )
 
 
 def _format_tool_reply(results: list[tuple[str, dict[str, Any]]], pending_approvals: list[dict[str, Any]]) -> str:
     lines: list[str] = []
     for name, res in results:
+        cn_name = TOOL_CN_NAME.get(name, "操作")
         if not res.get("ok", True):
-            lines.append(f"⚠️ {name}：{res.get('error') or '执行失败'}")
+            lines.append(f"⚠️ {cn_name}：{res.get('error') or '执行失败'}")
             continue
         if name == "inspect_episode_state":
             lines.append(
-                f"📊 当前剧集「{res.get('episode_title')}」（{res.get('review_stage')}）："
-                f"{res.get('scene_count')} 场、{res.get('canvas_take_count')} 张对白卡，"
-                f"缺音 {res.get('missing_take_count')} 处，已锁定 {res.get('locked_node_count')} 张卡片。"
+                f"当前剧集「{res.get('episode_title')}」共有 {res.get('scene_count')} 场、{res.get('canvas_take_count')} 张对白卡，"
+                f"缺音 {res.get('missing_take_count')} 处，已锁定保护 {res.get('locked_node_count')} 张卡片。"
             )
         elif name == "read_canvas_selection":
             locked_cnt = sum(1 for n in res.get("nodes", []) if n.get("locked"))
             lines.append(
-                f"🎯 已读取框选的 {res.get('selected_count')} 张画布卡片"
-                + (f"（含 {locked_cnt} 张已锁定保护卡）" if locked_cnt else "")
+                f"已读取你选中的 {res.get('selected_count')} 张卡片"
+                + (f"（其中 {locked_cnt} 张已加锁保护）" if locked_cnt else "")
                 + "。"
             )
         elif name == "load_creation_skill":
             names = [s.get("name") for s in res.get("skills", [])]
             lines.append(
-                f"📚 已加载创作规范：{'、'.join(names)}" if names else "📚 未匹配到特定 Skill，将按通用广电品质标准执行。"
+                f"已参考创作规范：{'、'.join(names)}" if names else "未匹配到特定规范，将按通用广电标准处理。"
             )
         elif name == "search_audio_assets":
-            loc = len(res.get("local_assets") or [])
-            plg = len(res.get("plugin_hits") or [])
-            lines.append(f"🔎 检索「{res.get('query')}」：本地媒资 {loc} 条，曲库插件 {plg} 条。")
+            loc = list(res.get("local_assets") or [])
+            plg = list(res.get("plugin_hits") or [])
+            if loc:
+                sample = "、".join(str(x.get("name") or "未命名") for x in loc[:3])
+                lines.append(f"在曲库里搜到 {len(loc)} 条相关素材：{sample}。")
+            elif plg:
+                sample = "、".join(str(x.get("name") or x.get("title") or "未命名") for x in plg[:3])
+                lines.append(f"在扩展曲库里搜到 {len(plg)} 条候选：{sample}。")
+            else:
+                lines.append(f"暂时没找到「{res.get('query')}」相关的本地素材，可以先用描述词生成或上传音频。")
         elif name == "propose_director_plan":
-            lines.append(f"📝 已生成方案卡：**{res.get('title')}**（共 {len(res.get('steps') or [])} 步）。")
-        elif name in {"patch_script_scenes", "patch_canvas_nodes", "sync_canvas_to_timeline", "trigger_review_or_export", "run_audio_synthesis"}:
+            lines.append(f"我整理了一套方案：**{res.get('title')}**（共 {len(res.get('steps') or [])} 步），确认后可一键执行。")
+        elif name in WRITE_TOOLS:
             if res.get("summary"):
-                lines.append(f"✅ {res['summary']}")
+                lines.append(f"{res['summary']}")
     for ap in pending_approvals:
-        lines.append(f"⏸ 已暂停等待确认：**{ap['title']}** — {ap['summary']}")
-    return "\n".join(lines) or "已完成分析。"
+        lines.append(f"需要你确认后再继续：**{ap['title']}** — {ap['summary']}")
+    return "\n".join(lines) or "已完成处理。"
 
 
 async def run_agent_turn(
@@ -516,21 +748,73 @@ async def run_agent_turn(
             branch = build_branch_messages(all_msgs, user_msg.message_id)
             summary_txt, recent_branch = compact_context_if_needed(ag_sess, branch)
 
-            # Snapshot canvas nodes lightly for context & heuristic planner
+            # Snapshot canvas nodes lightly for context, quick progress & heuristic planner
+            ep_row = await session.get(EpisodeRow, ag_sess.episode_id) if ag_sess.episode_id else None
+            ep_stats = _episode_quick_stats(ep_row)
             canvas_nodes_meta: list[dict[str, Any]] = []
-            if ag_sess.episode_id:
-                ep_row = await session.get(EpisodeRow, ag_sess.episode_id)
-                if ep_row and ep_row.canvas_graph_json:
-                    cg = CanvasGraph.model_validate(ep_row.canvas_graph_json)
-                    canvas_nodes_meta = [
-                        {
-                            "id": n.id,
-                            "type": n.type.value,
-                            "parent_id": n.parent_id,
-                            "locked": bool(n.locked),
-                        }
-                        for n in cg.nodes
-                    ]
+            if ep_row and ep_row.canvas_graph_json:
+                cg = CanvasGraph.model_validate(ep_row.canvas_graph_json)
+                canvas_nodes_meta = [
+                    {
+                        "id": n.id,
+                        "type": n.type.value,
+                        "parent_id": n.parent_id,
+                        "locked": bool(n.locked),
+                        "title": str(n.data.get("title") or n.data.get("label") or ""),
+                    }
+                    for n in cg.nodes
+                ]
+
+            # Chitchat / greeting / guidance fast path: zero tools, warm human reply + next-step buttons
+            if _is_chitchat_or_guidance(content):
+                suggested = _build_suggested_actions(ep_stats, [], ag_sess.mode)
+                sc_cnt = ep_stats["scene_count"]
+                tk_cnt = ep_stats["take_count"]
+                miss_cnt = ep_stats["missing_take_count"]
+                if tk_cnt == 0:
+                    prog_line = f"当前剧集「{ep_stats['episode_title']}」还没有铺开画布卡片。" if ep_stats["episode_title"] else "当前还没有打开具体剧集。"
+                    next_hint = "我可以先帮你一键铺开全剧画布，或者一起聊聊本集的创作思路。"
+                elif miss_cnt > 0:
+                    prog_line = f"当前「{ep_stats['episode_title']}」已排好 {sc_cnt} 个场次、{tk_cnt} 张对白卡，其中 {miss_cnt} 处还没生成配音。"
+                    next_hint = "你可以直接点下方按钮生成缺失配音、先找一首配乐挂到场次，也可以选中某张卡片让我改语气或加音效。"
+                else:
+                    prog_line = f"当前「{ep_stats['episode_title']}」的 {sc_cnt} 个场次配音已全部就绪！"
+                    next_hint = "你可以直接同步进多轨剪辑台精剪，或者选中场次继续补充氛围音效与空间混响。"
+                greeting_text = f"你好！我是你的 AI 副导演。\n{prog_line}{next_hint}"
+
+                assistant_msg = AgentMessageRow(
+                    message_id=f"amsg-{uuid.uuid4().hex[:10]}",
+                    session_id=ag_sess.session_id,
+                    parent_id=user_msg.message_id,
+                    role="assistant",
+                    content=greeting_text,
+                    selected_node_ids_json=sel_ids,
+                    tool_calls_json=[],
+                    tool_result_json={"suggested_actions": suggested},
+                    undo_snapshot_id=None,
+                    changed_node_ids_json=[],
+                    model_plugin_id="builtin-director",
+                    token_estimate=estimate_tokens(greeting_text),
+                    created_at=_utc_now(),
+                )
+                session.add(assistant_msg)
+                ag_sess.active_leaf_message_id = assistant_msg.message_id
+                ag_sess.status = "idle"
+                ag_sess.updated_at = _utc_now()
+                session.add(ag_sess)
+                await session.commit()
+
+                yield {"event": "assistant_message", "data": message_row_to_dto(assistant_msg)}
+                yield {
+                    "event": "done",
+                    "data": {
+                        "session": session_row_to_dto(ag_sess),
+                        "changed_node_ids": [],
+                        "approvals": [],
+                        "active_jobs": [],
+                    },
+                }
+                return
 
             # Light/heavy model routing
             chosen_llm = await select_llm_plugin_id(session, tier="heavy", requested=llm_plugin_id)
@@ -544,76 +828,6 @@ async def run_agent_turn(
                 },
             }
 
-            # Call real LLM plugin if available (non-mock); otherwise use deterministic director planner
-            planned_calls: list[dict[str, Any]] = []
-            llm_reply = ""
-            if chosen_llm and chosen_llm != "mock-llm":
-                try:
-                    sys_prompt = _build_system_prompt(ag_sess.mode, summary_txt)
-                    ctx_note = f"\n[当前画布框选节点ID: {sel_ids}]" if sel_ids else ""
-                    msgs_payload = [{"role": "system", "content": sys_prompt}]
-                    for bm in recent_branch[-6:]:
-                        if bm.role in {"user", "assistant"}:
-                            msgs_payload.append({"role": bm.role, "content": bm.content[:800]})
-                    msgs_payload[-1]["content"] = msgs_payload[-1]["content"] + ctx_note
-                    _, llm_res = await app_state.plugin_registry.invoke(
-                        session=session,
-                        capability=PluginCapability.LLM,
-                        payload={
-                            "messages": msgs_payload,
-                            "temperature": 0.2,
-                            "response_schema": {"type": "object"},
-                            "params": {"max_tokens": 2048},
-                        },
-                        plugin_id=chosen_llm,
-                        project_id=ag_sess.project_id,
-                        user_id=user.user_id if user else None,
-                    )
-                    parsed = _extract_json_obj(llm_res.get("parsed_json") or llm_res.get("content"))
-                    if parsed and isinstance(parsed.get("tool_calls"), list):
-                        planned_calls = [
-                            tc for tc in parsed["tool_calls"]
-                            if isinstance(tc, dict) and tc.get("name")
-                        ]
-                        llm_reply = str(parsed.get("reply") or "").strip()
-                except Exception:
-                    planned_calls = []
-
-            if not planned_calls:
-                planned_calls, llm_reply = _build_heuristic_actions(
-                    content,
-                    mode=ag_sess.mode,
-                    selected_node_ids=sel_ids,
-                    canvas_nodes=canvas_nodes_meta,
-                )
-            else:
-                # Guarantee actionable PlanCard in plan mode and concrete tool execution in execute mode
-                # when a real LLM stops after only calling read-only inspection tools.
-                h_calls, _ = _build_heuristic_actions(
-                    content,
-                    mode=ag_sess.mode,
-                    selected_node_ids=sel_ids,
-                    canvas_nodes=canvas_nodes_meta,
-                )
-                existing_names = {str(c.get("name") or "") for c in planned_calls}
-                if ag_sess.mode == "plan" and "propose_director_plan" not in existing_names:
-                    for hc in h_calls:
-                        if hc.get("name") == "propose_director_plan":
-                            planned_calls.append(hc)
-                elif ag_sess.mode == "execute":
-                    write_tools = {
-                        "patch_script_scenes",
-                        "patch_canvas_nodes",
-                        "run_audio_synthesis",
-                        "sync_canvas_to_timeline",
-                        "trigger_review_or_export",
-                    }
-                    if not (existing_names & write_tools):
-                        for hc in h_calls:
-                            if hc.get("name") in write_tools:
-                                planned_calls.append(hc)
-
-            # Execute planned tool calls sequentially with stop/steer & approval gates
             executed_results: list[tuple[str, dict[str, Any]]] = []
             pending_approvals: list[dict[str, Any]] = []
             all_changed_ids: list[str] = []
@@ -621,19 +835,11 @@ async def run_agent_turn(
             plan_card_payload: dict[str, Any] | None = None
             active_jobs: list[dict[str, Any]] = []
             stopped_early = False
+            llm_reply = ""
+            seen_call_keys: set[str] = set()
 
-            for tc in planned_calls[:6]:
-                if await controller.should_stop(agent_session_id):
-                    stopped_early = True
-                    break
-                steers = await controller.pop_steers(agent_session_id)
-                if steers:
-                    yield {"event": "steer_applied", "data": {"messages": steers}}
-
-                t_name = str(tc.get("name") or "")
-                t_args = dict(tc.get("arguments") or {})
-
-                # Check approval guard (paid batch, timeline overwrite, review stage, delivery pack)
+            async def _run_single_tool(t_name: str, t_args: dict[str, Any]) -> tuple[bool, dict[str, Any] | None]:
+                nonlocal last_undo_snapshot, plan_card_payload
                 must_approve, ap_title, ap_summary, ap_cost = await evaluate_approval_requirement(
                     session,
                     tool_name=t_name,
@@ -659,20 +865,15 @@ async def run_agent_turn(
                     await session.flush()
                     ap_dto = approval_row_to_dto(ap_row)
                     pending_approvals.append(ap_dto)
-                    yield {"event": "approval_required", "data": ap_dto}
-                    continue
+                    return True, ap_dto
 
-                # Plan mode hard guard against accidental write tool execution
-                if ag_sess.mode == "plan" and t_name in {
-                    "patch_script_scenes",
-                    "patch_canvas_nodes",
-                    "run_audio_synthesis",
-                    "sync_canvas_to_timeline",
-                    "trigger_review_or_export",
-                }:
-                    continue
+                if ag_sess.mode == "plan" and t_name in WRITE_TOOLS:
+                    return False, None
 
-                yield {"event": "tool_start", "data": {"name": t_name, "arguments": t_args}}
+                return False, {"__run__": True}
+
+            async def _exec_and_record(t_name: str, t_args: dict[str, Any]) -> dict[str, Any]:
+                nonlocal last_undo_snapshot, plan_card_payload
                 try:
                     t_res = await execute_tool(
                         t_name,
@@ -686,10 +887,7 @@ async def run_agent_turn(
                     )
                 except Exception as exc:
                     t_res = {"ok": False, "error": str(exc)}
-
                 executed_results.append((t_name, t_res))
-                yield {"event": "tool_result", "data": {"name": t_name, "result": t_res}}
-
                 if t_res.get("card_type") == "plan_card":
                     plan_card_payload = t_res
                 if t_res.get("undo_snapshot_id"):
@@ -697,20 +895,281 @@ async def run_agent_turn(
                 if t_res.get("changed_node_ids"):
                     changed = [str(x) for x in t_res["changed_node_ids"]]
                     all_changed_ids.extend(changed)
-                    yield {
-                        "event": "canvas_patch",
-                        "data": {
-                            "changed_node_ids": list(dict.fromkeys(changed)),
-                            "skipped_locked": list(t_res.get("skipped_locked") or []),
-                            "undo_snapshot_id": last_undo_snapshot,
-                        },
-                    }
                 if t_res.get("async") and t_res.get("job_id"):
-                    jinfo = {"job_id": t_res["job_id"], "status": t_res.get("status", "queued"), "summary": t_res.get("summary", "")}
-                    active_jobs.append(jinfo)
-                    yield {"event": "job_started", "data": jinfo}
+                    active_jobs.append(
+                        {"job_id": t_res["job_id"], "status": t_res.get("status", "queued"), "summary": t_res.get("summary", "")}
+                    )
+                return t_res
 
+            # 1) Multi-step ReAct loop with real LLM (up to MAX_REACT_STEPS = 20)
+            used_llm_react = False
+            if chosen_llm and chosen_llm != "mock-llm":
+                sys_prompt = _build_system_prompt(ag_sess.mode, summary_txt)
+                scene_desc = ", ".join(
+                    f"S{i + 1}={g['id']}({g['title']})" for i, g in enumerate(ep_stats.get("scene_groups") or [])
+                )
+                ctx_parts: list[str] = []
+                if sel_ids:
+                    ctx_parts.append(f"当前画布框选节点ID: {sel_ids}")
+                if scene_desc:
+                    ctx_parts.append(f"场次列表: {scene_desc}")
+                ctx_note = f"\n[{'；'.join(ctx_parts)}]" if ctx_parts else ""
+                react_messages: list[dict[str, str]] = [{"role": "system", "content": sys_prompt}]
+                for bm in recent_branch[-6:]:
+                    if bm.role in {"user", "assistant"}:
+                        react_messages.append({"role": bm.role, "content": bm.content[:800]})
+                react_messages[-1]["content"] = react_messages[-1]["content"] + ctx_note
+
+                for _step in range(MAX_REACT_STEPS):
+                    if await controller.should_stop(agent_session_id):
+                        stopped_early = True
+                        break
+                    steers = await controller.pop_steers(agent_session_id)
+                    if steers:
+                        yield {"event": "steer_applied", "data": {"messages": steers}}
+                        react_messages.append({"role": "user", "content": f"[导演中途补充指令] {'；'.join(steers)}"})
+
+                    try:
+                        _, llm_res = await app_state.plugin_registry.invoke(
+                            session=session,
+                            capability=PluginCapability.LLM,
+                            payload={
+                                "messages": react_messages,
+                                "temperature": 0.2,
+                                "response_schema": {"type": "object"},
+                                "params": {"max_tokens": 2048},
+                            },
+                            plugin_id=chosen_llm,
+                            project_id=ag_sess.project_id,
+                            user_id=user.user_id if user else None,
+                        )
+                        parsed = _extract_json_obj(llm_res.get("parsed_json") or llm_res.get("content"))
+                    except Exception:
+                        break
+
+                    if not parsed:
+                        break
+                    used_llm_react = True
+                    step_calls = [
+                        tc for tc in (parsed.get("tool_calls") or [])
+                        if isinstance(tc, dict) and tc.get("name")
+                    ]
+                    reply_cand = str(parsed.get("reply") or "").strip()
+                    if not step_calls:
+                        llm_reply = reply_cand
+                        break
+
+                    fresh_calls: list[dict[str, Any]] = []
+                    for tc in step_calls[:6]:
+                        t_name = str(tc.get("name") or "")
+                        t_args = dict(tc.get("arguments") or {})
+                        ck = f"{t_name}:{json.dumps(t_args, sort_keys=True, ensure_ascii=False)}"
+                        if ck in seen_call_keys:
+                            continue
+                        seen_call_keys.add(ck)
+                        fresh_calls.append({"name": t_name, "arguments": t_args})
+                    if not fresh_calls:
+                        if reply_cand:
+                            llm_reply = reply_cand
+                        break
+
+                    step_obs: list[dict[str, Any]] = []
+                    ran_write_or_plan = False
+                    paused_for_approval = False
+
+                    for tc in fresh_calls:
+                        if await controller.should_stop(agent_session_id):
+                            stopped_early = True
+                            break
+                        t_name = tc["name"]
+                        t_args = tc["arguments"]
+                        need_ap, ap_payload = await _run_single_tool(t_name, t_args)
+                        if need_ap and ap_payload is not None:
+                            paused_for_approval = True
+                            yield {"event": "approval_required", "data": ap_payload}
+                            continue
+                        if ap_payload is None:
+                            continue
+
+                        yield {"event": "tool_start", "data": {"name": t_name, "arguments": t_args}}
+                        t_res = await _exec_and_record(t_name, t_args)
+                        yield {"event": "tool_result", "data": {"name": t_name, "result": t_res}}
+                        if t_res.get("changed_node_ids"):
+                            yield {
+                                "event": "canvas_patch",
+                                "data": {
+                                    "changed_node_ids": list(dict.fromkeys(str(x) for x in t_res["changed_node_ids"])),
+                                    "skipped_locked": list(t_res.get("skipped_locked") or []),
+                                    "undo_snapshot_id": last_undo_snapshot,
+                                },
+                            }
+                        if t_res.get("async") and t_res.get("job_id"):
+                            yield {
+                                "event": "job_started",
+                                "data": {"job_id": t_res["job_id"], "status": t_res.get("status", "queued"), "summary": t_res.get("summary", "")},
+                            }
+                        step_obs.append(_summarize_observation(t_name, t_res))
+                        if t_name in WRITE_TOOLS or t_name == "propose_director_plan":
+                            ran_write_or_plan = True
+
+                    if stopped_early or paused_for_approval:
+                        if reply_cand:
+                            llm_reply = reply_cand
+                        break
+
+                    if step_obs and not ran_write_or_plan:
+                        react_messages.append(
+                            {
+                                "role": "assistant",
+                                "content": json.dumps(
+                                    {"thought": parsed.get("thought") or "", "tool_calls": fresh_calls, "reply": ""},
+                                    ensure_ascii=False,
+                                ),
+                            }
+                        )
+                        react_messages.append(
+                            {
+                                "role": "user",
+                                "content": "[工具观测结果]\n" + json.dumps(step_obs, ensure_ascii=False)[:4000]
+                                + "\n请基于上述真实返回结果（如 media_asset_id、scene_group_id）决定下一步操作或直接给出自然中文答复。",
+                            }
+                        )
+                        continue
+
+                    if reply_cand:
+                        llm_reply = reply_cand
+                    break
+
+            # 2) Deterministic Multi-Step Fallback (offline mock-llm or LLM failed before any tool ran)
+            if not executed_results and not pending_approvals and not (used_llm_react and llm_reply):
+                if _is_compound_search_and_attach(content):
+                    q = _extract_search_query(content)
+                    # Step 1: Search assets for REAL media_asset_id
+                    s_args = {"query": q}
+                    yield {"event": "tool_start", "data": {"name": "search_audio_assets", "arguments": s_args}}
+                    s_res = await _exec_and_record("search_audio_assets", s_args)
+                    yield {"event": "tool_result", "data": {"name": "search_audio_assets", "result": s_res}}
+
+                    local_assets = list(s_res.get("local_assets") or [])
+                    plugin_hits = list(s_res.get("plugin_hits") or [])
+                    picked = local_assets[0] if local_assets else (plugin_hits[0] if plugin_hits else None)
+                    picked_id = (picked or {}).get("media_asset_id") or (picked or {}).get("id")
+                    picked_name = str((picked or {}).get("name") or (picked or {}).get("title") or q)
+                    is_bgm = any(k in content.lower() for k in ("bgm", "配乐", "音乐"))
+
+                    scene_groups = [
+                        n for n in canvas_nodes_meta if n["type"] == CanvasNodeType.SCENE_GROUP_NODE.value
+                    ]
+                    target_idx = _extract_target_scene_index(content)
+                    target_group = (
+                        scene_groups[target_idx - 1]
+                        if (target_idx is not None and 1 <= target_idx <= len(scene_groups))
+                        else (scene_groups[0] if scene_groups else None)
+                    )
+                    target_node_id = (
+                        target_group["id"]
+                        if target_group
+                        else (sel_ids[0] if sel_ids else None)
+                    )
+                    if ag_sess.mode == "plan":
+                        plan_args = {
+                            "title": f"将「{picked_name}」挂到{'第 ' + str(target_idx) + ' 场' if target_idx else '目标场次'}",
+                            "summary": (
+                                f"已在曲库找到匹配素材「{picked_name}」，切换到执行模式后即可自动挂载。"
+                                if picked
+                                else f"曲库暂未检索到「{q}」的现成音频，建议先上传或生成后再挂载。"
+                            ),
+                            "steps": [
+                                {"label": f"检索「{q}」素材", "detail": f"命中 {len(local_assets) + len(plugin_hits)} 条候选", "tool": "search_audio_assets"},
+                                {"label": f"挂载{'配乐' if is_bgm else '音效'}「{picked_name}」", "detail": "直接写入对应场次画布，不改动已锁定卡片。", "tool": "patch_canvas_nodes"},
+                            ],
+                        }
+                        yield {"event": "tool_start", "data": {"name": "propose_director_plan", "arguments": plan_args}}
+                        p_res = await _exec_and_record("propose_director_plan", plan_args)
+                        yield {"event": "tool_result", "data": {"name": "propose_director_plan", "result": p_res}}
+                    else:
+                        # Step 2: Attach REAL found asset to requested scene
+                        patch_args = {
+                            "operations": [
+                                {
+                                    "op": "add_bgm_node" if is_bgm else "add_sfx_node",
+                                    "target_node_id": target_node_id,
+                                    "media_asset_id": picked_id,
+                                    "media_name": picked_name,
+                                    "label": picked_name,
+                                    "query": q,
+                                }
+                            ]
+                        }
+                        yield {"event": "tool_start", "data": {"name": "patch_canvas_nodes", "arguments": patch_args}}
+                        p_res = await _exec_and_record("patch_canvas_nodes", patch_args)
+                        yield {"event": "tool_result", "data": {"name": "patch_canvas_nodes", "result": p_res}}
+                        if p_res.get("changed_node_ids"):
+                            yield {
+                                "event": "canvas_patch",
+                                "data": {
+                                    "changed_node_ids": list(dict.fromkeys(str(x) for x in p_res["changed_node_ids"])),
+                                    "skipped_locked": list(p_res.get("skipped_locked") or []),
+                                    "undo_snapshot_id": last_undo_snapshot,
+                                },
+                            }
+                else:
+                    planned_calls, h_reply = _build_heuristic_actions(
+                        content,
+                        mode=ag_sess.mode,
+                        selected_node_ids=sel_ids,
+                        canvas_nodes=canvas_nodes_meta,
+                    )
+                    if h_reply and not llm_reply:
+                        llm_reply = h_reply
+                    for tc in planned_calls[:6]:
+                        if await controller.should_stop(agent_session_id):
+                            stopped_early = True
+                            break
+                        steers = await controller.pop_steers(agent_session_id)
+                        if steers:
+                            yield {"event": "steer_applied", "data": {"messages": steers}}
+                        t_name = str(tc.get("name") or "")
+                        t_args = dict(tc.get("arguments") or {})
+                        need_ap, ap_payload = await _run_single_tool(t_name, t_args)
+                        if need_ap and ap_payload is not None:
+                            yield {"event": "approval_required", "data": ap_payload}
+                            continue
+                        if ap_payload is None:
+                            continue
+                        yield {"event": "tool_start", "data": {"name": t_name, "arguments": t_args}}
+                        t_res = await _exec_and_record(t_name, t_args)
+                        yield {"event": "tool_result", "data": {"name": t_name, "result": t_res}}
+                        if t_res.get("changed_node_ids"):
+                            yield {
+                                "event": "canvas_patch",
+                                "data": {
+                                    "changed_node_ids": list(dict.fromkeys(str(x) for x in t_res["changed_node_ids"])),
+                                    "skipped_locked": list(t_res.get("skipped_locked") or []),
+                                    "undo_snapshot_id": last_undo_snapshot,
+                                },
+                            }
+                        if t_res.get("async") and t_res.get("job_id"):
+                            yield {
+                                "event": "job_started",
+                                "data": {"job_id": t_res["job_id"], "status": t_res.get("status", "queued"), "summary": t_res.get("summary", "")},
+                            }
+
+            # Refresh episode stats for contextual next-step suggestions
+            if ag_sess.episode_id:
+                ep_after = await session.get(EpisodeRow, ag_sess.episode_id)
+                ep_stats = _episode_quick_stats(ep_after)
+            suggested_actions = _build_suggested_actions(
+                ep_stats,
+                [n for n, _ in executed_results],
+                ag_sess.mode,
+            )
+
+            # Never let raw English tool names slip into visible reply
             final_text = llm_reply or _format_tool_reply(executed_results, pending_approvals)
+            for en_tool, cn_tool in TOOL_CN_NAME.items():
+                if en_tool in final_text:
+                    final_text = final_text.replace(en_tool, cn_tool)
             if stopped_early:
                 final_text = (final_text + "\n（已按你的指令中止后续步骤）").strip()
 
@@ -730,6 +1189,7 @@ async def run_agent_turn(
                     "jobs": active_jobs,
                     "approval_ids": [a["approval_id"] for a in pending_approvals],
                     "results": [{"name": n, "result": r} for n, r in executed_results],
+                    "suggested_actions": suggested_actions,
                 },
                 undo_snapshot_id=last_undo_snapshot,
                 changed_node_ids_json=list(dict.fromkeys(all_changed_ids)),

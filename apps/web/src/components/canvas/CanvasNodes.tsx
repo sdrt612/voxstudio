@@ -20,6 +20,7 @@ import {
   RotateCcw,
   Sparkles,
   StickyNote,
+  Unlock,
   Users,
   Volume2,
   X,
@@ -214,6 +215,14 @@ function SceneDirectorCardNodeView({ data }: NodeProps) {
   const s = card.summary;
   const isDimmed = Boolean(card.dimmed);
   const isHi = Boolean(card.highlighted);
+  const isCyanWave = isHi || s.pct === 100;
+  const durLabel =
+    s.totalDurationMs > 0
+      ? `${String(Math.floor(s.totalDurationMs / 60000)).padStart(2, "0")}:${String(
+          Math.floor((s.totalDurationMs % 60000) / 1000),
+        ).padStart(2, "0")}`
+      : "待配音";
+  const missingCount = Math.max(0, s.totalMat - s.readyCount);
 
   return (
     <div
@@ -221,52 +230,143 @@ function SceneDirectorCardNodeView({ data }: NodeProps) {
         e.stopPropagation();
         actions.enterScene(s.groupId);
       }}
-      className={`group w-[340px] cursor-pointer rounded-xl border bg-[#161920] p-3.5 shadow-[0_8px_28px_rgba(0,0,0,0.45)] transition-colors ${
+      className={`group relative w-[356px] cursor-pointer rounded-xl border bg-[#101724] p-4 transition-all ${
         isDimmed
-          ? "opacity-35 border-[#222631]"
+          ? "opacity-35 border-[#1a2434] shadow-[0_8px_24px_rgba(0,0,0,0.4)]"
           : isHi
-            ? "border-sky-400/80 ring-1 ring-sky-400/40"
-            : "border-[#272c38] hover:border-sky-400/65"
+            ? "border-cyan-400 shadow-[0_0_28px_rgba(34,211,238,0.28)]"
+            : "border-[#1f2a3d] shadow-[0_12px_36px_rgba(0,0,0,0.5)] hover:border-cyan-400/50"
       }`}
     >
+      {/* 4 cyan selection corner anchor dots matching flagship mockup */}
+      {isHi && !isDimmed && (
+        <>
+          <span className="pointer-events-none absolute -left-[3.5px] -top-[3.5px] h-[7px] w-[7px] rounded-[1px] bg-cyan-400 shadow-[0_0_8px_rgba(34,211,238,0.9)]" />
+          <span className="pointer-events-none absolute -right-[3.5px] -top-[3.5px] h-[7px] w-[7px] rounded-[1px] bg-cyan-400 shadow-[0_0_8px_rgba(34,211,238,0.9)]" />
+          <span className="pointer-events-none absolute -bottom-[3.5px] -left-[3.5px] h-[7px] w-[7px] rounded-[1px] bg-cyan-400 shadow-[0_0_8px_rgba(34,211,238,0.9)]" />
+          <span className="pointer-events-none absolute -bottom-[3.5px] -right-[3.5px] h-[7px] w-[7px] rounded-[1px] bg-cyan-400 shadow-[0_0_8px_rgba(34,211,238,0.9)]" />
+        </>
+      )}
+
       <Handle
         id="prev"
         type="target"
         position={Position.Left}
-        className="!h-2 !w-2 !border-[#161920] !bg-zinc-600 opacity-60"
+        className="!h-2.5 !w-2.5 !rounded-full !border-2 !border-[#101724] !bg-cyan-400/80"
       />
 
-      {/* Top row: Scene index + title + status + enter button */}
+      {/* Header Row: Title + Duration + Lock + Play + Drill-in */}
       <div className="flex items-center justify-between gap-2">
-        <div className="flex min-w-0 items-center gap-2">
-          <span className="shrink-0 rounded bg-sky-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-sky-300">
-            S{s.index}
+        <div className="flex min-w-0 items-center gap-1.5">
+          <span className="truncate text-[14px] font-semibold text-white">
+            S{s.index} · {s.title}
           </span>
-          <span className="truncate text-sm font-semibold text-zinc-100">{s.title}</span>
+          <span className="shrink-0 font-mono text-[11px] text-slate-400">• {durLabel}</span>
           <StatusLed status={s.status} />
         </div>
-        <button
-          type="button"
-          onClick={(e) => {
-            e.stopPropagation();
-            actions.enterScene(s.groupId);
-          }}
-          className="nodrag inline-flex shrink-0 items-center gap-1 rounded-md border border-[#2f3545] bg-[#1e222b] px-2 py-1 text-[10px] font-medium text-sky-300 transition hover:border-sky-400 hover:bg-sky-500/15 hover:text-white"
-        >
-          进入精调
-          <ArrowRight className="h-3 w-3" />
-        </button>
+        <div className="flex shrink-0 items-center gap-1">
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              actions.toggleLock(s.groupId);
+            }}
+            className={`nodrag flex h-6 w-6 items-center justify-center rounded-md border transition ${
+              s.locked
+                ? "border-amber-400/50 bg-amber-500/15 text-amber-300"
+                : "border-transparent text-slate-500 hover:border-[#243248] hover:bg-[#172133] hover:text-slate-200"
+            }`}
+            title={s.locked ? "已锁定（点击解锁）" : "锁定本场防误改"}
+          >
+            {s.locked ? <Lock className="h-3 w-3" /> : <Unlock className="h-3 w-3" />}
+          </button>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              void actions.auditionSelection([s.groupId]);
+            }}
+            className="nodrag flex h-6 w-6 items-center justify-center rounded-md bg-emerald-500/15 text-emerald-300 transition hover:bg-emerald-500/30"
+            title="实时串听本场"
+          >
+            <Play className="h-3 w-3 fill-current" />
+          </button>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              actions.enterScene(s.groupId);
+            }}
+            className="nodrag inline-flex h-6 shrink-0 items-center gap-0.5 rounded-md border border-[#243248] bg-[#162032] px-2 text-[10px] font-medium text-cyan-300 transition hover:border-cyan-400 hover:bg-cyan-500/15 hover:text-white"
+          >
+            精调
+            <ArrowRight className="h-2.5 w-2.5" />
+          </button>
+        </div>
       </div>
 
-      {/* Row 2: Appearing characters (wireless color dots) */}
+      {/* Subtitle + status pills */}
+      <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10px] text-slate-400">
+        <span>
+          第 {s.index} 场 · {s.dialogueCount} 句对白{s.isOmniScene ? " · 整场直出" : ""}
+        </span>
+        {s.pct === 100 && s.totalMat > 0 ? (
+          <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[9px] font-medium text-emerald-300">
+            已就绪
+          </span>
+        ) : missingCount > 0 ? (
+          <span className="rounded bg-cyan-500/12 px-1.5 py-0.5 text-[9px] font-medium text-cyan-300">
+            待配 {missingCount} 处
+          </span>
+        ) : null}
+        {s.qaIssueCount > 0 && (
+          <span className="rounded bg-rose-500/20 px-1.5 py-0.5 text-[9px] text-rose-300">
+            质检 {s.qaIssueCount}
+          </span>
+        )}
+        {s.openAnnotationCount > 0 && (
+          <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[9px] text-amber-300">
+            批注 {s.openAnnotationCount}
+          </span>
+        )}
+      </div>
+
+      {/* Mini Symmetric Acoustic Waveform Strip */}
+      <div
+        className={`relative mt-2.5 flex h-12 items-center justify-between gap-[2px] overflow-hidden rounded-lg border px-2.5 ${
+          isCyanWave
+            ? "border-cyan-400/35 bg-[#091320]"
+            : "border-[#1c2638] bg-[#0a101b]"
+        }`}
+      >
+        <span
+          className={`pointer-events-none absolute inset-x-0 top-1/2 h-px ${
+            isCyanWave ? "bg-cyan-400/20" : "bg-slate-600/20"
+          }`}
+        />
+        {isHi && !isDimmed && (
+          <span className="pointer-events-none absolute bottom-1 top-1 left-[28%] w-[1.5px] bg-cyan-300 shadow-[0_0_8px_rgba(34,211,238,0.95)]" />
+        )}
+        {s.waveBars.map((amp, idx) => (
+          <span
+            key={idx}
+            style={{ height: `${Math.max(14, Math.round(amp * 82))}%` }}
+            className={`w-[2.5px] shrink-0 rounded-full ${
+              isCyanWave ? "bg-cyan-400/90" : "bg-slate-600/75"
+            }`}
+          />
+        ))}
+      </div>
+
+      {/* Wireless Character Pills Row */}
       <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
         {s.characters.length === 0 ? (
-          <span className="text-[10px] text-zinc-500">暂无出场角色</span>
+          <span className="text-[10px] text-slate-500">暂无出场角色</span>
         ) : (
-          s.characters.slice(0, 6).map((ch) => (
+          s.characters.slice(0, 5).map((ch) => (
             <span
               key={ch.name}
-              className="inline-flex items-center gap-1 rounded-full border px-1.5 py-0.5 text-[10px]"
+              className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium"
               style={{
                 borderColor: ch.color.border,
                 backgroundColor: ch.color.bg,
@@ -278,100 +378,55 @@ function SceneDirectorCardNodeView({ data }: NodeProps) {
                 style={{ backgroundColor: ch.color.hex }}
               />
               {ch.name}
-              <span className="opacity-65">{ch.count}</span>
             </span>
           ))
         )}
-        {s.characters.length > 6 && (
-          <span className="text-[10px] text-zinc-500">+{s.characters.length - 6}</span>
-        )}
-      </div>
-
-      {/* Row 3: Atmosphere & counts */}
-      <div className="mt-2.5 flex flex-wrap items-center gap-1.5 text-[10px]">
-        {s.atmosphereSummary.fxLabels.map((fx, i) => (
+        {s.atmosphereSummary.fxLabels.slice(0, 1).map((fx, i) => (
           <span
             key={`fx-${i}`}
-            className="inline-flex items-center gap-1 rounded bg-purple-500/15 px-1.5 py-0.5 text-purple-300"
+            className="inline-flex items-center gap-0.5 rounded-full bg-purple-500/15 px-2 py-0.5 text-[10px] text-purple-300"
           >
             <Sparkles className="h-2.5 w-2.5" />
             {fx}
           </span>
         ))}
         {s.atmosphereSummary.bgmLabel && (
-          <span className="inline-flex items-center gap-1 rounded bg-cyan-500/15 px-1.5 py-0.5 text-cyan-300">
+          <span className="inline-flex items-center gap-0.5 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] text-emerald-300">
             <Music className="h-2.5 w-2.5" />
             {s.atmosphereSummary.bgmLabel.replace(/^配乐[:：]\s*/, "")}
           </span>
         )}
-        {s.atmosphereSummary.roomToneLabel && (
-          <span className="inline-flex items-center gap-1 rounded bg-zinc-700/45 px-1.5 py-0.5 text-zinc-300">
-            底噪
-          </span>
-        )}
-        {s.sfxCount > 0 && (
-          <span className="rounded bg-[#1f2430] px-1.5 py-0.5 text-zinc-300">
-            SFX · {s.sfxCount}
-          </span>
-        )}
         {s.stickyCount > 0 && (
-          <span className="inline-flex items-center gap-0.5 rounded bg-yellow-500/15 px-1.5 py-0.5 text-yellow-300">
+          <span className="inline-flex items-center gap-0.5 rounded-full bg-yellow-500/15 px-1.5 py-0.5 text-[10px] text-yellow-300">
             <StickyNote className="h-2.5 w-2.5" />
             {s.stickyCount}
           </span>
         )}
-        {s.qaIssueCount > 0 && (
-          <span
-            className="inline-flex items-center gap-0.5 rounded bg-rose-500/20 px-1.5 py-0.5 text-rose-300"
-            title={`${s.qaIssueCount} 句 ASR 质检异常`}
-          >
-            ASR {s.qaIssueCount}
-          </span>
-        )}
-        {s.openAnnotationCount > 0 && (
-          <span
-            className="inline-flex items-center gap-0.5 rounded bg-amber-500/20 px-1.5 py-0.5 text-amber-300"
-            title={`${s.openAnnotationCount} 条未关闭审片批注`}
-          >
-            批注 {s.openAnnotationCount}
-          </span>
-        )}
       </div>
 
-      {/* Footer: Readiness progress + duration + Play scene */}
-      <div className="mt-3 flex items-center gap-2 border-t border-[#222631] pt-2.5">
-        <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-[#252934]">
-          <div
-            className={`h-full transition-all ${s.pct === 100 ? "bg-emerald-400" : "bg-sky-400"}`}
-            style={{ width: `${s.pct}%` }}
-          />
+      {/* Story Excerpt: SFX cue + up to 2 dialogue lines */}
+      {(s.sfxSummary || s.previewLines.length > 0) && (
+        <div className="mt-2.5 space-y-1 border-t border-[#1b2435] pt-2 text-[11px] leading-relaxed text-slate-300">
+          {s.sfxSummary && (
+            <div className="truncate text-slate-400">
+              <span className="font-medium text-amber-300/90">音效：</span>
+              {s.sfxSummary}
+            </div>
+          )}
+          {s.previewLines.slice(0, 2).map((ln, idx) => (
+            <div key={idx} className="truncate">
+              <span className="font-medium text-cyan-200">{ln.speaker}：</span>
+              <span className="text-slate-300">“{ln.text}”</span>
+            </div>
+          ))}
         </div>
-        <span className="shrink-0 font-mono text-[10px] text-zinc-300">
-          {s.readyCount}/{s.totalMat} · {s.dialogueCount}句
-          {s.isOmniScene ? "·直出" : ""}
-          {s.totalDurationMs > 0
-            ? ` · ${String(Math.floor(s.totalDurationMs / 60000)).padStart(2, "0")}:${String(Math.floor((s.totalDurationMs % 60000) / 1000)).padStart(2, "0")}`
-            : ""}
-        </span>
-        <button
-          type="button"
-          onClick={(e) => {
-            e.stopPropagation();
-            void actions.auditionSelection([s.groupId]);
-          }}
-          className="nodrag inline-flex shrink-0 items-center gap-1 rounded bg-emerald-500/20 px-2 py-0.5 text-[10px] font-medium text-emerald-300 transition hover:bg-emerald-500/35"
-          title="实时串听本场（含 FX 与锚定音效）"
-        >
-          <Play className="h-2.5 w-2.5" />
-          试听本场
-        </button>
-      </div>
+      )}
 
       <Handle
         id="next"
         type="source"
         position={Position.Right}
-        className="!h-2 !w-2 !border-[#161920] !bg-zinc-600 opacity-60"
+        className="!h-2.5 !w-2.5 !rounded-full !border-2 !border-[#101724] !bg-cyan-400/80"
       />
     </div>
   );

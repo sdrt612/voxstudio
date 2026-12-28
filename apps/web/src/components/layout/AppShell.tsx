@@ -311,7 +311,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               : "成员";
 
   return (
-    <div className="flex h-dvh min-h-0 overflow-hidden bg-[#0e0f12] text-zinc-100">
+    <div className="flex h-dvh min-h-0 overflow-hidden bg-[#0a0f18] text-slate-100">
       <audio
         ref={audioRef}
         onEnded={() => setIsPlaying(false)}
@@ -322,7 +322,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
       {/* Unified Collapsible / Expandable Sidebar — Consistent across ALL routes */}
       <aside
-        className={`relative z-40 flex shrink-0 flex-col border-r border-[#22252f] bg-[#111317] transition-[width] duration-200 ease-out ${
+        className={`relative z-40 flex shrink-0 flex-col border-r border-[#1e293b] bg-[#0c121d] transition-[width] duration-200 ease-out ${
           sidebarExpanded ? "w-[220px]" : "w-[52px]"
         }`}
       >
