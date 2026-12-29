@@ -12,6 +12,7 @@ import type {
   PluginConfigUpdate,
   ProjectMode,
   QuickPromptTemplate,
+  SandboxStatus,
   SkillCategory,
   SystemPromptTemplate,
   TimelineJSON,
@@ -366,6 +367,10 @@ export const agentApi = {
       content: string;
       parent_id?: string | null;
       selected_node_ids?: string[];
+      selected_clip_ids?: string[];
+      playhead_ms?: number | null;
+      active_route?: string | null;
+      attached_asset_ids?: string[];
       mode?: AgentSessionMode;
       llm_plugin_id?: string | null;
     },
@@ -378,6 +383,86 @@ export const agentApi = {
       onEvent,
       signal,
     ),
+  getSandboxStatus: () => requestJson<SandboxStatus>("/api/v1/sandbox/status"),
+  resetSandbox: () =>
+    requestJson<SandboxStatus>("/api/v1/sandbox/reset", { method: "POST" }),
+  getEpisodePlan: (episodeId: string) =>
+    requestJson<{
+      episode_id: string;
+      workspace_revision: number;
+      plan_md: string;
+    }>(`/api/v1/episodes/${encodeURIComponent(episodeId)}/plan`),
+  updateEpisodePlan: (episodeId: string, planMd: string) =>
+    requestJson<{
+      episode_id: string;
+      workspace_revision: number;
+      plan_md: string;
+    }>(`/api/v1/episodes/${encodeURIComponent(episodeId)}/plan`, {
+      method: "PUT",
+      body: JSON.stringify({ plan_md: planMd }),
+    }),
+  applyAgentOutput: (
+    sessionId: string,
+    payload: {
+      episode_id: string;
+      asset_id: string;
+      mode: "replace_clip" | "new_take" | "new_track";
+      target_node_id?: string | null;
+      target_clip_id?: string | null;
+      track_type?: "dialogue_main" | "dialogue_overlap" | "sfx_anchored" | "bgm" | "room_tone";
+      start_ms?: number;
+    },
+  ) =>
+    requestJson<{
+      ok: boolean;
+      mode: string;
+      episode_id: string;
+      workspace_revision: number;
+      snapshot_id: string;
+      changed_node_ids: string[];
+      changed_clip_ids: string[];
+    }>(`/api/v1/agent/sessions/${encodeURIComponent(sessionId)}/apply-output`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  streamSandboxRunLogs: async (
+    sessionId: string,
+    runId: string,
+    onEvent: (event: string, data: Record<string, unknown>) => void,
+    signal?: AbortSignal,
+  ) => {
+    const resp = await fetch(
+      `/api/v1/agent/sessions/${encodeURIComponent(sessionId)}/runs/${encodeURIComponent(runId)}/logs`,
+      { method: "GET", credentials: "include", signal },
+    );
+    if (!resp.ok || !resp.body) return;
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const blocks = buffer.split("\n\n");
+      buffer = blocks.pop() ?? "";
+      for (const blk of blocks) {
+        const lines = blk.split("\n");
+        let evtName = "log";
+        let dataLine = "";
+        for (const ln of lines) {
+          if (ln.startsWith("event:")) evtName = ln.slice(6).trim();
+          else if (ln.startsWith("data:")) dataLine += ln.slice(5).trim();
+        }
+        if (dataLine) {
+          try {
+            onEvent(evtName, JSON.parse(dataLine) as Record<string, unknown>);
+          } catch {
+            // ignore malformed sse frame
+          }
+        }
+      }
+    }
+  },
   steerAgentRun: (sessionId: string, payload: { action: "steer" | "stop"; message?: string }) =>
     requestJson<{ ok: boolean; action: string }>(
       `/api/v1/agent/sessions/${encodeURIComponent(sessionId)}/steer`,

@@ -15,6 +15,7 @@ export interface StoreUserPreferences {
   keybindings: Record<string, string>;
   editor_prefs: {
     sidebar_expanded?: boolean;
+    ai_panel_open?: boolean;
     default_magnetic?: boolean;
     default_playback_rate?: number;
     clip_editor_height?: number;
@@ -89,6 +90,24 @@ interface VoxStudioState {
   setActiveSelection: (projectId: string | null, episodeId: string | null) => void;
   hydrateActiveSelection: () => void;
 
+  // v5 Audio AI IDE global collaboration slice
+  aiPanelOpen: boolean;
+  setAiPanelOpen: (open: boolean) => void;
+  selectedCanvasNodes: Array<{ id: string; label: string; locked?: boolean }>;
+  setSelectedCanvasNodes: (nodes: Array<{ id: string; label: string; locked?: boolean }>) => void;
+  timelinePlayheadMs: number;
+  setTimelinePlayheadMs: (ms: number) => void;
+  activePlanMd: string | null;
+  setActivePlanMd: (md: string | null) => void;
+  workspaceRefreshNonce: number;
+  lastChangedNodeIds: string[];
+  lastChangedClipIds: string[];
+  notifyWorkspaceUpdated: (payload: {
+    changedNodeIds?: string[];
+    changedClipIds?: string[];
+    planMd?: string | null;
+  }) => void;
+
   // Private-Cloud Auth & Cloud-Roamed Personal Preferences
   currentUser: StoreAuthUser | null;
   authMode: "single_user" | "strict";
@@ -142,8 +161,44 @@ const MAX_HISTORY = 30;
 export const useVoxStore = create<VoxStudioState>((set) => ({
   activeProjectId: null,
   activeEpisodeId: null,
+  aiPanelOpen: false,
+  setAiPanelOpen: (open) => {
+    if (typeof window !== "undefined") {
+      try {
+        window.localStorage.setItem("voxstudio.ai_panel.open", open ? "1" : "0");
+      } catch {
+        // ignore storage errors
+      }
+    }
+    set((s) => ({
+      aiPanelOpen: open,
+      preferences: {
+        ...s.preferences,
+        editor_prefs: {
+          ...s.preferences.editor_prefs,
+          ai_panel_open: open,
+        },
+      },
+    }));
+  },
+  selectedCanvasNodes: [],
+  setSelectedCanvasNodes: (nodes) => set({ selectedCanvasNodes: nodes }),
+  timelinePlayheadMs: 0,
+  setTimelinePlayheadMs: (ms) => set({ timelinePlayheadMs: ms }),
+  activePlanMd: null,
+  setActivePlanMd: (md) => set({ activePlanMd: md }),
+  workspaceRefreshNonce: 0,
+  lastChangedNodeIds: [],
+  lastChangedClipIds: [],
+  notifyWorkspaceUpdated: ({ changedNodeIds = [], changedClipIds = [], planMd }) =>
+    set((s) => ({
+      workspaceRefreshNonce: s.workspaceRefreshNonce + 1,
+      lastChangedNodeIds: changedNodeIds,
+      lastChangedClipIds: changedClipIds,
+      activePlanMd: planMd !== undefined ? planMd : s.activePlanMd,
+    })),
   currentUser: null,
-  authMode: "single_user",
+  authMode: "strict",
   needsSetup: false,
   preferences: {
     keybindings_preset: "default",

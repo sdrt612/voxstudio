@@ -33,6 +33,13 @@ from .tools import (
     evaluate_approval_requirement,
     execute_tool,
 )
+from .atomic_tools import (
+    ATOMIC_TOOL_MAP,
+    ATOMIC_TOOL_SPECS,
+    execute_atomic_tool,
+    to_openai_tool_defs,
+)
+from .workspace_mirror import mirror_episode_to_workspace
 
 
 def _utc_now() -> datetime:
@@ -401,12 +408,14 @@ def _build_heuristic_actions(
     return calls, ""
 
 
-MAX_REACT_STEPS = 20
+MAX_REACT_STEPS = 12
 READ_ONLY_TOOLS = {
     "inspect_episode_state",
     "read_canvas_selection",
     "load_creation_skill",
     "search_audio_assets",
+    "read_file",
+    "inspect_audio",
 }
 WRITE_TOOLS = {
     "patch_script_scenes",
@@ -414,6 +423,10 @@ WRITE_TOOLS = {
     "run_audio_synthesis",
     "sync_canvas_to_timeline",
     "trigger_review_or_export",
+    "edit_file",
+    "run_bash",
+    "vox_ai",
+    "apply_to_studio",
 }
 TOOL_CN_NAME: dict[str, str] = {
     "inspect_episode_state": "查看本集进度",
@@ -426,6 +439,13 @@ TOOL_CN_NAME: dict[str, str] = {
     "run_audio_synthesis": "提交音频生成",
     "sync_canvas_to_timeline": "同步至时间轴",
     "trigger_review_or_export": "质检与交付",
+    "read_file": "读取工作区文件",
+    "edit_file": "编辑工作区文件",
+    "run_bash": "沙箱音频处理",
+    "vox_ai": "调用 AI 与音效库",
+    "inspect_audio": "音频质检测试",
+    "apply_to_studio": "原子回写工程",
+    "request_approval": "请求审批确认",
 }
 
 _CN_NUM = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
@@ -684,13 +704,21 @@ async def run_agent_turn(
     content: str,
     parent_id: str | None = None,
     selected_node_ids: list[str] | None = None,
+    selected_clip_ids: list[str] | None = None,
+    playhead_ms: int | None = None,
+    active_route: str | None = None,
+    attached_asset_ids: list[str] | None = None,
     mode_override: str | None = None,
     llm_plugin_id: str | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """Run one Agent Harness turn and yield structured SSE event dicts."""
     controller: AgentRunController = app_state.agent_run_controller
     sel_ids = [str(x) for x in (selected_node_ids or []) if str(x).strip()]
+    sel_clip_ids = [str(x) for x in (selected_clip_ids or []) if str(x).strip()]
+    attached_ids = [str(x) for x in (attached_asset_ids or []) if str(x).strip()]
     uid = user.user_id if user else "usr-admin-seed"
+    sandbox_enabled = bool(getattr(app_state.settings, "sandbox_enabled", False))
+    max_steps = int(getattr(app_state.settings, "agent_max_react_steps", MAX_REACT_STEPS) or MAX_REACT_STEPS)
 
     await controller.start(agent_session_id)
     try:
@@ -831,6 +859,8 @@ async def run_agent_turn(
             executed_results: list[tuple[str, dict[str, Any]]] = []
             pending_approvals: list[dict[str, Any]] = []
             all_changed_ids: list[str] = []
+            audio_outputs: list[dict[str, Any]] = []
+            sandbox_runs: list[dict[str, Any]] = []
             last_undo_snapshot: str | None = None
             plan_card_payload: dict[str, Any] | None = None
             active_jobs: list[dict[str, Any]] = []
@@ -838,8 +868,38 @@ async def run_agent_turn(
             llm_reply = ""
             seen_call_keys: set[str] = set()
 
+            if sandbox_enabled and ag_sess.episode_id and hasattr(app_state, "sandbox_manager"):
+                try:
+                    await mirror_episode_to_workspace(session, app_state, uid, ag_sess.episode_id)
+                except Exception:
+                    pass
+
             async def _run_single_tool(t_name: str, t_args: dict[str, Any]) -> tuple[bool, dict[str, Any] | None]:
                 nonlocal last_undo_snapshot, plan_card_payload
+                if t_name in ATOMIC_TOOL_MAP:
+                    if t_name == "request_approval":
+                        ap_row = AgentApprovalRow(
+                            approval_id=f"apr-{uuid.uuid4().hex[:10]}",
+                            session_id=ag_sess.session_id,
+                            tool_name=str(t_args.get("tool_name") or "vox_ai"),
+                            title=str(t_args.get("title") or "请确认执行"),
+                            summary=str(t_args.get("summary") or ""),
+                            arguments_json=dict(t_args.get("arguments") or {}),
+                            estimated_cost_json=dict(t_args.get("estimated_cost") or {}),
+                            status="pending",
+                            requested_by=uid,
+                            created_at=_utc_now(),
+                        )
+                        session.add(ap_row)
+                        await session.flush()
+                        ap_dto = approval_row_to_dto(ap_row)
+                        pending_approvals.append(ap_dto)
+                        return True, ap_dto
+                    if ag_sess.mode == "plan" and t_name in {"edit_file", "run_bash", "vox_ai", "apply_to_studio"}:
+                        if not (t_name == "vox_ai" and str(t_args.get("action") or "") == "sfx_search"):
+                            return False, None
+                    return False, {"__run__": True}
+
                 must_approve, ap_title, ap_summary, ap_cost = await evaluate_approval_requirement(
                     session,
                     tool_name=t_name,
@@ -875,33 +935,59 @@ async def run_agent_turn(
             async def _exec_and_record(t_name: str, t_args: dict[str, Any]) -> dict[str, Any]:
                 nonlocal last_undo_snapshot, plan_card_payload
                 try:
-                    t_res = await execute_tool(
-                        t_name,
-                        t_args,
-                        session=session,
-                        app_state=app_state,
-                        user=user,
-                        project_id=ag_sess.project_id,
-                        episode_id=ag_sess.episode_id,
-                        selected_node_ids=sel_ids,
-                    )
+                    if t_name in ATOMIC_TOOL_MAP and sandbox_enabled:
+                        t_res = await execute_atomic_tool(
+                            t_name,
+                            t_args,
+                            session=session,
+                            app_state=app_state,
+                            user=user,
+                            session_id=ag_sess.session_id,
+                            episode_id=ag_sess.episode_id,
+                        )
+                    else:
+                        t_res = await execute_tool(
+                            t_name,
+                            t_args,
+                            session=session,
+                            app_state=app_state,
+                            user=user,
+                            project_id=ag_sess.project_id,
+                            episode_id=ag_sess.episode_id,
+                            selected_node_ids=sel_ids,
+                        )
                 except Exception as exc:
                     t_res = {"ok": False, "error": str(exc)}
                 executed_results.append((t_name, t_res))
                 if t_res.get("card_type") == "plan_card":
                     plan_card_payload = t_res
-                if t_res.get("undo_snapshot_id"):
-                    last_undo_snapshot = str(t_res["undo_snapshot_id"])
+                if t_res.get("undo_snapshot_id") or t_res.get("snapshot_id"):
+                    last_undo_snapshot = str(t_res.get("undo_snapshot_id") or t_res.get("snapshot_id"))
                 if t_res.get("changed_node_ids"):
                     changed = [str(x) for x in t_res["changed_node_ids"]]
                     all_changed_ids.extend(changed)
+                if t_res.get("media_asset_id") and t_res.get("preview_url"):
+                    audio_outputs.append({
+                        "media_asset_id": t_res["media_asset_id"],
+                        "preview_url": t_res["preview_url"],
+                        "duration_ms": int(t_res.get("duration_ms") or 0),
+                        "output_path": t_res.get("output_path"),
+                        "label": str(t_args.get("params", {}).get("text") if isinstance(t_args.get("params"), dict) else "")[:24] or "AI 生成音频",
+                    })
+                if t_res.get("run_id"):
+                    sandbox_runs.append({
+                        "run_id": t_res["run_id"],
+                        "background": bool(t_res.get("background")),
+                        "status": t_res.get("status") or ("succeeded" if t_res.get("ok") else "failed"),
+                        "command": str(t_args.get("command") or "")[:120],
+                    })
                 if t_res.get("async") and t_res.get("job_id"):
                     active_jobs.append(
                         {"job_id": t_res["job_id"], "status": t_res.get("status", "queued"), "summary": t_res.get("summary", "")}
                     )
                 return t_res
 
-            # 1) Multi-step ReAct loop with real LLM (up to MAX_REACT_STEPS = 20)
+            # 1) Multi-step ReAct loop with real LLM (supports native tool_calls + JSON fallback)
             used_llm_react = False
             if chosen_llm and chosen_llm != "mock-llm":
                 sys_prompt = _build_system_prompt(ag_sess.mode, summary_txt)
@@ -909,18 +995,29 @@ async def run_agent_turn(
                     f"S{i + 1}={g['id']}({g['title']})" for i, g in enumerate(ep_stats.get("scene_groups") or [])
                 )
                 ctx_parts: list[str] = []
+                if active_route:
+                    ctx_parts.append(f"当前页面: {active_route}")
                 if sel_ids:
                     ctx_parts.append(f"当前画布框选节点ID: {sel_ids}")
+                if sel_clip_ids:
+                    ctx_parts.append(f"当前时间轴选中片段ID: {sel_clip_ids}")
+                if playhead_ms is not None:
+                    ctx_parts.append(f"当前播放头位置: {playhead_ms}ms")
+                if attached_ids:
+                    ctx_parts.append(f"用户拖入附件素材ID: {attached_ids}")
                 if scene_desc:
                     ctx_parts.append(f"场次列表: {scene_desc}")
                 ctx_note = f"\n[{'；'.join(ctx_parts)}]" if ctx_parts else ""
-                react_messages: list[dict[str, str]] = [{"role": "system", "content": sys_prompt}]
+                react_messages: list[dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
                 for bm in recent_branch[-6:]:
                     if bm.role in {"user", "assistant"}:
                         react_messages.append({"role": bm.role, "content": bm.content[:800]})
                 react_messages[-1]["content"] = react_messages[-1]["content"] + ctx_note
 
-                for _step in range(MAX_REACT_STEPS):
+                available_specs = list(TOOL_SPECS) + (list(ATOMIC_TOOL_SPECS) if sandbox_enabled else [])
+                openai_tools = to_openai_tool_defs(available_specs)
+
+                for _step in range(max_steps):
                     if await controller.should_stop(agent_session_id):
                         stopped_early = True
                         break
@@ -936,6 +1033,7 @@ async def run_agent_turn(
                             payload={
                                 "messages": react_messages,
                                 "temperature": 0.2,
+                                "tools": openai_tools,
                                 "response_schema": {"type": "object"},
                                 "params": {"max_tokens": 2048},
                             },
@@ -943,7 +1041,18 @@ async def run_agent_turn(
                             project_id=ag_sess.project_id,
                             user_id=user.user_id if user else None,
                         )
-                        parsed = _extract_json_obj(llm_res.get("parsed_json") or llm_res.get("content"))
+                        native_tcs = [
+                            tc for tc in (llm_res.get("tool_calls") or [])
+                            if isinstance(tc, dict) and tc.get("name")
+                        ]
+                        if native_tcs:
+                            parsed = {
+                                "thought": "",
+                                "tool_calls": native_tcs,
+                                "reply": str(llm_res.get("content") or "").strip(),
+                            }
+                        else:
+                            parsed = _extract_json_obj(llm_res.get("parsed_json") or llm_res.get("content"))
                     except Exception:
                         break
 
@@ -994,6 +1103,27 @@ async def run_agent_turn(
                         yield {"event": "tool_start", "data": {"name": t_name, "arguments": t_args}}
                         t_res = await _exec_and_record(t_name, t_args)
                         yield {"event": "tool_result", "data": {"name": t_name, "result": t_res}}
+                        if t_name == "vox_ai" and t_res.get("requires_approval") and t_res.get("approval_id"):
+                            ap_row = await session.get(AgentApprovalRow, t_res["approval_id"])
+                            if ap_row is not None:
+                                ap_dto = approval_row_to_dto(ap_row)
+                                pending_approvals.append(ap_dto)
+                                paused_for_approval = True
+                                yield {"event": "approval_required", "data": ap_dto}
+                        if t_res.get("media_asset_id") and t_res.get("preview_url"):
+                            yield {"event": "audio_output_ready", "data": audio_outputs[-1]}
+                        if t_name == "run_bash" and t_res.get("run_id"):
+                            yield {"event": "sandbox_log", "data": sandbox_runs[-1]}
+                        if t_name == "apply_to_studio" and t_res.get("ok"):
+                            yield {
+                                "event": "workspace_updated",
+                                "data": {
+                                    "changed_node_ids": list(t_res.get("changed_node_ids") or []),
+                                    "changed_clip_ids": list(t_res.get("changed_clip_ids") or []),
+                                    "workspace_revision": t_res.get("new_revision"),
+                                    "plan_md": t_res.get("plan_md"),
+                                },
+                            }
                         if t_res.get("changed_node_ids"):
                             yield {
                                 "event": "canvas_patch",
@@ -1190,6 +1320,8 @@ async def run_agent_turn(
                     "approval_ids": [a["approval_id"] for a in pending_approvals],
                     "results": [{"name": n, "result": r} for n, r in executed_results],
                     "suggested_actions": suggested_actions,
+                    "audio_outputs": audio_outputs,
+                    "sandbox_runs": sandbox_runs,
                 },
                 undo_snapshot_id=last_undo_snapshot,
                 changed_node_ids_json=list(dict.fromkeys(all_changed_ids)),
@@ -1387,6 +1519,7 @@ async def undo_agent_message_snapshot(
     ep.canvas_graph_json = dict(data["canvas_graph"]) if data.get("canvas_graph") is not None else None
     ep.timeline_json = dict(data["timeline_json"]) if data.get("timeline_json") is not None else None
     ep.version = int(ep.version or 1) + 1
+    ep.workspace_revision = int(ep.workspace_revision or 1) + 1
     ep.updated_at = _utc_now()
     session.add(ep)
     record_audit_log(

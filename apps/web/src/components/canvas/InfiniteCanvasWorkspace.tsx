@@ -55,7 +55,6 @@ import {
 import { useRouter, useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import { AgentDrawer } from "@/components/agent/AgentDrawer";
 import { EpisodeWorkflowBar } from "@/components/layout/EpisodeWorkflowBar";
 import { api, type AsyncJobDTO, type CanvasDiffSummary } from "@/lib/api";
 import { SCENE_PRESET_SPECS, webAudioEngine, type ScenePresetName } from "@/lib/audio-engine/WebAudioEngine";
@@ -1857,7 +1856,7 @@ function InfiniteCanvasInner() {
             </button>
             <button
               type="button"
-              onClick={() => setAgentOpen((v) => !v)}
+              onClick={() => setAgentOpen(!agentOpen)}
               className={`inline-flex h-7 items-center gap-1 rounded-md border px-2.5 text-[11px] font-medium transition ${
                 agentOpen
                   ? "border-teal-400/70 bg-teal-500/20 text-teal-200"
@@ -1969,7 +1968,94 @@ function InfiniteCanvasInner() {
               }}
             />
           ) : (
-            <div className="relative min-w-0 flex-1 bg-[#0a0f18]">
+            <div
+              className="relative min-w-0 flex-1 bg-[#0a0f18]"
+              onDragOver={(e) => {
+                if (Array.from(e.dataTransfer.types).includes("Files")) {
+                  e.preventDefault();
+                }
+              }}
+              onDrop={(e) => {
+                const file = e.dataTransfer.files?.[0];
+                if (!file || !/\.(wav|mp3|flac|m4a|ogg|aac)$/i.test(file.name) || !projectId) return;
+                e.preventDefault();
+                void (async () => {
+                  try {
+                    const fd = new FormData();
+                    fd.append("file", file);
+                    fd.append("name", file.name.replace(/\.[^.]+$/, "") || "本地音频");
+                    fd.append("kind", "sfx");
+                    fd.append("project_id", projectId);
+                    const asset = await api.uploadMediaFile(fd);
+                    const pos = rf.screenToFlowPosition({ x: e.clientX, y: e.clientY });
+                    const targetTake = inspectorNodeId
+                      ? nodes.find((n) => n.id === inspectorNodeId && n.type === "take_compare_node")
+                      : undefined;
+                    if (targetTake) {
+                      const prevData = (targetTake.data ?? {}) as Record<string, unknown>;
+                      const prevTakes = Array.isArray(prevData.takes)
+                        ? (prevData.takes as Array<Record<string, unknown>>)
+                        : [];
+                      const newTake = {
+                        take_id: `take-up-${Date.now().toString(36)}`,
+                        plugin_id: "human-upload",
+                        media_asset_id: asset.media_asset_id,
+                        duration_ms: asset.duration_ms,
+                        emotion_tag: String(prevData.emotion_tag ?? "neutral"),
+                        speed_factor: 1.0,
+                        params: { source: "local_upload", filename: file.name },
+                        created_at: new Date().toISOString(),
+                      };
+                      pushHistory();
+                      setNodes((nds) =>
+                        nds.map((n) =>
+                          n.id === targetTake.id
+                            ? {
+                                ...n,
+                                data: {
+                                  ...prevData,
+                                  takes: [...prevTakes, newTake],
+                                  active_take_id: newTake.take_id,
+                                  media_asset_id: asset.media_asset_id,
+                                  duration_ms: asset.duration_ms,
+                                },
+                              }
+                            : n,
+                        ),
+                      );
+                      setNodeStatuses((prev) => ({ ...prev, [targetTake.id]: "ready" }));
+                      flash(`已上传本地音频并追加为新 Take（原 Take 已保留）：${asset.name}`);
+                    } else {
+                      const newId = `sfx-up-${Date.now().toString(36)}`;
+                      pushHistory();
+                      setNodes((nds) => [
+                        ...nds,
+                        {
+                          id: newId,
+                          type: "music_sfx_node",
+                          position: pos,
+                          data: {
+                            label: asset.name,
+                            title: asset.name,
+                            track_type: "sfx_anchored",
+                            media_asset_id: asset.media_asset_id,
+                            media_name: asset.name,
+                            duration_ms: asset.duration_ms,
+                            gain_db: -3.0,
+                            generated_by: "human",
+                            parent_id: activeSceneGroupId ?? null,
+                          },
+                        },
+                      ]);
+                      setNodeStatuses((prev) => ({ ...prev, [newId]: "ready" }));
+                      flash(`已拖入本地音频素材节点：${asset.name}`);
+                    }
+                  } catch (err) {
+                    setError(err instanceof Error ? err.message : "拖拽上传音频失败");
+                  }
+                })();
+              }}
+            >
               <ReactFlow
                 nodes={
                   aiHighlightIds.size > 0
@@ -2156,21 +2242,6 @@ function InfiniteCanvasInner() {
                 setInspectorNodeId(null);
                 setHighlightFxId(null);
               }}
-            />
-          )}
-
-          {agentOpen && (
-            <AgentDrawer
-              open={agentOpen}
-              onClose={() => setAgentOpen(false)}
-              projectId={projectId}
-              episodeId={episodeId}
-              initialSessionId={agentSessionIdParam}
-              selectedNodes={selectedAgentNodes}
-              onCanvasPatched={handleCanvasPatched}
-              onEpisodeRestored={() => reloadCanvasInPlace()}
-              onActiveJobsChange={handleActiveJobsChange}
-              onAuditionSelection={() => void auditionSelection()}
             />
           )}
         </CanvasCtx.Provider>

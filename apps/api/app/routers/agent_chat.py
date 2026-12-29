@@ -80,8 +80,22 @@ class SendAgentMessageRequest(BaseModel):
     content: str = Field(min_length=1, max_length=8000)
     parent_id: str | None = None
     selected_node_ids: list[str] = Field(default_factory=list)
+    selected_clip_ids: list[str] = Field(default_factory=list)
+    playhead_ms: int | None = None
+    active_route: str | None = None
+    attached_asset_ids: list[str] = Field(default_factory=list)
     mode: Literal["plan", "execute"] | None = None
     llm_plugin_id: str | None = None
+
+
+class ApplyAgentOutputRequest(BaseModel):
+    episode_id: str
+    asset_id: str
+    mode: Literal["replace_clip", "new_take", "new_track"]
+    target_node_id: str | None = None
+    target_clip_id: str | None = None
+    track_type: Literal["dialogue_main", "dialogue_overlap", "sfx_anchored", "bgm", "room_tone"] = "sfx_anchored"
+    start_ms: int = Field(default=0, ge=0)
 
 
 class SteerRequest(BaseModel):
@@ -314,6 +328,10 @@ async def send_agent_message_sse(
             content=payload.content,
             parent_id=payload.parent_id,
             selected_node_ids=payload.selected_node_ids,
+            selected_clip_ids=payload.selected_clip_ids,
+            playhead_ms=payload.playhead_ms,
+            active_route=payload.active_route,
+            attached_asset_ids=payload.attached_asset_ids,
             mode_override=payload.mode,
             llm_plugin_id=payload.llm_plugin_id,
         ):
@@ -579,6 +597,187 @@ async def quick_start_from_prompt(
         "session_id": ag_sess.session_id,
         "canvas_url": f"/canvas?projectId={proj_id}&episodeId={ep_id}&agentSessionId={ag_sess.session_id}",
         "script_url": f"/script?projectId={proj_id}&episodeId={ep_id}",
+    }
+
+
+@router.get("/sessions/{session_id}/runs/{run_id}/logs")
+async def stream_sandbox_run_logs(
+    session_id: str,
+    run_id: str,
+    request: Request,
+    session: AsyncSession = Depends(get_db_session),
+    user: AuthenticatedUser | None = Depends(get_optional_user),
+) -> StreamingResponse:
+    """Stream real-time logs & progress for a background sandbox run_bash execution."""
+    import asyncio as _asyncio
+
+    ag_sess = await session.get(AgentSessionRow, session_id)
+    if ag_sess is None:
+        raise HTTPException(status_code=404, detail="Agent session not found")
+    await _check_session_access(session, ag_sess, user)
+
+    runs_map = getattr(request.app.state, "sandbox_runs", {}) or {}
+    run_obj = runs_map.get(run_id)
+    if run_obj is None or run_obj.session_id != session_id:
+        raise HTTPException(status_code=404, detail=f"Sandbox run '{run_id}' not found")
+
+    async def _gen() -> AsyncIterator[str]:
+        for past in list(run_obj.logs):
+            yield f"event: {past.get('event', 'log')}\ndata: {json.dumps(past, ensure_ascii=False)}\n\n"
+        if run_obj.status != "running":
+            return
+        q: _asyncio.Queue[dict[str, Any] | None] = _asyncio.Queue(maxsize=200)
+        run_obj.subscribers.append(q)
+        try:
+            while True:
+                try:
+                    evt = await _asyncio.wait_for(q.get(), timeout=30.0)
+                except TimeoutError:
+                    yield ": keepalive\n\n"
+                    continue
+                if evt is None:
+                    break
+                yield f"event: {evt.get('event', 'log')}\ndata: {json.dumps(evt, ensure_ascii=False)}\n\n"
+        finally:
+            if q in run_obj.subscribers:
+                run_obj.subscribers.remove(q)
+
+    return StreamingResponse(
+        _gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@router.post("/sessions/{session_id}/apply-output")
+async def apply_agent_audio_output(
+    session_id: str,
+    payload: ApplyAgentOutputRequest,
+    session: AsyncSession = Depends(get_db_session),
+    user: AuthenticatedUser | None = Depends(require_creator_role()),
+) -> dict[str, Any]:
+    """One-click apply a generated sandbox audio asset to canvas/timeline (non-destructive snapshot + Take preserve)."""
+    from ..harness.tools import create_episode_snapshot
+    from ..models.tables import MediaAssetRow
+
+    ag_sess = await session.get(AgentSessionRow, session_id)
+    if ag_sess is None:
+        raise HTTPException(status_code=404, detail="Agent session not found")
+    await _check_session_access(session, ag_sess, user, write=True)
+
+    ep = await session.get(EpisodeRow, payload.episode_id)
+    if ep is None:
+        raise HTTPException(status_code=404, detail="Episode not found")
+    asset = await session.get(MediaAssetRow, payload.asset_id)
+    if asset is None:
+        raise HTTPException(status_code=404, detail="MediaAsset not found")
+
+    snap = await create_episode_snapshot(
+        session,
+        ep,
+        label=f"[agent_apply_output] {payload.mode} {asset.name}",
+        created_by=user.username if user else "director",
+    )
+
+    changed_node_ids: list[str] = []
+    changed_clip_ids: list[str] = []
+    now_iso = _utc_now().isoformat()
+
+    if payload.mode == "new_take":
+        canvas = dict(ep.canvas_graph_json or {"episode_id": ep.episode_id, "nodes": [], "edges": []})
+        nodes = list(canvas.get("nodes") or [])
+        target_id = payload.target_node_id
+        updated = False
+        for idx, n in enumerate(nodes):
+            if n.get("id") == target_id or (not target_id and n.get("type") == "take_compare_node"):
+                if n.get("locked"):
+                    raise HTTPException(status_code=403, detail=f"节点 {n.get('id')} 已锁定，禁止修改")
+                data = dict(n.get("data") or {})
+                takes = list(data.get("takes") or [])
+                new_take_id = f"take-ai-{uuid.uuid4().hex[:6]}"
+                takes.append({
+                    "take_id": new_take_id,
+                    "plugin_id": "sandbox-agent",
+                    "media_asset_id": asset.media_asset_id,
+                    "duration_ms": int(asset.duration_ms or 0),
+                    "emotion_tag": str(data.get("emotion_tag") or "neutral"),
+                    "speed_factor": 1.0,
+                    "params": {"source": "agent_output"},
+                    "created_at": now_iso,
+                })
+                data["takes"] = takes
+                data["active_take_id"] = new_take_id
+                data["media_asset_id"] = asset.media_asset_id
+                data["duration_ms"] = int(asset.duration_ms or 0)
+                nodes[idx] = {**n, "data": data}
+                changed_node_ids.append(str(n.get("id")))
+                updated = True
+                break
+        if not updated:
+            raise HTTPException(status_code=404, detail="未找到可追加 Take 的目标对白卡片")
+        canvas["nodes"] = nodes
+        ep.canvas_graph_json = canvas
+
+    elif payload.mode == "replace_clip":
+        tl = dict(ep.timeline_json or {"episode_id": ep.episode_id, "sample_rate": 48000, "bit_depth": 24, "is_magnetic": True, "tracks": []})
+        tracks = list(tl.get("tracks") or [])
+        replaced = False
+        for ti, tr in enumerate(tracks):
+            clips = list(tr.get("clips") or [])
+            for ci, cl in enumerate(clips):
+                if cl.get("clip_id") == payload.target_clip_id or (not payload.target_clip_id and ti == 0 and ci == 0):
+                    if tr.get("locked") or cl.get("locked"):
+                        raise HTTPException(status_code=403, detail=f"轨道/片段 {cl.get('clip_id')} 已锁定，禁止替换")
+                    clips[ci] = {
+                        **cl,
+                        "media_asset_id": asset.media_asset_id,
+                        "duration_ms": int(asset.duration_ms or cl.get("duration_ms") or 1000),
+                    }
+                    tracks[ti] = {**tr, "clips": clips}
+                    changed_clip_ids.append(str(cl.get("clip_id")))
+                    replaced = True
+                    break
+            if replaced:
+                break
+        if not replaced:
+            raise HTTPException(status_code=404, detail="未找到目标时间轴片段")
+        tl["tracks"] = tracks
+        ep.timeline_json = tl
+
+    elif payload.mode == "new_track":
+        tl = dict(ep.timeline_json or {"episode_id": ep.episode_id, "sample_rate": 48000, "bit_depth": 24, "is_magnetic": True, "tracks": []})
+        tracks = list(tl.get("tracks") or [])
+        new_tid = f"tr-ai-{uuid.uuid4().hex[:6]}"
+        new_cid = f"cl-ai-{uuid.uuid4().hex[:6]}"
+        tracks.append({
+            "track_id": new_tid,
+            "name": asset.name[:16] or "AI 音轨",
+            "track_type": payload.track_type,
+            "clips": [{
+                "clip_id": new_cid,
+                "media_asset_id": asset.media_asset_id,
+                "start_ms": payload.start_ms,
+                "duration_ms": max(100, int(asset.duration_ms or 1000)),
+                "gain_db": -6.0 if payload.track_type in {"sfx_anchored", "bgm", "room_tone"} else 0.0,
+            }],
+        })
+        changed_clip_ids.append(new_cid)
+        tl["tracks"] = tracks
+        ep.timeline_json = tl
+
+    ep.version = int(ep.version or 1) + 1
+    ep.workspace_revision = int(ep.workspace_revision or 1) + 1
+    ep.updated_at = _utc_now()
+    session.add(ep)
+    await session.commit()
+    return {
+        "ok": True,
+        "mode": payload.mode,
+        "episode_id": ep.episode_id,
+        "workspace_revision": ep.workspace_revision,
+        "snapshot_id": snap.snapshot_id,
+        "changed_node_ids": changed_node_ids,
+        "changed_clip_ids": changed_clip_ids,
     }
 
 

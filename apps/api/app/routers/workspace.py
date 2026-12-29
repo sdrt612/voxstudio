@@ -315,6 +315,7 @@ async def save_canvas(
     graph = payload.model_copy(update={"episode_id": episode_id})
     ep.canvas_graph_json = dict(graph.model_dump(mode="json"))
     ep.version = int(ep.version or 1) + 1
+    ep.workspace_revision = int(ep.workspace_revision or 1) + 1
     ep.updated_at = _utc_now()
     session.add(ep)
     await session.commit()
@@ -734,6 +735,7 @@ async def save_timeline(
     tl = payload.model_copy(update={"episode_id": episode_id})
     ep.timeline_json = dict(tl.model_dump(mode="json"))
     ep.version = int(ep.version or 1) + 1
+    ep.workspace_revision = int(ep.workspace_revision or 1) + 1
     ep.updated_at = _utc_now()
     session.add(ep)
     await session.commit()

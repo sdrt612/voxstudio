@@ -3,6 +3,7 @@
 import {
   AudioLines,
   BookMarked,
+  Bot,
   FolderKanban,
   Home,
   Keyboard,
@@ -25,6 +26,7 @@ import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 
+import { AgentDrawer } from "@/components/agent/AgentDrawer";
 import {
   api,
   getPreviewAudioUrl,
@@ -80,6 +82,13 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     activeProjectId,
     activeEpisodeId,
     hydrateActiveSelection,
+    aiPanelOpen,
+    setAiPanelOpen,
+    selectedCanvasNodes,
+    selectedClipIds,
+    timelinePlayheadMs,
+    notifyWorkspaceUpdated,
+    preferences,
     currentUser: authUser,
     authMode,
     needsSetup,
@@ -97,16 +106,62 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     hydrateActiveSelection();
   }, [hydrateActiveSelection]);
 
-  // FIX: Read sidebar expanded state ONCE on mount and keep it consistent across ALL routes!
+  // Hydrate sidebar & AI panel preference ONCE on mount (default AI panel hidden for zero-AI 100% width)
   useEffect(() => {
     try {
       const saved = window.localStorage.getItem(SIDEBAR_STORAGE_KEY);
       if (saved === "1") setSidebarExpanded(true);
       else if (saved === "0") setSidebarExpanded(false);
+      const savedAi = window.localStorage.getItem("voxstudio.ai_panel.open");
+      if (savedAi === "1") setAiPanelOpen(true);
+      else if (savedAi === "0") setAiPanelOpen(false);
     } catch {
       // Ignore storage access errors
     }
-  }, []);
+  }, [setAiPanelOpen]);
+
+  const toggleAiPanel = () => {
+    const next = !aiPanelOpen;
+    setAiPanelOpen(next);
+    if (authUser) {
+      void api
+        .updateMyPreferences({
+          keybindings_preset: preferences.keybindings_preset,
+          keybindings: preferences.keybindings,
+          editor_prefs: {
+            ...preferences.editor_prefs,
+            ai_panel_open: next,
+          },
+        })
+        .catch(() => undefined);
+    }
+  };
+
+  // Global Ctrl/Cmd + K shortcut to toggle right AI panel
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        const cur = useVoxStore.getState().aiPanelOpen;
+        const next = !cur;
+        setAiPanelOpen(next);
+        if (authUser) {
+          void api
+            .updateMyPreferences({
+              keybindings_preset: preferences.keybindings_preset,
+              keybindings: preferences.keybindings,
+              editor_prefs: {
+                ...preferences.editor_prefs,
+                ai_panel_open: next,
+              },
+            })
+            .catch(() => undefined);
+        }
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [authUser, preferences, setAiPanelOpen]);
 
   const toggleSidebar = () => {
     setSidebarExpanded((prev) => {
@@ -140,6 +195,12 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   typeof me.preferences.editor_prefs?.sidebar_expanded === "boolean"
                 ) {
                   setSidebarExpanded(me.preferences.editor_prefs.sidebar_expanded);
+                }
+                if (
+                  window.localStorage.getItem("voxstudio.ai_panel.open") === null &&
+                  typeof me.preferences.editor_prefs?.ai_panel_open === "boolean"
+                ) {
+                  setAiPanelOpen(me.preferences.editor_prefs.ai_panel_open);
                 }
               } catch {
                 // ignore
@@ -659,7 +720,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </div>
       </aside>
 
-      {/* Main Content Area */}
+      {/* Main Content Area (100% width when AI panel is collapsed!) */}
       <main
         className={
           isFullBleed
@@ -669,6 +730,46 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       >
         {children}
       </main>
+
+      {/* Single Global Collapsible Right AI Producer Panel (Ctrl/Cmd + K) */}
+      {!isStandaloneRoute && aiPanelOpen && (
+        <div className="h-dvh shrink-0">
+          <AgentDrawer
+            open={aiPanelOpen}
+            onClose={() => toggleAiPanel()}
+            projectId={activeProjectId ?? ""}
+            episodeId={activeEpisodeId ?? ""}
+            selectedNodes={selectedCanvasNodes}
+            selectedClipIds={selectedClipIds}
+            playheadMs={timelinePlayheadMs}
+            activeRoute={pathname}
+            onCanvasPatched={(changedIds) => {
+              notifyWorkspaceUpdated({ changedNodeIds: changedIds });
+            }}
+            onEpisodeRestored={() => {
+              notifyWorkspaceUpdated({});
+            }}
+          />
+        </div>
+      )}
+
+      {/* Floating AI Panel Toggle Pill (when collapsed) */}
+      {!isStandaloneRoute && !aiPanelOpen && (
+        <button
+          type="button"
+          onClick={() => toggleAiPanel()}
+          className={`fixed right-5 z-40 inline-flex items-center gap-1.5 rounded-full border border-violet-500/40 bg-[#151a26]/95 px-3 py-1.5 text-[11px] font-medium text-violet-200 shadow-xl backdrop-blur transition hover:border-cyan-400/60 hover:text-white ${
+            playingAssetId ? "bottom-16" : "bottom-4"
+          }`}
+          title="打开 AI 制作人面板 (Ctrl/Cmd + K)"
+        >
+          <Bot className="h-3.5 w-3.5 text-cyan-400" />
+          <span>AI 制作人</span>
+          <span className="rounded bg-[#0d111a] px-1 py-0.5 font-mono text-[9px] text-zinc-400">
+            ⌘K
+          </span>
+        </button>
+      )}
 
       {/* Floating Global Opus Preview Pill */}
       {playingAssetId && (
@@ -740,7 +841,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               登录
             </button>
             <p className="text-[10px] text-zinc-500">
-              当前为单机免登模式；生产环境可设 AUTH_MODE=strict 强制登录
+              使用用户名与密码登录；14 天 HttpOnly 会话保护
             </p>
           </form>
         </div>

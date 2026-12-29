@@ -18,6 +18,7 @@ from ..core.security import (
 )
 from ..models.tables import AgentApprovalRow, AgentMessageRow, AgentSessionRow
 from .tools import TOOL_SPECS, evaluate_approval_requirement, execute_tool
+from .atomic_tools import ATOMIC_TOOL_MAP, ATOMIC_TOOL_SPECS, execute_atomic_tool
 
 
 def _utc_now() -> datetime:
@@ -51,10 +52,15 @@ async def handle_mcp_request(
         return {"jsonrpc": "2.0", "id": rpc_id, "result": {}}
 
     if method == "tools/list":
+        expose_atomic = bool(
+            params.get("include_atomic")
+            or getattr(getattr(app_state, "settings", None), "sandbox_expose_mcp", False)
+        )
+        specs = list(TOOL_SPECS) + (list(ATOMIC_TOOL_SPECS) if expose_atomic else [])
         tools_out: list[dict[str, Any]] = []
-        for t in TOOL_SPECS:
+        for t in specs:
             schema = copy.deepcopy(t.parameters_schema)
-            if t.requires_approval:
+            if t.requires_approval or t.name in {"apply_to_studio", "vox_ai"}:
                 props = dict(schema.get("properties") or {})
                 props["confirm"] = {
                     "type": "boolean",
@@ -84,6 +90,45 @@ async def handle_mcp_request(
         sel_ids = arguments.get("selected_node_ids")
 
         try:
+            if name in ATOMIC_TOOL_MAP:
+                if name in {"apply_to_studio", "vox_ai"} and not confirm:
+                    is_sfx_search = name == "vox_ai" and str(arguments.get("action") or "") == "sfx_search"
+                    if not is_sfx_search:
+                        return {
+                            "jsonrpc": "2.0",
+                            "id": rpc_id,
+                            "result": {
+                                "content": [{
+                                    "type": "text",
+                                    "text": json.dumps({
+                                        "ok": False,
+                                        "status": "approval_required",
+                                        "requires_approval": True,
+                                        "message": "该原子操作涉及付费生成或正式落库，请在用户确认后传 confirm: true 重试。",
+                                    }, ensure_ascii=False),
+                                }],
+                                "isError": False,
+                            },
+                        }
+                res = await execute_atomic_tool(
+                    name,
+                    arguments,
+                    session=session,
+                    app_state=app_state,
+                    user=user,
+                    session_id=str(arguments.get("session_id") or "mcp-session"),
+                    episode_id=ep_id,
+                    approved=confirm,
+                )
+                return {
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "result": {
+                        "content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False)}],
+                        "isError": not bool(res.get("ok", True)),
+                    },
+                }
+
             must_approve, ap_title, ap_summary, ap_cost = await evaluate_approval_requirement(
                 session,
                 tool_name=name,

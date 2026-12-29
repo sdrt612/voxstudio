@@ -277,6 +277,7 @@ export function TimelineWorkspace() {
     webAudioEngine.resetLoudnessStats();
     setPlaying(false);
     setPlayheadMs(0);
+    useVoxStore.getState().setTimelinePlayheadMs(0);
     setTakeMenu(null);
     setCtxMenu(null);
     setRenderResult(null);
@@ -307,6 +308,25 @@ export function TimelineWorkspace() {
       })
       .catch((err) => flash(err instanceof Error ? err.message : "加载时间轴失败", true));
   }, [episodeId, resetTimelineHistory, flash]);
+
+  // Publish playhead position when paused/scrubbed & reload on global AI workspace updates
+  const workspaceRefreshNonce = useVoxStore((s) => s.workspaceRefreshNonce);
+  const seenTlRefreshRef = useRef(workspaceRefreshNonce);
+  useEffect(() => {
+    if (!playing) {
+      useVoxStore.getState().setTimelinePlayheadMs(playheadMs);
+    }
+  }, [playheadMs, playing]);
+
+  useEffect(() => {
+    if (!episodeId || workspaceRefreshNonce === seenTlRefreshRef.current) return;
+    seenTlRefreshRef.current = workspaceRefreshNonce;
+    void api.getTimeline(episodeId).then((tl) => {
+      resetTimelineHistory(tl);
+      setTlHydratedVer((v) => v + 1);
+      flash("已同步 AI 制作人更新的时间轴");
+    }).catch(() => undefined);
+  }, [episodeId, workspaceRefreshNonce, resetTimelineHistory, flash]);
 
   useEffect(() => {
     const active = busy && jobProgress && jobProgress.status !== "succeeded" && jobProgress.status !== "failed";
@@ -836,7 +856,7 @@ export function TimelineWorkspace() {
     flash(`未找到「${searchQuery}」`, true);
   };
 
-  const handleUploadAudio = async (file: File) => {
+  const handleUploadAudio = async (file: File, insertAtPlayhead = true) => {
     setBusy(true);
     try {
       const form = new FormData();
@@ -845,7 +865,16 @@ export function TimelineWorkspace() {
       form.append("project_id", projectId);
       const asset = await api.uploadMediaFile(form);
       setMediaAssets((prev) => [asset, ...prev]);
-      flash(`已上传素材：${asset.name}`);
+      if (insertAtPlayhead && timelinePresent) {
+        handleDropAsset(
+          selectedTrackId || timelinePresent.tracks[0]?.track_id || "",
+          playheadRef.current,
+          asset,
+        );
+        flash(`已上传并插入光标处：${asset.name}`);
+      } else {
+        flash(`已上传素材：${asset.name}`);
+      }
     } catch (err) {
       flash(err instanceof Error ? err.message : "上传失败", true);
     } finally {
@@ -1386,6 +1415,35 @@ export function TimelineWorkspace() {
               }`}
             >
               <Magnet className="h-3 w-3" /> {timelinePresent.is_magnetic ? "磁吸" : "自由"}
+            </button>
+
+            <label
+              className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md border border-[#252934] bg-[#181b21] px-2 text-[10px] text-zinc-200 transition hover:border-cyan-500/50 hover:text-cyan-200"
+              title="上传本地音频 (.wav/.mp3/.flac/.m4a) 并插入播放头位置（零 AI）"
+            >
+              <ArrowRightToLine className="h-3 w-3 rotate-90 text-cyan-400" /> 上传音频
+              <input
+                type="file"
+                accept=".wav,.mp3,.flac,.m4a,.ogg,.aac,audio/*"
+                className="hidden"
+                onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  if (f) void handleUploadAudio(f, true);
+                  e.target.value = "";
+                }}
+              />
+            </label>
+
+            <button
+              type="button"
+              onClick={() => {
+                setRightTab("library");
+                setRightDrawerOpen(true);
+              }}
+              className="inline-flex h-6 items-center gap-1 rounded-md border border-amber-500/35 bg-amber-500/10 px-2 text-[10px] text-amber-200 transition hover:bg-amber-500/20"
+              title="打开右侧全局音效库抽屉（零 AI 试听并拖入时间轴）"
+            >
+              <Library className="h-3 w-3" /> 音效库
             </button>
 
             <MicRecordButton

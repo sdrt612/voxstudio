@@ -244,6 +244,7 @@ async def save_script(
     ir = payload.model_copy(update={"episode_id": episode_id})
     ep.script_ir_json = dict(ir.model_dump(mode="json"))
     ep.version = int(ep.version or 1) + 1
+    ep.workspace_revision = int(ep.workspace_revision or 1) + 1
     ep.updated_at = _utc_now()
     session.add(ep)
     await session.commit()

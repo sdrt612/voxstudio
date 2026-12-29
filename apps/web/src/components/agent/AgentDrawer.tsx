@@ -12,22 +12,44 @@ import {
   ChevronDown,
   ChevronRight,
   GitBranch,
+  HardDrive,
   Loader2,
+  Paperclip,
   Plug,
   Plus,
+  RotateCcw,
   Send,
   Sparkles,
   Square,
+  Terminal,
   Undo2,
   X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
+import { MiniWaveformPlayer } from "@/components/audio/MiniWaveformPlayer";
 import { api, type AsyncJobDTO } from "@/lib/api";
+import { useVoxStore } from "@/lib/store";
+import type { SandboxStatus } from "@voxstudio/contracts";
 
 import { ApprovalCard } from "./ApprovalCard";
 import { PlanCard, type PlanCardData } from "./PlanCard";
 import { getToolHumanMeta } from "./toolLabels";
+
+interface AudioOutputCardData {
+  media_asset_id: string;
+  preview_url: string;
+  duration_ms: number;
+  output_path?: string | null;
+  label?: string;
+}
+
+interface SandboxRunItem {
+  run_id: string;
+  background?: boolean;
+  status: string;
+  command?: string;
+}
 
 export interface SelectedNodeChip {
   id: string;
@@ -56,6 +78,9 @@ export function AgentDrawer({
   episodeId,
   initialSessionId,
   selectedNodes,
+  selectedClipIds = [],
+  playheadMs,
+  activeRoute,
   onCanvasPatched,
   onEpisodeRestored,
   onActiveJobsChange,
@@ -67,11 +92,22 @@ export function AgentDrawer({
   episodeId: string;
   initialSessionId?: string | null;
   selectedNodes: SelectedNodeChip[];
+  selectedClipIds?: string[];
+  playheadMs?: number;
+  activeRoute?: string;
   onCanvasPatched: (changedNodeIds: string[], skippedLocked: string[]) => void;
   onEpisodeRestored: () => Promise<void> | void;
   onActiveJobsChange?: (jobs: AsyncJobDTO[]) => void;
   onAuditionSelection?: () => void;
 }) {
+  const { notifyWorkspaceUpdated } = useVoxStore();
+  const [sandboxStatus, setSandboxStatus] = useState<SandboxStatus | null>(null);
+  const [attachedAssets, setAttachedAssets] = useState<Array<{ id: string; name: string }>>([]);
+  const [dragActive, setDragActive] = useState(false);
+  const [expandedRuns, setExpandedRuns] = useState<Set<string>>(() => new Set());
+  const [runLogs, setRunLogs] = useState<Record<string, { lines: string[]; status: string; progress: number }>>({});
+  const [applyingAssetId, setApplyingAssetId] = useState<string | null>(null);
+  const [applyNotice, setApplyNotice] = useState<string | null>(null);
   const [sessions, setSessions] = useState<AgentSession[]>([]);
   const [activeSession, setActiveSession] = useState<AgentSession | null>(null);
   const [branchMessages, setBranchMessages] = useState<AgentMessage[]>([]);
@@ -136,7 +172,104 @@ export function AgentDrawer({
     if (open && episodeId) {
       void bootstrapSessions();
     }
+    if (open) {
+      void api.getSandboxStatus().then(setSandboxStatus).catch(() => undefined);
+    }
   }, [open, episodeId, bootstrapSessions]);
+
+  const subscribeRunLogs = useCallback(
+    (runId: string) => {
+      if (!activeSession) return;
+      setRunLogs((prev) => ({
+        ...prev,
+        [runId]: prev[runId] ?? { lines: [], status: "running", progress: 10 },
+      }));
+      void api.streamSandboxRunLogs(activeSession.session_id, runId, (evt, data) => {
+        setRunLogs((prev) => {
+          const cur = prev[runId] ?? { lines: [], status: "running", progress: 10 };
+          if (evt === "done") {
+            return {
+              ...prev,
+              [runId]: {
+                lines: cur.lines,
+                status: String(data.status || "succeeded"),
+                progress: 100,
+              },
+            };
+          }
+          const line = String(data.line || "").trim();
+          return {
+            ...prev,
+            [runId]: {
+              lines: line ? [...cur.lines.slice(-120), line] : cur.lines,
+              status: String(data.status || cur.status),
+              progress: Number(data.progress_pct ?? cur.progress),
+            },
+          };
+        });
+      });
+    },
+    [activeSession],
+  );
+
+  const handleApplyOutput = async (
+    assetId: string,
+    applyMode: "replace_clip" | "new_take" | "new_track",
+  ) => {
+    if (!activeSession || !episodeId) return;
+    setApplyingAssetId(assetId);
+    setApplyNotice(null);
+    setError(null);
+    try {
+      const res = await api.applyAgentOutput(activeSession.session_id, {
+        episode_id: episodeId,
+        asset_id: assetId,
+        mode: applyMode,
+        target_node_id: selectedNodes[0]?.id ?? null,
+        target_clip_id: selectedClipIds[0] ?? null,
+        start_ms: typeof playheadMs === "number" ? Math.max(0, Math.round(playheadMs)) : 0,
+      });
+      notifyWorkspaceUpdated({
+        changedNodeIds: res.changed_node_ids,
+        changedClipIds: res.changed_clip_ids,
+      });
+      const label =
+        applyMode === "new_take"
+          ? "已存为新 Take（原 Take 1 已保留）"
+          : applyMode === "replace_clip"
+            ? "已替换当前片段（可一键撤销）"
+            : "已作为新轨插入（可一键撤销）";
+      setApplyNotice(label);
+      window.setTimeout(() => setApplyNotice(null), 3500);
+      await onEpisodeRestored();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "落轨失败");
+    } finally {
+      setApplyingAssetId(null);
+    }
+  };
+
+  const handleDropIntoChat = async (files: FileList) => {
+    const list = Array.from(files);
+    for (const file of list) {
+      if (/\.(wav|mp3|flac|m4a|ogg|aac)$/i.test(file.name)) {
+        try {
+          const fd = new FormData();
+          fd.append("file", file);
+          fd.append("name", file.name.replace(/\.[^.]+$/, "") || "附件音频");
+          fd.append("kind", "dialogue_take");
+          if (projectId) fd.append("project_id", projectId);
+          const asset = await api.uploadMediaFile(fd);
+          setAttachedAssets((prev) => [...prev, { id: asset.media_asset_id, name: asset.name }]);
+        } catch (err) {
+          setError(err instanceof Error ? err.message : "附件上传失败");
+        }
+      } else if (/\.(txt|md)$/i.test(file.name)) {
+        const text = await file.text();
+        setInput((prev) => (prev ? `${prev}\n${text.slice(0, 2000)}` : text.slice(0, 2000)));
+      }
+    }
+  };
 
   useEffect(() => {
     feedEndRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -235,7 +368,9 @@ export function AgentDrawer({
     const ctrl = new AbortController();
     abortRef.current = ctrl;
     const parentToSend = forkParentId ?? undefined;
+    const attachmentsToSend = attachedAssets.map((a) => a.id);
     setForkParentId(null);
+    setAttachedAssets([]);
 
     try {
       await api.streamAgentMessage(
@@ -244,6 +379,10 @@ export function AgentDrawer({
           content,
           parent_id: parentToSend,
           selected_node_ids: selectedNodes.map((n) => n.id),
+          selected_clip_ids: selectedClipIds,
+          playhead_ms: typeof playheadMs === "number" ? Math.round(playheadMs) : null,
+          active_route: activeRoute ?? null,
+          attached_asset_ids: attachmentsToSend,
           mode: effMode,
         },
         (evt, data) => {
@@ -254,6 +393,17 @@ export function AgentDrawer({
             setStreamingNote(effMode === "plan" ? "正在思考并整理方案…" : "正在思考并规划步骤…");
           } else if (evt === "tool_start") {
             setStreamingNote(getToolHumanMeta(String(data.name || "")).running);
+          } else if (evt === "sandbox_log" && data.run_id) {
+            const rid = String(data.run_id);
+            if (data.background) subscribeRunLogs(rid);
+          } else if (evt === "workspace_updated") {
+            const cNodes = Array.isArray(data.changed_node_ids) ? (data.changed_node_ids as string[]) : [];
+            const cClips = Array.isArray(data.changed_clip_ids) ? (data.changed_clip_ids as string[]) : [];
+            notifyWorkspaceUpdated({
+              changedNodeIds: cNodes,
+              changedClipIds: cClips,
+              planMd: typeof data.plan_md === "string" ? data.plan_md : undefined,
+            });
           } else if (evt === "canvas_patch") {
             const changed = Array.isArray(data.changed_node_ids)
               ? (data.changed_node_ids as string[])
@@ -358,16 +508,59 @@ export function AgentDrawer({
   const visibleJobs = jobs.filter((j) => j.status === "queued" || j.status === "running").slice(0, 3);
 
   return (
-    <aside className="flex h-full w-[360px] shrink-0 flex-col border-l border-[#1e293b] bg-[#0d131f] text-slate-100">
+    <aside
+      onDragOver={(e) => {
+        if (Array.from(e.dataTransfer.types).includes("Files")) {
+          e.preventDefault();
+          setDragActive(true);
+        }
+      }}
+      onDragLeave={() => setDragActive(false)}
+      onDrop={(e) => {
+        setDragActive(false);
+        if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+          e.preventDefault();
+          void handleDropIntoChat(e.dataTransfer.files);
+        }
+      }}
+      className={`flex h-full w-[360px] shrink-0 flex-col border-l bg-[#0d131f] text-slate-100 transition ${
+        dragActive ? "border-cyan-400 ring-1 ring-cyan-400/50" : "border-[#1e293b]"
+      }`}
+    >
       {/* Header */}
       <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-[#252a36] px-3">
         <div className="flex min-w-0 items-center gap-2">
           <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-violet-500/20 text-violet-300 ring-1 ring-violet-500/35">
             <Bot className="h-3.5 w-3.5" />
           </span>
-          <span className="truncate text-xs font-semibold text-white">AI 副导演</span>
+          <span className="truncate text-xs font-semibold text-white">AI 制作人</span>
+          {sandboxStatus && (
+            <span
+              className="inline-flex shrink-0 items-center gap-1 rounded bg-[#161c28] px-1.5 py-0.5 font-mono text-[9px] text-emerald-300"
+              title={`沙箱后端：${sandboxStatus.backend} · 磁盘：${sandboxStatus.disk_used_mb.toFixed(1)} MB`}
+            >
+              <HardDrive className="h-2.5 w-2.5" />
+              {sandboxStatus.active_count}/{sandboxStatus.max_concurrent}
+            </span>
+          )}
         </div>
         <div className="flex items-center gap-1">
+          {sandboxStatus && (
+            <button
+              type="button"
+              onClick={() => {
+                void api.resetSandbox().then((st) => {
+                  setSandboxStatus(st);
+                  setApplyNotice("已重置个人音频沙箱");
+                  window.setTimeout(() => setApplyNotice(null), 2000);
+                }).catch(() => undefined);
+              }}
+              className="rounded p-1 text-zinc-400 hover:bg-[#1d222d] hover:text-amber-300"
+              title="重置个人沙箱缓存"
+            >
+              <RotateCcw className="h-3 w-3" />
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setMcpInfoOpen((v) => !v)}
@@ -506,8 +699,12 @@ export function AgentDrawer({
             plan_card?: PlanCardData | null;
             approval_ids?: string[];
             suggested_actions?: SuggestedAction[];
+            audio_outputs?: AudioOutputCardData[];
+            sandbox_runs?: SandboxRunItem[];
           };
           const planCard = toolRes.plan_card ?? null;
+          const audioOutputs = Array.isArray(toolRes.audio_outputs) ? toolRes.audio_outputs : [];
+          const sandboxRuns = Array.isArray(toolRes.sandbox_runs) ? toolRes.sandbox_runs : [];
           const linkedApprovals = (toolRes.approval_ids ?? [])
             .map((id) => approvalById.get(id))
             .filter((x): x is AgentApproval => Boolean(x));
@@ -571,6 +768,108 @@ export function AgentDrawer({
                         })}
                       </ul>
                     )}
+                  </div>
+                )}
+
+                {/* Inline Sandbox Terminal Progress Bars (collapsed by default) */}
+                {!isUser && sandboxRuns.length > 0 && (
+                  <div className="mt-2 space-y-1.5">
+                    {sandboxRuns.map((sr) => {
+                      const live = runLogs[sr.run_id];
+                      const st = live?.status ?? sr.status;
+                      const pct = live?.progress ?? (st === "running" ? 30 : 100);
+                      const isExp = expandedRuns.has(sr.run_id);
+                      return (
+                        <div key={sr.run_id} className="overflow-hidden rounded-lg border border-[#242c3b] bg-[#0d1118] text-[10px]">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setExpandedRuns((prev) => {
+                                const next = new Set(prev);
+                                if (next.has(sr.run_id)) next.delete(sr.run_id);
+                                else {
+                                  next.add(sr.run_id);
+                                  if (!runLogs[sr.run_id]) subscribeRunLogs(sr.run_id);
+                                }
+                                return next;
+                              });
+                            }}
+                            className="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left hover:bg-[#141a24]"
+                          >
+                            <span className="flex items-center gap-1.5 truncate text-zinc-300">
+                              <Terminal className="h-3 w-3 shrink-0 text-cyan-400" />
+                              <span className="truncate">
+                                沙箱处理{st === "running" ? "中" : st === "succeeded" ? "完成" : "异常"} · 点击展开日志
+                              </span>
+                            </span>
+                            <span className="shrink-0 font-mono text-cyan-300">{pct}%</span>
+                          </button>
+                          <div className="h-0.5 w-full bg-[#1a2230]">
+                            <div
+                              className={`h-full transition-all ${st === "failed" ? "bg-rose-400" : "bg-cyan-400"}`}
+                              style={{ width: `${Math.max(5, pct)}%` }}
+                            />
+                          </div>
+                          {isExp && (
+                            <pre className="max-h-40 overflow-auto bg-[#080b10] p-2 font-mono text-[10px] leading-relaxed text-zinc-300">
+                              {(live?.lines ?? []).length > 0
+                                ? live!.lines.join("\n")
+                                : sr.command || "（暂无输出）"}
+                            </pre>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {/* Inline Audio Output Audition + One-Click Apply Cards */}
+                {!isUser && audioOutputs.length > 0 && (
+                  <div className="mt-2.5 space-y-2">
+                    {audioOutputs.map((out) => (
+                      <div
+                        key={out.media_asset_id}
+                        className="space-y-2 rounded-lg border border-cyan-500/30 bg-[#0e1522] p-2.5"
+                      >
+                        <div className="flex items-center justify-between gap-2 text-[10px]">
+                          <span className="truncate font-medium text-cyan-200">{out.label || "沙箱成品音频"}</span>
+                          <span className="shrink-0 font-mono text-zinc-400">
+                            {(out.duration_ms / 1000).toFixed(1)}s
+                          </span>
+                        </div>
+                        <MiniWaveformPlayer
+                          assetId={out.media_asset_id}
+                          durationMs={out.duration_ms}
+                          title={out.label || "沙箱成品音频"}
+                        />
+                        <div className="grid grid-cols-3 gap-1">
+                          <button
+                            type="button"
+                            disabled={applyingAssetId === out.media_asset_id}
+                            onClick={() => void handleApplyOutput(out.media_asset_id, "replace_clip")}
+                            className="rounded border border-[#2a3345] bg-[#161e2e] py-1 text-[10px] text-zinc-200 hover:border-cyan-400 hover:text-cyan-200 disabled:opacity-45"
+                          >
+                            替换当前片段
+                          </button>
+                          <button
+                            type="button"
+                            disabled={applyingAssetId === out.media_asset_id}
+                            onClick={() => void handleApplyOutput(out.media_asset_id, "new_take")}
+                            className="rounded border border-emerald-500/40 bg-emerald-500/15 py-1 text-[10px] font-medium text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-45"
+                          >
+                            存为新 Take
+                          </button>
+                          <button
+                            type="button"
+                            disabled={applyingAssetId === out.media_asset_id}
+                            onClick={() => void handleApplyOutput(out.media_asset_id, "new_track")}
+                            className="rounded border border-amber-500/40 bg-amber-500/15 py-1 text-[10px] text-amber-200 hover:bg-amber-500/25 disabled:opacity-45"
+                          >
+                            作为新轨插入
+                          </button>
+                        </div>
+                      </div>
+                    ))}
                   </div>
                 )}
 
@@ -666,6 +965,11 @@ export function AgentDrawer({
             <span className="truncate">{streamingNote}</span>
           </div>
         )}
+        {applyNotice && (
+          <div className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1.5 text-[11px] text-emerald-200">
+            {applyNotice}
+          </div>
+        )}
         {error && (
           <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-2 text-[11px] text-rose-300">
             {error}
@@ -673,6 +977,28 @@ export function AgentDrawer({
         )}
         <div ref={feedEndRef} />
       </div>
+
+      {/* Attached Dropped Files Chips */}
+      {attachedAssets.length > 0 && (
+        <div className="flex flex-wrap gap-1 border-t border-[#1e232e] bg-[#0e1218] px-3 py-1.5">
+          {attachedAssets.map((a) => (
+            <span
+              key={a.id}
+              className="inline-flex items-center gap-1 rounded bg-cyan-500/15 px-2 py-0.5 text-[10px] text-cyan-200"
+            >
+              <Paperclip className="h-2.5 w-2.5" />
+              <span className="max-w-[140px] truncate">{a.name}</span>
+              <button
+                type="button"
+                onClick={() => setAttachedAssets((prev) => prev.filter((x) => x.id !== a.id))}
+                className="text-cyan-300/70 hover:text-white"
+              >
+                ×
+              </button>
+            </span>
+          ))}
+        </div>
+      )}
 
       {/* Quick Prompts */}
       <div className="flex gap-1.5 overflow-x-auto border-t border-[#1e232e] px-3 py-1.5">

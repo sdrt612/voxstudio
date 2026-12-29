@@ -30,7 +30,7 @@ class Settings(BaseSettings):
     rustfs_region: str = "us-east-1"
 
     plugin_secret_key: str = "dev-change-me-in-production"
-    auth_mode: Literal["single_user", "strict"] = "single_user"
+    auth_mode: Literal["single_user", "strict"] = "strict"
     require_auth: bool = False
     cookie_secure: bool = False
     jwt_expire_minutes: int = 30
@@ -38,7 +38,7 @@ class Settings(BaseSettings):
     refresh_token_expire_days: int = 14
     auto_seed_default_admin: bool = True
     default_admin_username: str = "admin"
-    default_admin_password: str = "voxstudio_admin_dev"
+    default_admin_password: str = "zyjs"
     oidc_issuer_url: str = ""
     oidc_client_id: str = ""
     oidc_client_secret: str = ""
@@ -46,10 +46,24 @@ class Settings(BaseSettings):
     ssrf_allowed_hosts: str = ""
 
     enable_builtin_mocks: bool = False
-    cors_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
+    cors_origins: str = "http://localhost:3000,http://127.0.0.1:3000,http://localhost:3100,http://127.0.0.1:3100,http://10.31.51.232:3000,http://10.31.51.232:3100"
 
     storage_backend: Literal["rustfs", "memory"] = "rustfs"
     limiter_backend: Literal["valkey", "memory"] = "valkey"
+
+    # v5.0 Per-User Isolated Audio Sandbox Pool & ReAct Harness
+    sandbox_enabled: bool = True
+    sandbox_backend: Literal["docker", "local", "auto"] = "auto"
+    sandbox_image: str = "voxstudio/audio-sandbox:v5"
+    sandbox_max_concurrent: int = 12
+    sandbox_cpu_limit: float = 2.0
+    sandbox_memory_limit: str = "2g"
+    sandbox_disk_quota_mb: int = 10240
+    sandbox_idle_ttl_seconds: int = 900
+    sandbox_cmd_timeout_seconds: int = 120
+    sandbox_root_dir: str = "/var/lib/voxstudio/sandboxes"
+    sandbox_expose_mcp: bool = False
+    agent_max_react_steps: int = 12
 
     def effective_auth_mode(self) -> Literal["single_user", "strict"]:
         if self.require_auth or self.auth_mode == "strict":

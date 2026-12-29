@@ -1011,6 +1011,80 @@
     },
     "MediaAsset": {
       "$defs": {
+        "AssetContentTags": {
+          "description": "Structured content tags enabling cross-project discovery and reuse.",
+          "properties": {
+            "summary": {
+              "default": "",
+              "title": "Summary",
+              "type": "string"
+            },
+            "category": {
+              "default": "",
+              "title": "Category",
+              "type": "string"
+            },
+            "moods": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Moods",
+              "type": "array"
+            },
+            "scenes": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Scenes",
+              "type": "array"
+            },
+            "characters": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Characters",
+              "type": "array"
+            },
+            "instruments_or_elements": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Instruments Or Elements",
+              "type": "array"
+            },
+            "usage_hints": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Usage Hints",
+              "type": "array"
+            },
+            "source_engine": {
+              "default": "",
+              "title": "Source Engine",
+              "type": "string"
+            },
+            "language": {
+              "default": "zh",
+              "title": "Language",
+              "type": "string"
+            },
+            "keywords": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Keywords",
+              "type": "array"
+            },
+            "reusable": {
+              "default": true,
+              "title": "Reusable",
+              "type": "boolean"
+            }
+          },
+          "title": "AssetContentTags",
+          "type": "object"
+        },
         "AssetKind": {
           "enum": [
             "voice_master",
@@ -1098,6 +1172,16 @@
               },
               "title": "Allowed Programs",
               "type": "array"
+            },
+            "allow_ai_cloning": {
+              "default": true,
+              "title": "Allow Ai Cloning",
+              "type": "boolean"
+            },
+            "license_doc_ref": {
+              "default": "",
+              "title": "License Doc Ref",
+              "type": "string"
             },
             "notes": {
               "default": "",
@@ -1229,6 +1313,17 @@
           "anyOf": [
             {
               "$ref": "#/$defs/CopyrightMetadata"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "content_tags": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AssetContentTags"
             },
             {
               "type": "null"
@@ -3532,13 +3627,53 @@
               "type": "string"
             },
             "content": {
+              "default": "",
               "title": "Content",
               "type": "string"
+            },
+            "tool_calls": {
+              "anyOf": [
+                {
+                  "items": {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Tool Calls"
+            },
+            "tool_call_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Tool Call Id"
+            },
+            "name": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Name"
             }
           },
           "required": [
-            "role",
-            "content"
+            "role"
           ],
           "title": "LLMChatMessage",
           "type": "object"
@@ -3584,6 +3719,38 @@
           "default": null,
           "title": "Response Schema"
         },
+        "tools": {
+          "anyOf": [
+            {
+              "items": {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Tools"
+        },
+        "tool_choice": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Tool Choice"
+        },
         "params": {
           "additionalProperties": true,
           "title": "Params",
@@ -3614,6 +3781,14 @@
           ],
           "default": null,
           "title": "Parsed Json"
+        },
+        "tool_calls": {
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "title": "Tool Calls",
+          "type": "array"
         },
         "model": {
           "default": "mock-llm",

@@ -122,7 +122,10 @@ class ASRQAResponse(BaseModel):
 
 class LLMChatMessage(BaseModel):
     role: str  # system | user | assistant | tool
-    content: str
+    content: str = ""
+    tool_calls: list[dict[str, Any]] | None = None
+    tool_call_id: str | None = None
+    name: str | None = None
 
 
 class LLMRequest(BaseModel):
@@ -130,12 +133,15 @@ class LLMRequest(BaseModel):
     model: str | None = None
     temperature: float = Field(default=0.3, ge=0.0, le=2.0)
     response_schema: dict[str, Any] | None = None
+    tools: list[dict[str, Any]] | None = None
+    tool_choice: str | dict[str, Any] | None = None
     params: dict[str, Any] = Field(default_factory=dict)
 
 
 class LLMResponse(BaseModel):
     content: str
     parsed_json: dict[str, Any] | None = None
+    tool_calls: list[dict[str, Any]] = Field(default_factory=list)
     model: str = "mock-llm"
     usage: dict[str, int] = Field(default_factory=dict)
 

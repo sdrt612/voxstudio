@@ -51,6 +51,8 @@ async def init_db(engine: AsyncEngine) -> None:
             "ALTER TABLE projects ADD COLUMN IF NOT EXISTS owner_id VARCHAR(128)",
             "ALTER TABLE projects ADD COLUMN IF NOT EXISTS is_shared BOOLEAN NOT NULL DEFAULT FALSE",
             "ALTER TABLE episodes ADD COLUMN IF NOT EXISTS version INTEGER NOT NULL DEFAULT 1",
+            "ALTER TABLE episodes ADD COLUMN IF NOT EXISTS workspace_revision INTEGER NOT NULL DEFAULT 1",
+            "ALTER TABLE episodes ADD COLUMN IF NOT EXISTS active_plan_md TEXT",
             "ALTER TABLE media_assets ADD COLUMN IF NOT EXISTS owner_id VARCHAR(128)",
             "ALTER TABLE media_assets ADD COLUMN IF NOT EXISTS group_id VARCHAR(128)",
             "ALTER TABLE media_assets ADD COLUMN IF NOT EXISTS visibility VARCHAR(32) NOT NULL DEFAULT 'group'",
@@ -75,6 +77,8 @@ async def init_db(engine: AsyncEngine) -> None:
             ],
             "episodes": [
                 ("version", "INTEGER NOT NULL DEFAULT 1"),
+                ("workspace_revision", "INTEGER NOT NULL DEFAULT 1"),
+                ("active_plan_md", "TEXT"),
             ],
             "media_assets": [
                 ("owner_id", "VARCHAR(128)"),

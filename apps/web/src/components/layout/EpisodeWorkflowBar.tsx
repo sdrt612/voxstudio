@@ -4,16 +4,21 @@ import type { Project } from "@voxstudio/contracts";
 import {
   AlertCircle,
   ArrowLeft,
+  Bot,
   Check,
   ClipboardCheck,
   FileText,
+  ListChecks,
   Loader2,
   Lock,
   SlidersHorizontal,
   Workflow,
 } from "lucide-react";
 import { useRouter } from "next/navigation";
+import { useState } from "react";
 
+import { PlanMarkdownView } from "@/components/agent/PlanMarkdownView";
+import { useVoxStore } from "@/lib/store";
 import type { AutoSaveStatus } from "@/lib/useAutoSave";
 
 export type EpisodeStepKey = "script" | "canvas" | "timeline" | "review";
@@ -65,6 +70,9 @@ export function EpisodeWorkflowBar({
   rightSlot,
 }: EpisodeWorkflowBarProps) {
   const router = useRouter();
+  const [planOpen, setPlanOpen] = useState(false);
+  const aiPanelOpen = useVoxStore((s) => s.aiPanelOpen);
+  const setAiPanelOpen = useVoxStore((s) => s.setAiPanelOpen);
   const currentProject = projects.find((p) => p.project_id === projectId) ?? null;
 
   const navigate = async (href: string) => {
@@ -244,8 +252,41 @@ export function EpisodeWorkflowBar({
             重试保存
           </button>
         )}
+        {episodeId && (
+          <button
+            type="button"
+            onClick={() => setPlanOpen((v) => !v)}
+            className={`inline-flex h-7 shrink-0 items-center gap-1 rounded-md border px-2 text-[11px] font-medium transition ${
+              planOpen
+                ? "border-cyan-400/50 bg-cyan-500/15 text-cyan-200"
+                : "border-[#252934] bg-[#0e0f12] text-zinc-300 hover:border-cyan-500/40 hover:text-white"
+            }`}
+            title="打开或编辑本集制作清单 (plan.md)"
+          >
+            <ListChecks className="h-3.5 w-3.5" />
+            <span className="hidden lg:inline">制作清单</span>
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={() => setAiPanelOpen(!aiPanelOpen)}
+          className={`inline-flex h-7 shrink-0 items-center gap-1 rounded-md border px-2 text-[11px] font-medium transition ${
+            aiPanelOpen
+              ? "border-violet-400/60 bg-violet-500/20 text-violet-100"
+              : "border-[#252934] bg-[#0e0f12] text-zinc-300 hover:border-violet-500/40 hover:text-white"
+          }`}
+          title="打开/收起 AI 制作人面板 (Ctrl/Cmd + K)"
+        >
+          <Bot className="h-3.5 w-3.5 text-cyan-400" />
+          <span className="hidden lg:inline">AI 制作人</span>
+        </button>
         {rightSlot}
       </div>
+      {planOpen && episodeId && (
+        <div className="fixed bottom-0 right-0 top-11 z-40 w-[340px] shadow-2xl">
+          <PlanMarkdownView episodeId={episodeId} onClose={() => setPlanOpen(false)} />
+        </div>
+      )}
     </header>
   );
 }

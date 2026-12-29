@@ -853,6 +853,7 @@ async def execute_tool(
 
         ep.script_ir_json = dict(ir.model_dump(mode="json"))
         ep.version = int(ep.version or 1) + 1
+        ep.workspace_revision = int(ep.workspace_revision or 1) + 1
         ep.updated_at = _utc_now()
         session.add(ep)
         record_audit_log(
@@ -1109,6 +1110,7 @@ async def execute_tool(
 
         ep.canvas_graph_json = dict(graph.model_dump(mode="json"))
         ep.version = int(ep.version or 1) + 1
+        ep.workspace_revision = int(ep.workspace_revision or 1) + 1
         ep.updated_at = _utc_now()
         session.add(ep)
         record_audit_log(
@@ -1245,6 +1247,7 @@ async def execute_tool(
             ]
         ep.timeline_json = merged_dict
         ep.version = int(ep.version or 1) + 1
+        ep.workspace_revision = int(ep.workspace_revision or 1) + 1
         ep.updated_at = _utc_now()
         session.add(ep)
         record_audit_log(

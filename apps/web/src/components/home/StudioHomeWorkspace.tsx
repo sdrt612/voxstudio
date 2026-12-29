@@ -304,6 +304,34 @@ export function StudioHomeWorkspace() {
     );
   };
 
+  const handleCreateBlankManual = async () => {
+    if (briefBusy) return;
+    setBriefBusy(true);
+    setBriefError(null);
+    try {
+      const d = new Date();
+      const stamp = `${String(d.getMonth() + 1).padStart(2, "0")}/${String(d.getDate()).padStart(2, "0")}`;
+      const label = MODE_META[selectedMode].label;
+      const created = await api.createProject({
+        title: `未命名${label} ${stamp}`,
+        mode: selectedMode,
+        description: "手动创建空白工程（支持纯人工全流程，也可随时在中途调用 AI 能力）",
+        initial_episode_title: "第 1 集",
+      });
+      const epId = created.episodes[0]?.episode_id ?? "";
+      setActiveSelection(created.project_id, epId);
+      router.push(
+        epId
+          ? `/script?projectId=${encodeURIComponent(created.project_id)}&episodeId=${encodeURIComponent(epId)}&manual=1`
+          : "/projects",
+      );
+    } catch (err) {
+      setBriefError(err instanceof Error ? err.message : "创建空白剧集失败");
+    } finally {
+      setBriefBusy(false);
+    }
+  };
+
   const handleStartCreation = async (e: React.FormEvent) => {
     e.preventDefault();
     const raw = briefInput.trim();
@@ -484,14 +512,26 @@ export function StudioHomeWorkspace() {
               </button>
             </div>
 
-            <button
-              type="submit"
-              disabled={!briefInput.trim() || briefBusy}
-              className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-cyan-400 px-5 text-xs font-semibold text-slate-950 shadow-[0_0_20px_rgba(34,211,238,0.28)] transition hover:bg-cyan-300 disabled:opacity-45 disabled:shadow-none"
-            >
-              <Sparkles className="h-3.5 w-3.5" />
-              <span>{briefBusy ? "正在排布初版…" : "开始创作"}</span>
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={briefBusy}
+                onClick={() => void handleCreateBlankManual()}
+                className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#243248] bg-[#0c1320] px-3.5 text-xs font-medium text-slate-200 transition hover:border-cyan-400/50 hover:text-white disabled:opacity-45"
+                title="直接创建空白工程并手动写稿、上传、录音或拖拽音效；全程不强制 AI，中途随时可按需调用 AI 制作人或配音"
+              >
+                <SlidersHorizontal className="h-3.5 w-3.5 text-slate-400" />
+                <span>新建空白剧集（手动起步）</span>
+              </button>
+              <button
+                type="submit"
+                disabled={!briefInput.trim() || briefBusy}
+                className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-cyan-400 px-5 text-xs font-semibold text-slate-950 shadow-[0_0_20px_rgba(34,211,238,0.28)] transition hover:bg-cyan-300 disabled:opacity-45 disabled:shadow-none"
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                <span>{briefBusy ? "正在排布初版…" : "开始创作"}</span>
+              </button>
+            </div>
           </div>
 
           {briefError && <div className="text-[11px] text-rose-300">{briefError}</div>}

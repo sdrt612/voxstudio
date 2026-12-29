@@ -278,9 +278,38 @@ class MiniMaxLLMPlugin(LLMPlugin):
         model = str(request.model or self.config.get("model") or MINIMAX_LLM_DEFAULT_MODEL)
         # MiniMax OpenAI-compatible API requires temperature in (0.0, 1.0]
         temperature = max(0.01, min(1.0, float(request.temperature)))
+        serialized_msgs: list[dict[str, Any]] = []
+        for m in request.messages:
+            msg_obj: dict[str, Any] = {"role": m.role, "content": m.content}
+            if m.tool_calls:
+                msg_obj["tool_calls"] = [
+                    {
+                        "id": str(tc.get("id") or f"call_{idx}"),
+                        "type": "function",
+                        "function": {
+                            "name": str(tc.get("name") or (tc.get("function") or {}).get("name") or ""),
+                            "arguments": (
+                                json.dumps(tc.get("arguments"), ensure_ascii=False)
+                                if isinstance(tc.get("arguments"), dict)
+                                else str(
+                                    tc.get("arguments")
+                                    or (tc.get("function") or {}).get("arguments")
+                                    or "{}"
+                                )
+                            ),
+                        },
+                    }
+                    for idx, tc in enumerate(m.tool_calls)
+                ]
+            if m.tool_call_id:
+                msg_obj["tool_call_id"] = m.tool_call_id
+            if m.name:
+                msg_obj["name"] = m.name
+            serialized_msgs.append(msg_obj)
+
         body: dict[str, Any] = {
             "model": model,
-            "messages": [{"role": m.role, "content": m.content} for m in request.messages],
+            "messages": serialized_msgs,
             "temperature": temperature,
             "stream": False,
         }
@@ -291,18 +320,61 @@ class MiniMaxLLMPlugin(LLMPlugin):
         ).strip().lower()
         if effort in {"low", "medium", "high", "xhigh", "max"}:
             body["reasoning_effort"] = effort
-        if request.response_schema:
+        has_native_tools = bool(request.tools)
+        if has_native_tools:
+            body["tools"] = request.tools
+            if request.tool_choice is not None:
+                body["tool_choice"] = request.tool_choice
+        elif request.response_schema:
             body["response_format"] = {"type": "json_object"}
         max_tokens = request.params.get("max_tokens") or self.config.get("max_tokens")
         if max_tokens is not None:
             body["max_tokens"] = int(max_tokens)
 
-        data = await self._post_json(body)
+        try:
+            data = await self._post_json(body)
+        except RuntimeError as exc:
+            # Graceful fallback for older MiniMax / proxy endpoints that reject native tools
+            if has_native_tools and "tool" in str(exc).lower():
+                fallback_body = dict(body)
+                fallback_body.pop("tools", None)
+                fallback_body.pop("tool_choice", None)
+                if request.response_schema:
+                    fallback_body["response_format"] = {"type": "json_object"}
+                data = await self._post_json(fallback_body)
+            else:
+                raise
+
         choices = data.get("choices") or []
         raw_content = ""
+        parsed_tool_calls: list[dict[str, Any]] = []
         if choices and isinstance(choices[0], dict):
             msg = choices[0].get("message") or {}
             raw_content = str(msg.get("content") or "")
+            raw_tcs = msg.get("tool_calls") or []
+            if isinstance(raw_tcs, list):
+                for idx, tc in enumerate(raw_tcs):
+                    if not isinstance(tc, dict):
+                        continue
+                    fn = tc.get("function") or {}
+                    fn_name = str(fn.get("name") or tc.get("name") or "").strip()
+                    raw_args = fn.get("arguments") if "arguments" in fn else tc.get("arguments")
+                    args_obj: dict[str, Any] = {}
+                    if isinstance(raw_args, dict):
+                        args_obj = raw_args
+                    elif isinstance(raw_args, str) and raw_args.strip():
+                        try:
+                            dec = json.loads(raw_args)
+                            if isinstance(dec, dict):
+                                args_obj = dec
+                        except Exception:
+                            args_obj = {"_raw": raw_args}
+                    if fn_name:
+                        parsed_tool_calls.append({
+                            "id": str(tc.get("id") or f"call_{idx}"),
+                            "name": fn_name,
+                            "arguments": args_obj,
+                        })
         cleaned_content = _strip_thinking_tags(raw_content)
         parsed = _extract_json_object(cleaned_content)
 
@@ -315,6 +387,7 @@ class MiniMaxLLMPlugin(LLMPlugin):
         return LLMResponse(
             content=cleaned_content,
             parsed_json=parsed,
+            tool_calls=parsed_tool_calls,
             model=str(data.get("model") or model),
             usage=usage,
         )

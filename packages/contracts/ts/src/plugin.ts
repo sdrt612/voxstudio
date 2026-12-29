@@ -111,6 +111,9 @@ export interface ASRQAResponse {
 export interface LLMChatMessage {
   role: string;
   content: string;
+  tool_calls?: Array<Record<string, unknown>> | null;
+  tool_call_id?: string | null;
+  name?: string | null;
 }
 
 export interface LLMRequest {
@@ -118,12 +121,15 @@ export interface LLMRequest {
   model: string | null;
   temperature: number;
   response_schema: Record<string, unknown> | null;
+  tools?: Array<Record<string, unknown>> | null;
+  tool_choice?: string | Record<string, unknown> | null;
   params: Record<string, unknown>;
 }
 
 export interface LLMResponse {
   content: string;
   parsed_json: Record<string, unknown> | null;
+  tool_calls?: Array<Record<string, unknown>>;
   model: string;
   usage: Record<string, number>;
 }

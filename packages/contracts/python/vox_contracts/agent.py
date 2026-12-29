@@ -72,3 +72,62 @@ class AgentSession(BaseModel):
     status: AgentSessionStatus = "idle"
     created_at: datetime = Field(default_factory=_utc_now)
     updated_at: datetime = Field(default_factory=_utc_now)
+
+
+# ---------------------------------------------------------------------------
+# v5.0 Per-User Audio Sandbox Pool, QA Reports & Bidirectional Mirror Sync
+# ---------------------------------------------------------------------------
+
+
+SandboxLifecycleStatus = Literal["starting", "running", "idle", "stopped"]
+
+
+class SandboxStatus(BaseModel):
+    sandbox_id: str
+    user_id: str
+    status: SandboxLifecycleStatus = "stopped"
+    active_episode_id: str | None = None
+    active_count: int = 0
+    max_concurrent: int = 12
+    cpu_limit: float = 2.0
+    memory_limit_mb: int = 2048
+    disk_used_mb: float = 0.0
+    disk_quota_mb: int = 10240
+    backend: str = "docker"
+    last_active_at: datetime | None = None
+
+
+class AudioQAIssue(BaseModel):
+    code: str
+    severity: Literal["warning", "error"] = "error"
+    detail: str
+    suggested_fix: str = ""
+
+
+class AudioQAReport(BaseModel):
+    report_id: str
+    episode_id: str | None = None
+    asset_id: str | None = None
+    node_id: str | None = None
+    passed: bool = True
+    lufs: float | None = None
+    true_peak_dbtp: float | None = None
+    duration_sec: float | None = None
+    asr_text: str | None = None
+    cer_ratio: float | None = None
+    issues: list[AudioQAIssue] = Field(default_factory=list)
+    auto_fix_attempts: int = 0
+    created_at: datetime = Field(default_factory=_utc_now)
+
+
+class WorkspaceApplyResult(BaseModel):
+    ok: bool = True
+    new_revision: int = 1
+    snapshot_id: str | None = None
+    changed_node_ids: list[str] = Field(default_factory=list)
+    changed_clip_ids: list[str] = Field(default_factory=list)
+    created_asset_ids: list[str] = Field(default_factory=list)
+    conflicts: list[dict[str, Any]] = Field(default_factory=list)
+    locked_violations: list[dict[str, Any]] = Field(default_factory=list)
+    validation_errors: list[str] = Field(default_factory=list)
+    plan_md: str | None = None

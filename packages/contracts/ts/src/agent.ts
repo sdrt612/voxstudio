@@ -83,3 +83,60 @@ export interface AgentStreamEvent {
   event: string;
   data: Record<string, unknown>;
 }
+
+// ---------------------------------------------------------------------------
+// v5.0 Per-User Audio Sandbox Pool, QA Reports & Bidirectional Mirror Sync
+// ---------------------------------------------------------------------------
+
+export type SandboxLifecycleStatus = "starting" | "running" | "idle" | "stopped";
+
+export interface SandboxStatus {
+  sandbox_id: string;
+  user_id: string;
+  status: SandboxLifecycleStatus;
+  active_episode_id: string | null;
+  active_count: number;
+  max_concurrent: number;
+  cpu_limit: number;
+  memory_limit_mb: number;
+  disk_used_mb: number;
+  disk_quota_mb: number;
+  backend: string;
+  last_active_at: string | null;
+}
+
+export interface AudioQAIssue {
+  code: string;
+  severity: "warning" | "error";
+  detail: string;
+  suggested_fix: string;
+}
+
+export interface AudioQAReport {
+  report_id: string;
+  episode_id: string | null;
+  asset_id: string | null;
+  node_id: string | null;
+  passed: boolean;
+  lufs: number | null;
+  true_peak_dbtp: number | null;
+  duration_sec: number | null;
+  asr_text: string | null;
+  cer_ratio: number | null;
+  issues: AudioQAIssue[];
+  auto_fix_attempts: number;
+  created_at: string;
+}
+
+export interface WorkspaceApplyResult {
+  ok: boolean;
+  new_revision: number;
+  snapshot_id: string | null;
+  changed_node_ids: string[];
+  changed_clip_ids: string[];
+  created_asset_ids: string[];
+  conflicts: Array<Record<string, unknown>>;
+  locked_violations: Array<Record<string, unknown>>;
+  validation_errors: string[];
+  plan_md: string | null;
+}

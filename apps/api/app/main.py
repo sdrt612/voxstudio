@@ -18,7 +18,9 @@ from .plugins.limiter import BaseConcurrencyLimiter, InMemoryConcurrencyLimiter,
 from .plugins.pipeline import PluginPipelineService
 from .plugins.registry import PluginRegistryService
 from .harness.context import AgentRunController
+from .harness.sandbox_manager import SandboxManager
 from .routers.agent_chat import router as agent_chat_router
+from .routers.sandbox_proxy import router as sandbox_proxy_router
 from .routers.agents import router as agents_router
 from .routers.auth import router as auth_router
 from .routers.health import router as health_router
@@ -176,6 +178,8 @@ def create_app(
         app.state.plugin_pipeline = pipeline
         app.state.job_service = AsyncJobService(app.state)
         app.state.agent_run_controller = AgentRunController()
+        app.state.sandbox_manager = SandboxManager(cfg, session_factory)
+        app.state.sandbox_runs = {}
 
         await init_db(engine)
         await _ensure_bucket_with_retry(store)
@@ -186,9 +190,28 @@ def create_app(
         async with session_factory() as session:
             await registry.seed_builtin_presets(session)
             await seed_builtin_prompts_and_skills(session)
+
+        reaper_task: asyncio.Task[None] | None = None
+        if cfg.sandbox_enabled and cfg.app_env != "test":
+            async def _idle_reaper_loop() -> None:
+                while True:
+                    await asyncio.sleep(60)
+                    try:
+                        await app.state.sandbox_manager.reap_idle_sandboxes()
+                    except Exception as exc:
+                        logger.warning("Idle sandbox reaper error: %s", exc)
+
+            reaper_task = asyncio.create_task(_idle_reaper_loop())
         try:
             yield
         finally:
+            if reaper_task is not None:
+                reaper_task.cancel()
+                try:
+                    await reaper_task
+                except asyncio.CancelledError:
+                    pass
+            await app.state.sandbox_manager.close_all()
             await edit_locks.close()
             await lim.close()
             await engine.dispose()
@@ -222,6 +245,7 @@ def create_app(
     app.include_router(review_router, dependencies=auth_deps)
     app.include_router(agents_router, dependencies=auth_deps)
     app.include_router(agent_chat_router, dependencies=auth_deps)
+    app.include_router(sandbox_proxy_router, dependencies=auth_deps)
     return app
 
 

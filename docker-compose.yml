@@ -66,10 +66,13 @@ services:
       RUSTFS_SECRET_KEY: ${RUSTFS_SECRET_KEY:-rustfsadmin}
       RUSTFS_BUCKET: ${RUSTFS_BUCKET:-voxstudio-media}
       PLUGIN_SECRET_KEY: ${PLUGIN_SECRET_KEY:-dev-change-me-in-production}
-      AUTH_MODE: ${AUTH_MODE:-single_user}
-      REQUIRE_AUTH: ${REQUIRE_AUTH:-false}
+      AUTH_MODE: ${AUTH_MODE:-strict}
+      REQUIRE_AUTH: ${REQUIRE_AUTH:-true}
       COOKIE_SECURE: ${COOKIE_SECURE:-false}
       AUTO_SEED_DEFAULT_ADMIN: ${AUTO_SEED_DEFAULT_ADMIN:-true}
+      DEFAULT_ADMIN_USERNAME: ${DEFAULT_ADMIN_USERNAME:-admin}
+      DEFAULT_ADMIN_PASSWORD: ${DEFAULT_ADMIN_PASSWORD:-zyjs}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000,http://localhost:3100,http://127.0.0.1:3100,http://10.31.51.232:3000,http://10.31.51.232:3100}
       ACCESS_TOKEN_EXPIRE_MINUTES: ${ACCESS_TOKEN_EXPIRE_MINUTES:-30}
       REFRESH_TOKEN_EXPIRE_DAYS: ${REFRESH_TOKEN_EXPIRE_DAYS:-14}
       OIDC_ENABLED: ${OIDC_ENABLED:-false}
@@ -80,8 +83,22 @@ services:
       ALLOW_PRIVATE_PLUGIN_URLS: ${ALLOW_PRIVATE_PLUGIN_URLS:-false}
       SSRF_ALLOWED_HOSTS: ${SSRF_ALLOWED_HOSTS:-host.docker.internal}
       ENABLE_BUILTIN_MOCKS: ${ENABLE_BUILTIN_MOCKS:-false}
+      SANDBOX_ENABLED: ${SANDBOX_ENABLED:-true}
+      SANDBOX_BACKEND: ${SANDBOX_BACKEND:-auto}
+      SANDBOX_IMAGE: ${SANDBOX_IMAGE:-voxstudio/audio-sandbox:v5}
+      SANDBOX_MAX_CONCURRENT: ${SANDBOX_MAX_CONCURRENT:-12}
+      SANDBOX_CPU_LIMIT: ${SANDBOX_CPU_LIMIT:-2.0}
+      SANDBOX_MEMORY_LIMIT: ${SANDBOX_MEMORY_LIMIT:-2g}
+      SANDBOX_DISK_QUOTA_MB: ${SANDBOX_DISK_QUOTA_MB:-10240}
+      SANDBOX_IDLE_TTL_SECONDS: ${SANDBOX_IDLE_TTL_SECONDS:-900}
+      SANDBOX_CMD_TIMEOUT_SECONDS: ${SANDBOX_CMD_TIMEOUT_SECONDS:-120}
+      SANDBOX_ROOT_DIR: ${SANDBOX_ROOT_DIR:-/var/lib/voxstudio/sandboxes}
+      AGENT_MAX_REACT_STEPS: ${AGENT_MAX_REACT_STEPS:-12}
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${SANDBOX_ROOT_DIR:-/var/lib/voxstudio/sandboxes}:${SANDBOX_ROOT_DIR:-/var/lib/voxstudio/sandboxes}
     ports:
       - "${API_PORT:-8000}:8000"
     depends_on:

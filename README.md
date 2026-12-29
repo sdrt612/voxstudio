@@ -20,26 +20,28 @@ VoxStudio 是一套面向**有声小说、精品广播剧、普通广播节目�
 voxstudio/
 ├── MASTER_SPEC.md                     # 项目设计宪法与分阶段规范
 ├── README.md                          # 本文档
-├── docker-compose.yml                 # pgvector(PG16) + RustFS + Valkey9 + API + MediaWorker + Web
+├── docker-compose.yml                 # pgvector(PG16) + RustFS + Valkey9 + API(挂载 docker.sock) + MediaWorker + Web
+├── docker/sandbox/                    # v6.0 独立音频沙盒镜像 (Dockerfile / vox_cli.py，--network none + 只读根 + UID 10001)
+├── voxstudio_v5_sandbox_agent_spec.md # Agent-Native 沙盒与三栏 IDE 架构规范
 ├── .dockerignore                      # Docker 构建上下文瘦身忽略配置
-├── .env.example                       # 环境变量模板（容器内网地址）
+├── .env.example                       # 环境变量模板（默认 strict 鉴权与局域网 CORS 示例）
 ├── packages/
 │   ├── contracts/                     # 核心契约层（Pydantic v2 + TypeScript Strict）
-│   └── plugin-sdk/                    # 6 大能力 SPI 基类、HTTP 适配器、Webhook 验签与内置 Mock 插件
+│   └── plugin-sdk/                    # 6 大能力 SPI 基类、HTTP 适配器、原生 Tool Calling（MiniMax）与 Webhook 验签
 ├── apps/
-│   ├── api/                           # FastAPI 核心服务、SQLModel、Alembic、RustFS、插件管线、DAW 导出器
+│   ├── api/                           # FastAPI 核心服务、SQLModel、Alembic(0007)、RustFS、插件管线、DAW 导出器
 │   │   └── app/
 │   │       ├── agents/                # 内建 Agent 编排（AI 声音导演 canvas_director_agent / 剪辑节奏 / 广播质检 / 语义配乐）
-│   │       ├── harness/               # v3.1 轻量 Python Agent Harness（loop.py 20步ReAct / tools.py 10工具 / mcp_server.py 审批门禁 / context.py）
-│   │       ├── routers/               # REST & SSE 路由（含 agent_chat.py AI副导演、prompts.py 三层提示词中心）
+│   │       ├── harness/               # Agent Harness（loop.py 原生 Tool Calling / atomic_tools.py 6+1 原子工具 / sandbox_manager.py 沙盒池 / workspace_mirror.py 双向镜像 / mcp_server.py）
+│   │       ├── routers/               # REST & SSE 路由（含 agent_chat.py、sandbox_proxy.py UDS 代理、prompts.py 三层提示词中心）
 │   │       └── services/              # RustFS 存储、edit_locks.py、prompt_registry.py、canvas_compiler.py、delivery_package.py、DAW 导出
 │   └── web/                           # Next.js 15 (App Router, PWA) 前端工作台
 │       └── src/
 │           ├── app/invite/[token]/    # 内网免邮件一次性邀请链接入驻页 (/invite/[token])
-│           ├── app/login/             # 三态独立登录 / 首次管理员初始化页 (/login)
-│           ├── components/layout/     # AppShell（4 项精简导航 + 深海暗色外壳 + 工作台设置抽屉）与 3 步 EpisodeWorkflowBar（含 Step 1 文字/画布切换）
-│           ├── components/home/       # StudioHomeWorkspace 声音创作台（三合一居中开工框 / 行号编辑区 / 实时预估时长 / 16:9 海报卡片）(/)
-│           ├── components/agent/      # AI 副导演抽屉（AgentDrawer / ApprovalCard / PlanCard / toolLabels.ts 人话引导与中文折叠细节）
+│           ├── app/login/             # 独立账号密码登录 / 首次管理员初始化页 (/login)
+│           ├── components/layout/     # AppShell（4 项精简导航 + 全局唯一可折叠 AI 制作人面板 ⌘K）与 3 步 EpisodeWorkflowBar（含制作清单与 AI 开关）
+│           ├── components/home/       # StudioHomeWorkspace 声音创作台（三合一居中开工框 + 手动起步入口 / 16:9 海报卡片）(/)
+│           ├── components/agent/      # AI 制作人三栏 IDE 抽屉（AgentDrawer / PlanMarkdownView / ApprovalCard / PlanCard / toolLabels.ts）
 │           ├── components/projects/   # 专辑级项目管理、ProjectCoverArt（含 16:9 氛围海报封面）、+ 成员弹窗与栏目模板克隆 (/projects)
 │           ├── components/script/     # QuickProduceHero 一键初版、voiceCards 听感音色卡与剧本台 (/script)
 │           ├── components/canvas/     # @xyflow/react L1/L2 两级无限画布（L1 分镜卡 / 声波条 / 锁卡 / 贝塞尔连线 / 单行工具栏 / useCanvasAgentBridge.ts）(/canvas)
@@ -65,29 +67,36 @@ voxstudio/
 └── tests/                             # 契约同步、Mock 插件、Phase 0–4 API 与黄金端到端测试
 ```
 
-## 快速启动（Docker Compose）
+## 快速启动与局域网访问（Docker Compose）
 
-1. 复制环境变量模板（宿主机 CLI 建议将地址改为 `localhost`，参见 `.env.example`）：
+1. 复制环境变量模板并替换为强随机 `PLUGIN_SECRET_KEY`（`AUTH_MODE=strict` 下默认值会拒绝启动）：
    ```bash
    cp .env.example .env
    ```
-2. 启动全套服务：
+   - 默认强制开启用户名/密码登录（已取消单机免密进入），初始管理员账号：`admin`，初始密码：`zyjs`（可通过 `DEFAULT_ADMIN_PASSWORD` 覆盖，**正式上线后请立即修改管理员密码**）。
+   - 若需通过局域网 IP 访问（例如 `http://10.31.51.232:3100`），请在 `.env` 中将对应来源加入 `CORS_ORIGINS`，并在纯 HTTP 内网环境下保持 `COOKIE_SECURE=false`（挂载 HTTPS 反向代理后再设为 `true`）。
+2. 构建独立音频沙盒镜像并准备宿主机沙盒目录（供 `voxstudio-api` 跨容器拉起 `--network none` 隔离沙盒）：
+   ```bash
+   docker build -t voxstudio/audio-sandbox:v5 docker/sandbox
+   sudo mkdir -p /var/lib/voxstudio/sandboxes && sudo chown -R 10001:10001 /var/lib/voxstudio/sandboxes && sudo chmod 777 /var/lib/voxstudio/sandboxes
+   ```
+3. 启动全套服务：
    ```bash
    docker compose up -d --build
    ```
-3. 访问入口：
+4. 访问入口：
 
 | 服务 | 容器名 | 地址 | 说明 |
 | :--- | :--- | :--- | :--- |
-| Web 前端工作台 (PWA) | `voxstudio-web` | `http://localhost:3000`（冲突可设 `WEB_PORT`，本机当前为 `3100`） | `/login`、`/`、`/projects`、`/script`、`/canvas`、`/timeline`、`/prompts`、`/review`、`/assets`、`/plugins`、`/team`、`/preferences`、`/invite/[token]` |
-| FastAPI 核心服务 | `voxstudio-api` | `http://localhost:8000` | 健康检查 `/health`，Swagger 文档 `/docs` |
-| PostgreSQL 16 + pgvector | `voxstudio-postgres` | `localhost:5432` | `JSONB` 工程存储 + `vector` 扩展 |
+| Web 前端工作台 (PWA) | `voxstudio-web` | `http://localhost:3100`（局域网：`http://10.31.51.232:3100`，默认模板端口 `3000`） | `/login`（强制登录）、`/`、`/projects`、`/script`、`/canvas`、`/timeline`、`/prompts`、`/review`、`/assets`、`/plugins`、`/team`、`/preferences`、`/invite/[token]` |
+| FastAPI 核心服务 | `voxstudio-api` | `http://localhost:8000`（局域网：`http://10.31.51.232:8000`） | 健康检查 `/health`，Swagger 文档 `/docs`，挂载 `/var/run/docker.sock` 与沙盒目录 |
+| PostgreSQL 16 + pgvector | `voxstudio-postgres` | `localhost:5432` | `JSONB` 工程存储 + `vector` 扩展 + Alembic `0007_v5_sandbox_workspace` |
 | RustFS S3 API | `voxstudio-rustfs` | `http://localhost:9000` | Path-Style S3 对象存储（默认桶 `voxstudio-media`） |
 | RustFS Console | `voxstudio-rustfs` | `http://localhost:9001/rustfs/console/` | 存储管理控制台（开发默认 `rustfsadmin` / `rustfsadmin`） |
 | Valkey 9 | `voxstudio-valkey` | `localhost:6379` | Celery 队列与分布式插件并发限流 |
 | Celery Media Worker | `voxstudio-media-worker` | 消费 `valkey:6379/0` | 异步双流媒资入库与多轨混音渲染 |
 
-> **安全提醒**：`rustfsadmin` 与 `PLUGIN_SECRET_KEY` 仅限本地开发，生产部署请务必更换凭据；若将 RustFS 的 Named Volume 改为宿主机 bind mount，请确保目录归属 UID:GID `10001:10001`。
+> **安全提醒**：`rustfsadmin`、初始密码 `zyjs` 与 `PLUGIN_SECRET_KEY` 仅用于初始部署，生产使用前请务必修改管理员密码并轮换密钥；若将 RustFS 的 Named Volume 改为宿主机 bind mount，请确保目录归属 UID:GID `10001:10001`。
 
 ## 核心 REST API 总览（Phase 0–4）
 
@@ -231,3 +240,9 @@ cd apps/api && ../../.venv/bin/alembic upgrade head
   - **内网实测 26 项问题全量整改**：对照《VoxStudio 平台实测评估报告》完成修复——合规交付包升级真实中文字体 PDF（零乱码 `??`）、`-16.01 LUFS / -1.64 dBTP` 播客 M4A（含封面与章节）与真实 SRT 字幕；修复 `AUTH_MODE=single_user` 显式警示、资产页 `peaks` 请求风暴收敛（`106 → 2`）、中文情绪与编号显示、母带/预览切换、删除按钮明确标签与无变更保存禁用态。
   - **彻底清除 Mock 污染与结构化跨项目标签**：`ENABLE_BUILTIN_MOCKS` 默认设为 `false`，清退全部 6 个模拟插件与 42 条历史 Mock/烟测音频；新增 Alembic `0006_asset_content_tags`、`AssetContentTags` 双端契约与 `services/media_tagging.py`（分类 / 情绪 / 场景 / 声学要素 / 使用建议 / 关键词 / 来源引擎 / `reusable`），自动回填 `pgvector` 向量索引支持跨项目复用检索。
   - **即梦 Seed Audio 1.5 打造 520 款 48kHz/24-bit 通用音效库**：通过即梦画布无参考音色纯音效提示词管线分批入库（首批高频 20 条 + 广播剧/广播节目/有声小说 12 大品类 **400 条** + 游戏近远程打击/魔法/物品动作/UI 点击 2 批 **100 条**），全部统一转码为 `48kHz/24-bit` 立体声 `master.wav` + `preview.opus` + `peaks.json` 三件套并写入全局跨项目资产库（全站资产达 **639 条** / 可复用 **527 条**）。
+- [x] **v6.0 Agent-Native 隔离音频沙盒池、三栏 AI 制作人 IDE、严格登录与局域网部署**：
+  - **手动起步 + 中途随时调用 AI**：首页「新建空白剧集（手动起步）」支持纯手工零 AI 完成上传/录音/520 音效库检索/剪辑/渲染/合规交付，且无任何禁用 AI 锁定标记；`EpisodeWorkflowBar` 与全局右下角按钮（避让试听条）支持任意阶段一键唤起 AI 制作人与配音。
+  - **独立硬化音频沙盒与双向工程镜像**：新增 `docker/sandbox/`（`voxstudio/audio-sandbox:v5`，`--network none`、只读根文件系统、UID `10001`、`/usr/local/bin/vox`）、`sandbox_manager.py`（并发上限 `429`、配额 `507`、空闲 TTL 回收）、每用户宿主 Unix Domain Socket 代理（`sandbox_proxy.py`）、`workspace_mirror.py` 双向镜像与 6 步安全回写（校验、`409` 乐观锁、`403` 锁定保护、双流自动入库、保留 Take 1 与 `[agent_pre_apply]` 快照、原子提交）及 Alembic `0007_v5_sandbox_workspace`；`voxstudio-api` 集成 `docker-cli` 与 `/var/run/docker.sock` 跨容器拉起沙盒。
+  - **6+1 原子工具、原生 Tool Calling 与质检自愈**：`minimax.py` 支持原生 `tools`/`tool_calls`（400 自动降级）；新增 `atomic_tools.py`（`read_file` / `edit_file` / `run_bash` / `vox_ai` / `inspect_audio` / `apply_to_studio` / `request_approval`），支持 `run_bash` 超 10s 自动转后台 SSE 日志流、`inspect_audio` 响度/真峰值/时长/可选 ASR CER 质检及自愈熔断（2 次本地 FFmpeg 修复 / 3 次付费重试，失败写入 `plan.md` 标为 `需人工听检`）；`mcp_server.py` 支持 `SANDBOX_EXPOSE_MCP` 按需暴露原子工具并对高风险动作要求 `confirm: true`。
+  - **前端三栏「AI 制作人」IDE**：`AppShell` 挂载全局唯一可折叠 `AgentDrawer`（默认收起保持 100% 纯手工宽度，支持 `Ctrl/Cmd+K`），内置 `PlanMarkdownView`（`plan.md` 制作清单交互编辑）、拖拽上传音频/剧本、单行折叠终端日志 SSE、内联波形试听与一键应用（替换当前片段 / 存为新 Take / 作为新轨插入）。
+  - **取消单机免登录与局域网部署收口**：后端与前端默认统一切换为 `AUTH_MODE=strict` / `REQUIRE_AUTH=true`，移除登录页免密直入入口；默认初始管理员密码调整为 `zyjs`（`admin`），线上无损轮换强随机 `PLUGIN_SECRET_KEY` 并重加密全部插件凭据；配置 `CORS_ORIGINS` 与 `COOKIE_SECURE=false` 打通 `http://10.31.51.232:3100` 局域网全功能访问。

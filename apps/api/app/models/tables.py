@@ -62,6 +62,14 @@ class EpisodeRow(SQLModel, table=True):
         default=1,
         sa_column=Column(Integer, nullable=False, server_default="1"),
     )
+    workspace_revision: int = Field(
+        default=1,
+        sa_column=Column(Integer, nullable=False, server_default="1"),
+    )
+    active_plan_md: str | None = Field(
+        default=None,
+        sa_column=Column(Text, nullable=True),
+    )
     review_stage: str = Field(default="draft", max_length=32)
     script_ir_json: dict[str, Any] | None = Field(
         default=None,
@@ -759,4 +767,75 @@ class AgentApprovalRow(SQLModel, table=True):
     decided_at: datetime | None = Field(
         default=None,
         sa_column=Column(DateTime(timezone=True), nullable=True),
+    )
+
+
+# ---------------------------------------------------------------------------
+# v5.0 Per-User Audio Sandbox Pool & Audio QA Reports
+# ---------------------------------------------------------------------------
+
+
+class SandboxInstanceRow(SQLModel, table=True):
+    __tablename__ = "sandbox_instances"
+    __table_args__ = (
+        Index("ix_sandbox_instances_user_id", "user_id", unique=True),
+        Index("ix_sandbox_instances_status", "status"),
+    )
+
+    sandbox_id: str = Field(primary_key=True, max_length=128)
+    user_id: str = Field(max_length=128)
+    container_id: str | None = Field(default=None, max_length=256)
+    status: str = Field(default="stopped", max_length=32)  # starting|running|idle|stopped
+    active_episode_id: str | None = Field(default=None, max_length=128)
+    cpu_limit: float = Field(default=2.0, sa_column=Column(Float, nullable=False, server_default="2.0"))
+    memory_limit_mb: int = Field(default=2048, sa_column=Column(Integer, nullable=False, server_default="2048"))
+    disk_used_mb: float = Field(default=0.0, sa_column=Column(Float, nullable=False, server_default="0.0"))
+    last_active_at: datetime = Field(
+        default_factory=_utc_now,
+        sa_column=Column(DateTime(timezone=True), nullable=False),
+    )
+    created_at: datetime = Field(
+        default_factory=_utc_now,
+        sa_column=Column(DateTime(timezone=True), nullable=False),
+    )
+
+
+class AudioQAReportRow(SQLModel, table=True):
+    __tablename__ = "audio_qa_reports"
+    __table_args__ = (
+        Index("ix_audio_qa_reports_episode_id", "episode_id"),
+        Index("ix_audio_qa_reports_asset_id", "asset_id"),
+    )
+
+    report_id: str = Field(primary_key=True, max_length=128)
+    episode_id: str | None = Field(
+        default=None,
+        sa_column=Column(
+            String(128),
+            ForeignKey("episodes.episode_id", ondelete="CASCADE"),
+            nullable=True,
+        ),
+    )
+    asset_id: str | None = Field(default=None, max_length=128)
+    node_id: str | None = Field(default=None, max_length=128)
+    passed: bool = Field(
+        default=True,
+        sa_column=Column(Boolean, nullable=False, server_default="true"),
+    )
+    lufs: float | None = Field(default=None, sa_column=Column(Float, nullable=True))
+    true_peak_dbtp: float | None = Field(default=None, sa_column=Column(Float, nullable=True))
+    duration_sec: float | None = Field(default=None, sa_column=Column(Float, nullable=True))
+    asr_text: str | None = Field(default=None, sa_column=Column(Text, nullable=True))
+    cer_ratio: float | None = Field(default=None, sa_column=Column(Float, nullable=True))
+    issues_json: list[dict[str, Any]] = Field(
+        default_factory=list,
+        sa_column=Column(JSONBType, nullable=False),
+    )
+    auto_fix_attempts: int = Field(
+        default=0,
+        sa_column=Column(Integer, nullable=False, server_default="0"),
+    )
+    created_at: datetime = Field(
+        default_factory=_utc_now,
+        sa_column=Column(DateTime(timezone=True), nullable=False),
     )

@@ -237,7 +237,15 @@ export function ScriptStudioWorkspace() {
   const [showCharAdvanced, setShowCharAdvanced] = useState(false);
   const [showImportAdvanced, setShowImportAdvanced] = useState(false);
   const [quickProduceModalOpen, setQuickProduceModalOpen] = useState(false);
-  const [manualBypassHero, setManualBypassHero] = useState(false);
+  const [manualBypassHero, setManualBypassHero] = useState(
+    () => searchParams.get("manual") === "1",
+  );
+  const [sfxPickerOpen, setSfxPickerOpen] = useState(false);
+  const [sfxPickerQuery, setSfxPickerQuery] = useState("");
+  const [sfxPickerResults, setSfxPickerResults] = useState<MediaAsset[]>([]);
+  const [sfxPickerBusy, setSfxPickerBusy] = useState(false);
+  const [dragOverLineId, setDragOverLineId] = useState<string | null>(null);
+  const [uploadingLineId, setUploadingLineId] = useState<string | null>(null);
   const [pushingTimeline, setPushingTimeline] = useState(false);
   const [scriptHydratedVer, setScriptHydratedVer] = useState(0);
 
@@ -354,13 +362,13 @@ export function ScriptStudioWorkspace() {
         ]);
         setCharacters(chars);
         resetScriptHistory(ir);
-        setManualBypassHero(false);
+        setManualBypassHero(searchParams.get("manual") === "1");
         setScriptHydratedVer((v) => v + 1);
       } catch (err) {
         setError(err instanceof Error ? err.message : "加载剧本失败");
       }
     },
-    [resetScriptHistory],
+    [resetScriptHistory, searchParams],
   );
 
   useEffect(() => {
@@ -376,6 +384,60 @@ export function ScriptStudioWorkspace() {
       setSegmentSkillIds([]);
     }
   }, [currentProject?.project_id]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const handleUploadLineAudio = async (line: ScriptLine, file: File) => {
+    setUploadingLineId(line.line_id);
+    setError(null);
+    try {
+      const fd = new FormData();
+      fd.append("file", file);
+      fd.append("name", file.name.replace(/\.[^.]+$/, "") || line.line_id);
+      fd.append("kind", "dialogue_take");
+      if (projectId) fd.append("project_id", projectId);
+      const asset = await api.uploadMediaFile(fd);
+      setAllAudioAssets((prev) => [asset, ...prev]);
+      const newTake = {
+        take_id: `take-up-${Date.now().toString(36)}`,
+        plugin_id: "human-upload",
+        media_asset_id: asset.media_asset_id,
+        duration_ms: asset.duration_ms,
+        emotion_tag: line.emotion_tag,
+        speed_factor: 1.0,
+        params: { source: "local_upload", filename: file.name },
+        created_at: new Date().toISOString(),
+      };
+      updateLine(line.line_id, {
+        takes: [...line.takes, newTake],
+        active_take_id: newTake.take_id,
+      });
+      flash(`已上传本地音频并存为 Take ${line.takes.length + 1}（原 Take 已保留）：${asset.name}`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "上传音频失败");
+    } finally {
+      setUploadingLineId(null);
+    }
+  };
+
+  const loadSfxLibraryPicker = useCallback(async (q: string) => {
+    setSfxPickerBusy(true);
+    try {
+      const [sfxList, rtList] = await Promise.all([
+        api.listMedia({ kind: "sfx", reusable_only: true, q: q || undefined, limit: 30 }),
+        api.listMedia({ kind: "room_tone", reusable_only: true, q: q || undefined, limit: 15 }),
+      ]);
+      setSfxPickerResults([...sfxList, ...rtList]);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "检索音效库失败");
+    } finally {
+      setSfxPickerBusy(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!sfxPickerOpen) return;
+    const t = window.setTimeout(() => void loadSfxLibraryPicker(sfxPickerQuery), 180);
+    return () => window.clearTimeout(t);
+  }, [sfxPickerOpen, sfxPickerQuery, loadSfxLibraryPicker]);
 
   const handleUploadSlotAudio = async (sceneId: string, file: File) => {
     setSlotUploadingId(sceneId);
@@ -1248,6 +1310,14 @@ export function ScriptStudioWorkspace() {
               </button>
               <button
                 type="button"
+                onClick={() => setSfxPickerOpen((v) => !v)}
+                className="inline-flex items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/15 px-2 py-1 text-[11px] font-medium text-amber-200 hover:bg-amber-500/25"
+                title="从全局可复用 520 音效与底噪库搜索、试听并插入"
+              >
+                <Upload className="h-3 w-3 rotate-180" /> 从音效库添加
+              </button>
+              <button
+                type="button"
                 onClick={() => {
                   const base = scriptPresent ?? {
                     episode_id: episodeId,
@@ -1347,6 +1417,93 @@ export function ScriptStudioWorkspace() {
                     ? `余量 ${fmtClock(rundownStats.delta)}`
                     : `超时 ${fmtClock(-rundownStats.delta)}`}
                 </span>
+              )}
+            </div>
+          )}
+
+          {sfxPickerOpen && (
+            <div className="studio-card space-y-2 border-amber-500/35 bg-[#12151d] p-3 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <div className="font-medium text-amber-200">从全局音效库添加（无需 AI · 一键试听与挂载）</div>
+                <button
+                  type="button"
+                  onClick={() => setSfxPickerOpen(false)}
+                  className="rounded p-1 text-zinc-400 hover:bg-[#1e222e] hover:text-white"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+              <input
+                className="w-full rounded-md border border-[#2a2f3b] bg-[#0d0f14] px-2.5 py-1.5 text-xs text-zinc-100 placeholder-zinc-500 outline-none focus:border-amber-400"
+                placeholder="搜索音效或底噪（如：雨声、脚步、门铃、剑、UI、雷声）…"
+                value={sfxPickerQuery}
+                onChange={(e) => setSfxPickerQuery(e.target.value)}
+              />
+              {sfxPickerBusy ? (
+                <div className="py-2 text-[11px] text-zinc-400">正在检索音效库…</div>
+              ) : (
+                <div className="max-h-56 space-y-1.5 overflow-y-auto pr-1">
+                  {sfxPickerResults.length === 0 ? (
+                    <div className="py-3 text-center text-[11px] text-zinc-500">未找到匹配音效，可换个关键词重试</div>
+                  ) : (
+                    sfxPickerResults.map((asset) => (
+                      <div
+                        key={asset.media_asset_id}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#242936] bg-[#0e1015] px-2.5 py-1.5"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="truncate text-[11px] font-medium text-zinc-100">
+                            {asset.name}
+                          </div>
+                          <div className="flex items-center gap-1.5 text-[10px] text-zinc-500">
+                            <span>{asset.kind === "room_tone" ? "底噪" : "音效"}</span>
+                            <span>{(asset.duration_ms / 1000).toFixed(1)}s</span>
+                            {asset.content_tags?.category && (
+                              <span className="truncate text-amber-300/80">{asset.content_tags.category}</span>
+                            )}
+                          </div>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => useVoxStore.getState().playAsset(asset.media_asset_id, asset.name)}
+                            className="rounded border border-[#2a2f3b] px-2 py-0.5 text-[10px] text-zinc-200 hover:border-cyan-400 hover:text-cyan-200"
+                          >
+                            试听
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const base = scriptPresent ?? {
+                                episode_id: episodeId,
+                                characters,
+                                scenes: [],
+                                version: 1,
+                              };
+                              const withSlot = createAudioSlotScene(
+                                base,
+                                asset.kind === "room_tone" ? "bed_music" : "field_recording",
+                                asset.name,
+                              );
+                              const added = withSlot.scenes[withSlot.scenes.length - 1];
+                              if (added) {
+                                added.slot_media_asset_id = asset.media_asset_id;
+                                added.slot_media_name = asset.name;
+                                added.slot_duration_ms = asset.duration_ms;
+                                added.target_duration_s = Math.max(1, Math.round(asset.duration_ms / 1000));
+                              }
+                              setScript(withSlot);
+                              flash(`已将「${asset.name}」加入剧本串联单`);
+                            }}
+                            className="rounded border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[10px] text-amber-200 hover:bg-amber-500/25"
+                          >
+                            + 加入环节
+                          </button>
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
               )}
             </div>
           )}
@@ -2110,7 +2267,26 @@ export function ScriptStudioWorkspace() {
                         return (
                           <div
                             key={line.line_id}
-                            className="space-y-2 rounded-lg border border-studio-border bg-studio-bg/80 p-3"
+                            onDragOver={(e) => {
+                              if (Array.from(e.dataTransfer.types).includes("Files")) {
+                                e.preventDefault();
+                                setDragOverLineId(line.line_id);
+                              }
+                            }}
+                            onDragLeave={() => setDragOverLineId((cur) => (cur === line.line_id ? null : cur))}
+                            onDrop={(e) => {
+                              const file = e.dataTransfer.files?.[0];
+                              setDragOverLineId(null);
+                              if (file && /\.(wav|mp3|flac|m4a|ogg|aac)$/i.test(file.name)) {
+                                e.preventDefault();
+                                void handleUploadLineAudio(line, file);
+                              }
+                            }}
+                            className={`space-y-2 rounded-lg border bg-studio-bg/80 p-3 transition ${
+                              dragOverLineId === line.line_id
+                                ? "border-cyan-400 ring-1 ring-cyan-400/50"
+                                : "border-studio-border"
+                            }`}
                           >
                             <div className="flex flex-wrap items-center gap-2">
                               {chMeta && (
@@ -2255,6 +2431,24 @@ export function ScriptStudioWorkspace() {
                                 </button>
                                 {!isOmni && (
                                   <div className="ml-1 flex items-center gap-1">
+                                    <label
+                                      className="inline-flex cursor-pointer items-center gap-1 rounded border border-[#2a2f3b] bg-[#161922] px-2 py-1 text-[10px] text-zinc-200 hover:border-cyan-400/60 hover:text-cyan-200"
+                                      title="上传本地音频 (.wav/.mp3/.flac/.m4a) 作为新 Take，不覆盖原 Take"
+                                    >
+                                      <Upload className="h-3 w-3 text-cyan-400" />
+                                      <span>{uploadingLineId === line.line_id ? "上传中…" : "上传音频"}</span>
+                                      <input
+                                        type="file"
+                                        accept=".wav,.mp3,.flac,.m4a,.ogg,.aac,audio/*"
+                                        className="hidden"
+                                        disabled={uploadingLineId === line.line_id}
+                                        onChange={(e) => {
+                                          const f = e.target.files?.[0];
+                                          if (f) void handleUploadLineAudio(line, f);
+                                          e.target.value = "";
+                                        }}
+                                      />
+                                    </label>
                                     <MicRecordButton
                                       kind="dialogue_take"
                                       projectId={projectId}

@@ -6,6 +6,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import type { SelectedNodeChip } from "@/components/agent/AgentDrawer";
 import { api, type AsyncJobDTO } from "@/lib/api";
+import { useVoxStore } from "@/lib/store";
 
 import type { NodeMeta } from "./CanvasNodes";
 
@@ -48,14 +49,19 @@ export function useCanvasAgentBridge({
   onFlash,
   onError,
 }: UseCanvasAgentBridgeOptions) {
-  const [agentOpen, setAgentOpen] = useState<boolean>(() => Boolean(initialSessionId));
+  const agentOpen = useVoxStore((s) => s.aiPanelOpen);
+  const setAgentOpen = useVoxStore((s) => s.setAiPanelOpen);
+  const setSelectedCanvasNodes = useVoxStore((s) => s.setSelectedCanvasNodes);
+  const workspaceRefreshNonce = useVoxStore((s) => s.workspaceRefreshNonce);
+  const lastChangedNodeIds = useVoxStore((s) => s.lastChangedNodeIds);
   const [aiHighlightIds, setAiHighlightIds] = useState<Set<string>>(() => new Set());
   const [highlightedNodeId, setHighlightedNodeId] = useState<string | null>(null);
   const highlightTimerRef = useRef<number | null>(null);
+  const seenRefreshRef = useRef(workspaceRefreshNonce);
 
   useEffect(() => {
     if (initialSessionId) setAgentOpen(true);
-  }, [initialSessionId]);
+  }, [initialSessionId, setAgentOpen]);
 
   useEffect(() => {
     return () => {
@@ -123,6 +129,19 @@ export function useCanvasAgentBridge({
       })
       .filter((x): x is SelectedNodeChip => x !== null);
   }, [isOverviewMode, selectedSceneCardId, selectedIds, inspectorNodeId, nodes, nodeMeta]);
+
+  // Publish canvas selection into global store for AppShell's unified AI Producer panel
+  useEffect(() => {
+    setSelectedCanvasNodes(selectedAgentNodes);
+  }, [selectedAgentNodes, setSelectedCanvasNodes]);
+
+  // Reload canvas automatically when global AI panel updates workspace
+  useEffect(() => {
+    if (workspaceRefreshNonce !== seenRefreshRef.current) {
+      seenRefreshRef.current = workspaceRefreshNonce;
+      void reloadCanvasInPlace(lastChangedNodeIds);
+    }
+  }, [workspaceRefreshNonce, lastChangedNodeIds, reloadCanvasInPlace]);
 
   const handleCanvasPatched = useCallback(
     (changedIds: string[], skippedLocked: string[]) => {

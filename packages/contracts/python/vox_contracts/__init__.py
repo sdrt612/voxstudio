@@ -8,6 +8,11 @@ from .agent import (
     AgentSessionStatus,
     AgentToolRisk,
     AgentToolSpec,
+    AudioQAIssue,
+    AudioQAReport,
+    SandboxLifecycleStatus,
+    SandboxStatus,
+    WorkspaceApplyResult,
 )
 from .canvas import CanvasEdge, CanvasGraph, CanvasNode, CanvasViewport, XYPosition
 from .common import (
@@ -121,6 +126,11 @@ __all__ = [
     "AgentApproval",
     "AgentMessage",
     "AgentSession",
+    "SandboxLifecycleStatus",
+    "SandboxStatus",
+    "AudioQAIssue",
+    "AudioQAReport",
+    "WorkspaceApplyResult",
     "AssetContentTags",
     "VoiceRightsMetadata",
     "CopyrightMetadata",

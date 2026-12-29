@@ -2,8 +2,6 @@
 
 import {
   AudioLines,
-  ChevronDown,
-  ChevronUp,
   KeyRound,
   Loader2,
   ShieldCheck,
@@ -45,8 +43,6 @@ export function LoginPageView() {
   const [status, setStatus] = useState<AuthStatusDTO | null>(null);
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [loading, setLoading] = useState(true);
-  const [enteringSingle, setEnteringSingle] = useState(false);
-  const [showSwitchForm, setShowSwitchForm] = useState(true);
 
   const [username, setUsername] = useState("admin");
   const [displayName, setDisplayName] = useState("制片主任");
@@ -63,7 +59,7 @@ export function LoginPageView() {
       } catch {
         if (active) {
           setStatus({
-            auth_mode: "single_user",
+            auth_mode: "strict",
             needs_setup: false,
             oidc_enabled: false,
             oidc_issuer_url: null,
@@ -93,7 +89,6 @@ export function LoginPageView() {
   }, []);
 
   const needsSetup = Boolean(status?.needs_setup);
-  const isStrict = status?.auth_mode === "strict";
   const dbOk = health?.components["database"]?.status === "ok";
   const queueOk = health?.components["valkey"]?.status === "ok";
   const storageOk = health?.components["rustfs"]?.status === "ok";
@@ -124,23 +119,6 @@ export function LoginPageView() {
       setError(err instanceof Error ? err.message : "认证失败，请重试");
     } finally {
       setSubmitting(false);
-    }
-  };
-
-  const handleEnterSingleUser = async () => {
-    setEnteringSingle(true);
-    setError(null);
-    try {
-      const res = await api.enterSingleUser();
-      setAuthSession(res.user, { authMode: "single_user", needsSetup: false });
-      if (res.user.preferences) {
-        setPreferences(res.user.preferences);
-      }
-      router.replace(nextPath);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "进入工作台失败，请重试");
-    } finally {
-      setEnteringSingle(false);
     }
   };
 
@@ -316,16 +294,16 @@ export function LoginPageView() {
                 <span>创建管理员并进入工作台</span>
               </button>
             </form>
-          ) : isStrict ? (
+          ) : (
             <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
               <div className="space-y-1">
                 <div className="inline-flex items-center gap-1.5 rounded-md bg-sky-500/10 px-2 py-0.5 text-[10px] font-medium text-sky-300 ring-1 ring-sky-500/30">
                   <KeyRound className="h-3 w-3" />
-                  团队严格鉴权模式
+                  团队账号密码登录
                 </div>
                 <h2 className="pt-1 text-lg font-semibold text-white">登录 VoxStudio 工作台</h2>
                 <p className="text-xs text-zinc-400">
-                  14 天免密保持登录 · HttpOnly Refresh Cookie 安全保护
+                  使用用户名与密码登录 · 14 天 HttpOnly 会话安全保护
                 </p>
               </div>
               <div className="space-y-3">
@@ -377,74 +355,6 @@ export function LoginPageView() {
                 如需账号请联系管理员发送专属一次性邀请链接
               </p>
             </form>
-          ) : (
-            <div className="space-y-4">
-              <div className="space-y-1.5">
-                <div className="inline-flex items-center gap-1.5 rounded-md bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium text-emerald-300 ring-1 ring-emerald-500/30">
-                  <Sparkles className="h-3 w-3" />
-                  当前为本地单人免密模式
-                </div>
-                <h2 className="pt-1 text-lg font-semibold text-white">欢迎进入 VoxStudio</h2>
-                <p className="text-xs leading-relaxed text-zinc-400">
-                  当前环境以 <code className="rounded bg-[#0d0f13] px-1 text-zinc-200">single_user</code> 模式运行，可直接免密进入创作工作台。如需在团队内网开启账号隔离，请在 <code className="rounded bg-[#0d0f13] px-1 text-zinc-200">.env</code> 中设置 <code className="rounded bg-[#0d0f13] px-1 text-zinc-200">AUTH_MODE=strict</code>。
-                </p>
-              </div>
-              <button
-                type="button"
-                disabled={enteringSingle}
-                onClick={() => void handleEnterSingleUser()}
-                className="flex w-full items-center justify-center gap-2 rounded-xl bg-sky-500 py-2.5 text-sm font-semibold text-slate-950 transition hover:bg-sky-400 disabled:opacity-60"
-              >
-                {enteringSingle && <Loader2 className="h-4 w-4 animate-spin" />}
-                <span>直接进入工作台</span>
-              </button>
-
-              <div className="rounded-xl border border-[#242936] bg-[#101319]">
-                <button
-                  type="button"
-                  onClick={() => setShowSwitchForm((v) => !v)}
-                  className="flex w-full items-center justify-between px-3.5 py-2.5 text-xs font-medium text-zinc-300 transition hover:text-white"
-                >
-                  <span>切换协作成员账号</span>
-                  {showSwitchForm ? (
-                    <ChevronUp className="h-4 w-4 text-zinc-500" />
-                  ) : (
-                    <ChevronDown className="h-4 w-4 text-zinc-500" />
-                  )}
-                </button>
-                {showSwitchForm && (
-                  <form
-                    onSubmit={(e) => void handleSubmit(e)}
-                    className="space-y-2.5 border-t border-[#242936] p-3.5"
-                  >
-                    <input
-                      required
-                      className="w-full rounded-lg border border-[#2a2f3d] bg-[#0d0f13] px-3 py-2 text-xs text-zinc-100 outline-none focus:border-sky-400"
-                      placeholder="用户名"
-                      value={username}
-                      onChange={(e) => setUsername(e.target.value)}
-                    />
-                    <input
-                      required
-                      type="password"
-                      className="w-full rounded-lg border border-[#2a2f3d] bg-[#0d0f13] px-3 py-2 text-xs text-zinc-100 outline-none focus:border-sky-400"
-                      placeholder="密码"
-                      value={password}
-                      onChange={(e) => setPassword(e.target.value)}
-                    />
-                    {error && <div className="text-xs text-rose-300">{error}</div>}
-                    <button
-                      type="submit"
-                      disabled={submitting}
-                      className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 py-2 text-xs font-medium text-sky-300 transition hover:bg-sky-500/25"
-                    >
-                      {submitting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                      <span>登录并切换账号</span>
-                    </button>
-                  </form>
-                )}
-              </div>
-            </div>
           )}
         </div>
       </section>
