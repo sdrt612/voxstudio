@@ -40,6 +40,7 @@ from ..models.tables import CharacterBibleRow, EpisodeRow, MediaAssetRow, Projec
 from ..agents.canvas_director_agent import generate_ai_director_canvas
 from ..services.canvas_compiler import CompileCanvasRequest, compile_canvas_graph
 from ..services.jobs import AsyncJobService
+from ..services.media_tagging import build_asset_content_tags, build_human_asset_name
 from ..services.storage import StorageBackend
 from ..plugins.limiter import ConcurrencyLimitExceeded
 from ..plugins.pipeline import PluginPipelineService
@@ -91,8 +92,10 @@ class PushToTimelineRequest(BaseModel):
 
 _DEFAULT_FEMALE_VOICES = ("female-chengshu", "female-shaonv", "female-yujie", "audiobook_female_1")
 _DEFAULT_MALE_VOICES = ("male-qn-jingying", "male-qn-qingse", "audiobook_male_1", "male-qn-badao")
-_FEMALE_NAME_HINTS = ("女", "夏", "清", "姐", "母", "妈", "芳", "琳", "晓", "婷", "雪", "薇", "娜", "小美", "阿姨")
+_BROADCAST_MALE_VOICES = ("male-qn-jingying", "male-qn-qingse", "male-qn-badao")
+_FEMALE_NAME_HINTS = ("女", "夏", "清", "姐", "母", "妈", "芳", "琳", "晓", "婷", "雪", "薇", "娜", "小美", "阿姨", "念", "晚")
 _ELDER_NAME_HINTS = ("爷", "老", "伯", "叔", "翁", "苍老", "怀安", "大师", "祖")
+_HOST_ALIAS_SEATS = ("男主播", "女主播", "主播1", "主持人", "播音员")
 
 
 async def assign_default_sensory_voices(
@@ -100,6 +103,8 @@ async def assign_default_sensory_voices(
     project_id: str,
 ) -> list[CharacterBibleRow]:
     """Ensure every character in the project has a sensible sensory voice_id or voice master."""
+    proj = await session.get(ProjectRow, project_id)
+    is_broadcast = proj is not None and proj.mode == ProjectMode.RADIO_PROGRAM.value
     char_rows = await _load_project_characters(session, project_id)
     f_idx = 0
     m_idx = 0
@@ -116,6 +121,9 @@ async def assign_default_sensory_voices(
             f_idx += 1
         elif "旁白" in name or "报幕" in name:
             voice_id = "audiobook_male_1"
+        elif is_broadcast:
+            voice_id = _BROADCAST_MALE_VOICES[m_idx % len(_BROADCAST_MALE_VOICES)]
+            m_idx += 1
         else:
             voice_id = _DEFAULT_MALE_VOICES[m_idx % len(_DEFAULT_MALE_VOICES)]
             m_idx += 1
@@ -356,6 +364,7 @@ async def run_script_segmentation(
         for alias in cr.aliases_json or []:
             char_by_name[str(alias).strip().lower()] = cr
 
+    reused_seat_ids: set[str] = set()
     scenes_out: list[ScriptScene] = []
     for s_idx, s_raw in enumerate(raw_scenes, start=1):
         lines_out: list[ScriptLine] = []
@@ -363,6 +372,25 @@ async def run_script_segmentation(
             speaker = str(l_raw.get("speaker") or l_raw.get("character") or "旁白").strip()
             key = speaker.lower()
             char_row = char_by_name.get(key)
+            if char_row is None and speaker in ("主播", "主持人", "主理人"):
+                # Reuse unused initial host seat (e.g. 男主播 / 女主播 / 主播1) instead of creating duplicate 0-line role
+                seat = next(
+                    (
+                        r
+                        for r in char_rows
+                        if r.character_id not in reused_seat_ids
+                        and (r.name in _HOST_ALIAS_SEATS or r.name.startswith("主播"))
+                    ),
+                    None,
+                )
+                if seat is not None:
+                    if seat.name not in (seat.aliases_json or []):
+                        seat.aliases_json = [*list(seat.aliases_json or []), seat.name]
+                    seat.name = speaker
+                    session.add(seat)
+                    char_by_name[key] = seat
+                    reused_seat_ids.add(seat.character_id)
+                    char_row = seat
             if char_row is None and payload.auto_create_characters:
                 char_row = CharacterBibleRow(
                     character_id=f"char-{uuid.uuid4().hex[:10]}",
@@ -551,12 +579,36 @@ async def _synthesize_single_line(
         target_duration_ms=line.target_duration_ms,
         sample_rate=48000,
     )
+    char_name = char.name if char else ""
+    human_name = build_human_asset_name(
+        "dialogue_take",
+        character_name=char_name,
+        text=line.text,
+        fallback=f"{ep.episode_id}_{line.line_id}",
+    )
+    scene_title_for_tag = next(
+        (sc.title for sc in ir.scenes if any(ln.line_id == line.line_id for ln in sc.lines)),
+        "",
+    )
+    line_tags = build_asset_content_tags(
+        name=human_name,
+        kind="dialogue_take",
+        text=line.text,
+        scene_title=scene_title_for_tag,
+        character_name=char_name,
+        emotion_tag=line.emotion_tag,
+        sfx_hints=line.sfx_hints,
+        bgm_mood=line.bgm_mood or "",
+        source_engine=chosen_plugin or "",
+        reusable=False,
+    )
     res = await pipeline.synthesize_with_pipeline(
         session=session,
         tts_request=tts_req,
         plugin_id=chosen_plugin,
         project_id=ep.project_id,
-        asset_name=f"{ep.episode_id}_{line.line_id}",
+        asset_name=human_name,
+        content_tags=line_tags,
         run_asr_qa=run_asr_qa,
         asr_plugin_id=asr_plugin_id,
         asr_params={"simulate_error": True} if simulate_asr_error else None,
@@ -615,6 +667,15 @@ async def synthesize_script_line(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except (PluginCapabilityMismatchError, ValueError) as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code in (401, 402):
+            try:
+                body = exc.response.json()
+                detail = body.get("detail", body) if isinstance(body, dict) else body
+            except Exception:
+                detail = exc.response.text[:400]
+            raise HTTPException(status_code=exc.response.status_code, detail=detail) from exc
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
     except (RuntimeError, httpx.HTTPError) as exc:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
 
@@ -836,13 +897,39 @@ async def synthesize_scene_omni(
         sample_rate=48000,
         params=params,
     )
+    omni_chars = "、".join(
+        dict.fromkeys(
+            str(char_map.get(ln.character_id, {}).get("name") or "")
+            for ln in scene.lines
+            if char_map.get(ln.character_id, {}).get("name")
+        )
+    )
+    omni_dialogue_preview = "\n".join((ln.text or "").strip() for ln in scene.lines if (ln.text or "").strip())
+    omni_name = build_human_asset_name(
+        "dialogue_take",
+        scene_title=scene.title,
+        line_count=len(scene.lines),
+        fallback=f"{ep.episode_id}_{scene.scene_id}_omni",
+    )
+    omni_tags = build_asset_content_tags(
+        name=omni_name,
+        kind="dialogue_take",
+        text=omni_dialogue_preview,
+        scene_title=scene.title,
+        character_name=omni_chars,
+        emotion_tag="omni_scene",
+        sfx_hints=[h for ln in scene.lines for h in (ln.sfx_hints or [])],
+        source_engine=payload.tts_plugin_id or "jimeng-seed-audio",
+        reusable=False,
+    )
     try:
         res = await pipeline.synthesize_with_pipeline(
             session=session,
             tts_request=tts_req,
             plugin_id=payload.tts_plugin_id or "jimeng-seed-audio",
             project_id=ep.project_id,
-            asset_name=f"{ep.episode_id}_{scene.scene_id}_omni",
+            asset_name=omni_name,
+            content_tags=omni_tags,
             run_asr_qa=False,
         )
     except ConcurrencyLimitExceeded as exc:
@@ -851,6 +938,15 @@ async def synthesize_scene_omni(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except (PluginCapabilityMismatchError, ValueError) as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code in (401, 402):
+            try:
+                body = exc.response.json()
+                detail = body.get("detail", body) if isinstance(body, dict) else body
+            except Exception:
+                detail = exc.response.text[:400]
+            raise HTTPException(status_code=exc.response.status_code, detail=detail) from exc
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
     except (RuntimeError, httpx.HTTPError) as exc:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
 

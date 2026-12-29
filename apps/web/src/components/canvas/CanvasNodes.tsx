@@ -2,7 +2,6 @@
 
 import { Handle, Position, useViewportStore, type Edge, type Node, type NodeProps } from "@xyflow/react";
 import type {
-  AssetKind,
   LineTake,
   MediaAsset,
   PluginConfig,
@@ -39,89 +38,6 @@ import {
   type OverviewCardData,
 } from "./canvasProjection";
 
-function encodeBytesBase64(bytes: Uint8Array): string {
-  const chunkSize = 0x8000;
-  let binary = "";
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
-  }
-  return btoa(binary);
-}
-
-export function generateDemoWav(trackType: TrackType): {
-  audio_b64: string;
-  name: string;
-  kind: AssetKind;
-  duration_ms: number;
-} {
-  const sr = 48000;
-  const durationS = trackType === "bgm" ? 4.0 : trackType === "room_tone" ? 3.0 : 0.9;
-  const numSamples = Math.floor(sr * durationS);
-  const pcm = new Int16Array(numSamples);
-
-  if (trackType === "bgm") {
-    const freqs = [110, 164.81, 220, 261.63];
-    for (let i = 0; i < numSamples; i++) {
-      const t = i / sr;
-      const env = Math.min(1, t / 0.25) * Math.min(1, (durationS - t) / 0.4);
-      let s = 0;
-      for (const f of freqs) s += Math.sin(2 * Math.PI * f * t);
-      pcm[i] = Math.round((s / freqs.length) * 0.24 * env * 32767);
-    }
-  } else if (trackType === "room_tone") {
-    let last = 0;
-    let seed = 4242;
-    for (let i = 0; i < numSamples; i++) {
-      seed = (1664525 * seed + 1013904223) >>> 0;
-      const white = (seed / 0xffffffff) * 2 - 1;
-      last = (last + 0.03 * white) / 1.03;
-      const t = i / sr;
-      const env = Math.min(1, t / 0.1) * Math.min(1, (durationS - t) / 0.1);
-      pcm[i] = Math.round(Math.max(-1, Math.min(1, last * 1.4 * env)) * 0.22 * 32767);
-    }
-  } else {
-    for (let i = 0; i < numSamples; i++) {
-      const t = i / sr;
-      const env = Math.exp(-4.8 * t);
-      const s =
-        Math.sin(2 * Math.PI * 523.25 * t) * 0.55 +
-        Math.sin(2 * Math.PI * 783.99 * t) * 0.3 +
-        Math.sin(2 * Math.PI * 1046.5 * t) * 0.15;
-      pcm[i] = Math.round(s * env * 0.45 * 32767);
-    }
-  }
-
-  const dataLen = pcm.byteLength;
-  const wav = new ArrayBuffer(44 + dataLen);
-  const view = new DataView(wav);
-  const writeStr = (off: number, str: string) => {
-    for (let i = 0; i < str.length; i++) view.setUint8(off + i, str.charCodeAt(i));
-  };
-  writeStr(0, "RIFF");
-  view.setUint32(4, 36 + dataLen, true);
-  writeStr(8, "WAVE");
-  writeStr(12, "fmt ");
-  view.setUint32(16, 16, true);
-  view.setUint16(20, 1, true);
-  view.setUint16(22, 1, true);
-  view.setUint32(24, sr, true);
-  view.setUint32(28, sr * 2, true);
-  view.setUint16(32, 2, true);
-  view.setUint16(34, 16, true);
-  writeStr(36, "data");
-  view.setUint32(40, dataLen, true);
-  new Uint8Array(wav, 44).set(new Uint8Array(pcm.buffer));
-
-  const kind: AssetKind = trackType === "bgm" ? "bgm" : trackType === "room_tone" ? "room_tone" : "sfx";
-  const label = trackType === "bgm" ? "示例悬疑铺底BGM" : trackType === "room_tone" ? "示例室内底噪" : "示例提示音效";
-  return {
-    audio_b64: encodeBytesBase64(new Uint8Array(wav)),
-    name: `${label}_${Date.now().toString(36).slice(-4)}`,
-    kind,
-    duration_ms: Math.round(durationS * 1000),
-  };
-}
-
 export interface NodeMeta {
   locked: boolean;
   generatedBy: "ai_agent" | "human";
@@ -156,7 +72,6 @@ export interface CanvasActions {
   syncNodeToTimeline: (nodeId: string) => Promise<void>;
   auditionFxNode: (nodeId: string, preset: ScenePresetName) => Promise<void>;
   auditionAsset: (assetId: string) => Promise<void>;
-  generateAndBindDemoAsset: (nodeId: string, trackType: TrackType) => Promise<void>;
   generateMusicForNode: (nodeId: string, prompt: string, durationS: number) => Promise<void>;
 }
 
@@ -541,7 +456,7 @@ function CharacterVoiceNodeView({ id, data }: NodeProps) {
         <StatusLed status={status} />
       </div>
       <div className="mt-0.5 truncate text-[10px] text-zinc-400">
-        {String(data["preferred_tts_plugin_id"] ?? "mock-tts")} · {voiceId || (voiceAssetId ? "参考音色" : "默认")}
+        {String(data["preferred_tts_plugin_id"] || "") || "自动引擎"} · {voiceId || (voiceAssetId ? "参考音色" : "默认")}
       </div>
       <Handle id="voice" type="source" position={Position.Right} className="!h-2 !w-2 !bg-amber-400" />
     </div>
@@ -682,7 +597,7 @@ function TakeCompareNodeView({ id, data }: NodeProps) {
               type="button"
               onClick={(e) => {
                 e.stopPropagation();
-                void actions.synthesizeNode(id, actions.ttsPlugins[0]?.plugin_id ?? "mock-tts");
+                void actions.synthesizeNode(id, actions.ttsPlugins[0]?.plugin_id ?? "");
               }}
               className="nodrag rounded p-0.5 text-rose-300 hover:bg-rose-500/20"
               title="重试合成"

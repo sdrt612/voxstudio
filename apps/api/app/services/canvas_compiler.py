@@ -700,7 +700,15 @@ async def compile_canvas_graph(
                     else (sc_title or strip_prompt_directive(node_text)[:42] or "整场直出")
                 )
             else:
-                clip_label = strip_prompt_directive(script_line.text if script_line else node_text)[:48] or None
+                char_label = ""
+                if script_line is not None:
+                    crow = char_row_map.get(script_line.character_id)
+                    char_label = (crow.name if crow else "").strip()
+                pure_txt = strip_prompt_directive(script_line.text if script_line else node_text)
+                clip_label = (
+                    (f"{char_label}：{pure_txt}" if char_label and pure_txt else (pure_txt or char_label))[:48]
+                    or None
+                )
             clip = AudioClip(
                 clip_id=f"clip-{uuid.uuid4().hex[:8]}",
                 media_asset_id=str(chosen["media_asset_id"]),
@@ -763,6 +771,8 @@ async def compile_canvas_graph(
         ).scalars().all()
         asset_dur_map = {r.media_asset_id: int(r.duration_ms or 0) for r in rows}
 
+    bgm_seen_asset_ids: set[str] = set()
+    track_last_end: dict[TrackType, int] = {}
     for mn in music_nodes:
         asset_id = mn.data.get("media_asset_id")
         if not asset_id:
@@ -801,14 +811,22 @@ async def compile_canvas_graph(
         elif tt in {TrackType.BGM, TrackType.ROOM_TONE}:
             span = scene_spans.get(mn.parent_id) if mn.parent_id else None
             if span is not None:
-                start_ms = span[0]
-                dur_ms = max(1000, span[1] - span[0] + opts.default_gap_ms)
+                start_ms = max(span[0], track_last_end.get(tt, 0))
+                dur_ms = max(1000, span[1] - start_ms + opts.default_gap_ms)
             elif linked_take_clip is not None and explicit_start == 0:
-                start_ms = linked_take_clip.start_ms
+                start_ms = max(linked_take_clip.start_ms, track_last_end.get(tt, 0))
                 dur_ms = max(raw_dur, total_span_ms - start_ms)
             else:
-                start_ms = max(0, explicit_start)
+                prev_end = track_last_end.get(tt, 0)
+                # Prevent duplicate identical BGM/room_tone clips stacking at 0ms
+                if explicit_start == 0 and prev_end > 0 and asset_id_str in bgm_seen_asset_ids:
+                    continue
+                start_ms = max(explicit_start, prev_end) if explicit_start == 0 else explicit_start
                 dur_ms = max(raw_dur, total_span_ms - start_ms)
+            if asset_id_str in bgm_seen_asset_ids and explicit_start == 0 and start_ms == 0:
+                continue
+            bgm_seen_asset_ids.add(asset_id_str)
+            track_last_end[tt] = start_ms + max(200, dur_ms)
             linked_line = None
         elif linked_take_clip is not None and explicit_start == 0:
             start_ms = linked_take_clip.start_ms

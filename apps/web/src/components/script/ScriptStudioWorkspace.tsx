@@ -148,6 +148,21 @@ const RADIO_PROGRAM_TEMPLATES: Array<{ label: string; text: string }> = [
 const CHAR_DOT_COLORS = ["#38bdf8", "#34d399", "#fbbf24", "#c084fc", "#fb7185", "#22d3ee", "#fb923c", "#f472b6"];
 
 const EMOTION_OPTIONS = ["neutral", "calm", "happy", "sad", "angry", "fearful", "tense", "surprised", "whisper"];
+const EMOTION_LABELS_ZH: Record<string, string> = {
+  neutral: "自然",
+  calm: "沉稳",
+  happy: "愉悦",
+  sad: "低落",
+  angry: "愤怒",
+  fearful: "恐惧",
+  tense: "紧张",
+  surprised: "惊讶",
+  whisper: "低语",
+  omni_scene: "整场连演",
+};
+
+const TTS_PREF_KEY = "voxstudio.prefs.tts_plugin_id";
+const LLM_PREF_KEY = "voxstudio.prefs.llm_plugin_id";
 
 const PRESET_VOICE_OPTIONS = [
   { id: "", label: "使用插件默认音色" },
@@ -226,9 +241,7 @@ export function ScriptStudioWorkspace() {
   const [pushingTimeline, setPushingTimeline] = useState(false);
   const [scriptHydratedVer, setScriptHydratedVer] = useState(0);
 
-  const [rawScript, setRawScript] = useState(
-    "旁白：深夜的海风吹过迷雾灯塔，远方传来低沉的汽笛声。\n陈默：快把舱门锁好，风暴比预报来得更快！",
-  );
+  const [rawScript, setRawScript] = useState("");
   const [suggestions, setSuggestions] = useState<string[]>([]);
   const [busyLineId, setBusyLineId] = useState<string | null>(null);
   const [busyGlobal, setBusyGlobal] = useState(false);
@@ -258,8 +271,16 @@ export function ScriptStudioWorkspace() {
     content_md: string;
   } | null>(null);
 
-  const { scriptPresent, scriptPast, scriptFuture, resetScriptHistory, setScript, undoScript, redoScript } =
-    useVoxStore();
+  const {
+    scriptPresent,
+    scriptPast,
+    scriptFuture,
+    resetScriptHistory,
+    setScript,
+    updateScript,
+    undoScript,
+    redoScript,
+  } = useVoxStore();
   const episodeLock = useEpisodeLock(episodeId);
 
   const flash = (msg: string) => {
@@ -286,8 +307,20 @@ export function ScriptStudioWorkspace() {
         setAllAudioAssets(allMedia.filter((m) => m.kind !== "video" && m.kind !== "export_master"));
         setSkillsCatalog(skillsList);
         setQuickTemplates(tplList);
-        setSelectedTtsId(enabledTts[0]?.plugin_id ?? "");
-        setSelectedLlmId(enabledLlm[0]?.plugin_id ?? "");
+        const savedTts = typeof window !== "undefined" ? window.localStorage.getItem(TTS_PREF_KEY) : null;
+        const savedLlm = typeof window !== "undefined" ? window.localStorage.getItem(LLM_PREF_KEY) : null;
+        const defaultTts =
+          enabledTts.find((p) => p.plugin_id === savedTts)?.plugin_id ??
+          enabledTts.find((p) => p.plugin_id === "minimax-tts")?.plugin_id ??
+          enabledTts[0]?.plugin_id ??
+          "";
+        const defaultLlm =
+          enabledLlm.find((p) => p.plugin_id === savedLlm)?.plugin_id ??
+          enabledLlm.find((p) => p.plugin_id === "minimax-llm")?.plugin_id ??
+          enabledLlm[0]?.plugin_id ??
+          "";
+        setSelectedTtsId(defaultTts);
+        setSelectedLlmId(defaultLlm);
 
         const stored = readStoredActiveSelection();
         const {
@@ -962,7 +995,7 @@ export function ScriptStudioWorkspace() {
                           <optgroup label="自录/上传参考音">
                             {voiceAssets.map((v) => (
                               <option key={`asset:${v.media_asset_id}`} value={`asset:${v.media_asset_id}`}>
-                                {v.name}
+                                {v.voice_rights ? v.name : `⚠️ 未确权 · ${v.name}`}
                               </option>
                             ))}
                           </optgroup>
@@ -1038,34 +1071,45 @@ export function ScriptStudioWorkspace() {
               className="studio-input w-full text-xs leading-relaxed"
               value={rawScript}
               onChange={(e) => setRawScript(e.target.value)}
-              placeholder="每行格式：角色：台词"
+              placeholder={
+                currentProject?.mode === "radio_program"
+                  ? "输入播报稿件，例如：\n男主播：欢迎收听早间资讯。\n女主播：先来看今天大家最关心的城市天气。"
+                  : currentProject?.mode === "audiobook"
+                    ? "粘贴小说正文或章节，系统将自动识别旁白与角色对话。"
+                    : currentProject?.mode === "video_dubbing"
+                      ? "粘贴视频解说词或对白脚本，系统将按节奏拆段。"
+                      : "每行格式：角色：台词（或点击上方「填入示例」快速体验）"
+              }
             />
+            <div className="grid grid-cols-2 gap-1 rounded-md border border-studio-border bg-[#0b0d11] p-0.5 text-[10px]">
+              {([
+                ["per_line", "逐句精细配音"],
+                ["seed_audio_omni", "多角色整场连演"],
+              ] as const).map(([val, lbl]) => (
+                <button
+                  key={val}
+                  type="button"
+                  onClick={() => setProductionMode(val)}
+                  className={`rounded py-1 font-medium transition ${
+                    productionMode === val
+                      ? "bg-studio-accent/20 text-studio-accent"
+                      : "text-zinc-400 hover:text-white"
+                  }`}
+                >
+                  {lbl}
+                </button>
+              ))}
+            </div>
             {showImportAdvanced && (
               <div className="space-y-2 rounded-lg border border-studio-border bg-studio-bg p-2.5">
-                <div className="grid grid-cols-2 gap-1 rounded-md border border-studio-border bg-[#0b0d11] p-0.5 text-[10px]">
-                  {([
-                    ["per_line", "逐句精细配音"],
-                    ["seed_audio_omni", "多角色整场连演"],
-                  ] as const).map(([val, lbl]) => (
-                    <button
-                      key={val}
-                      type="button"
-                      onClick={() => setProductionMode(val)}
-                      className={`rounded py-1 font-medium transition ${
-                        productionMode === val
-                          ? "bg-studio-accent/20 text-studio-accent"
-                          : "text-zinc-400 hover:text-white"
-                      }`}
-                    >
-                      {lbl}
-                    </button>
-                  ))}
-                </div>
                 <div className="grid grid-cols-2 gap-1.5">
                   <select
                     className="studio-input min-w-0 py-1 text-[10px]"
                     value={selectedLlmId}
-                    onChange={(e) => setSelectedLlmId(e.target.value)}
+                    onChange={(e) => {
+                      setSelectedLlmId(e.target.value);
+                      try { window.localStorage.setItem(LLM_PREF_KEY, e.target.value); } catch { /* ignore */ }
+                    }}
                     title="分场模型"
                   >
                     {llmPlugins.map((p) => (
@@ -1077,7 +1121,10 @@ export function ScriptStudioWorkspace() {
                   <select
                     className="studio-input min-w-0 py-1 text-[10px]"
                     value={selectedTtsId}
-                    onChange={(e) => setSelectedTtsId(e.target.value)}
+                    onChange={(e) => {
+                      setSelectedTtsId(e.target.value);
+                      try { window.localStorage.setItem(TTS_PREF_KEY, e.target.value); } catch { /* ignore */ }
+                    }}
                     title="默认语音引擎"
                   >
                     {ttsPlugins.map((p) => (
@@ -1214,6 +1261,38 @@ export function ScriptStudioWorkspace() {
               >
                 <Mic className="h-3 w-3" /> 上传实录音频
               </button>
+              {scriptPresent && scriptPresent.scenes.length > 1 && (
+                <div className="inline-flex items-center gap-1 pl-1">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateScript((cur) => ({
+                        ...cur,
+                        scenes: cur.scenes.map((sc) =>
+                          sc.scene_kind === "audio_slot" ? sc : { ...sc, production_mode: "seed_audio_omni" },
+                        ),
+                      }))
+                    }
+                    className="rounded border border-violet-500/40 bg-violet-500/15 px-2 py-1 text-[10px] font-medium text-violet-200 hover:bg-violet-500/25"
+                  >
+                    全部整场直出
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateScript((cur) => ({
+                        ...cur,
+                        scenes: cur.scenes.map((sc) =>
+                          sc.scene_kind === "audio_slot" ? sc : { ...sc, production_mode: "per_line" },
+                        ),
+                      }))
+                    }
+                    className="rounded border border-sky-500/35 bg-sky-500/10 px-2 py-1 text-[10px] font-medium text-sky-200 hover:bg-sky-500/20"
+                  >
+                    全部逐句精控
+                  </button>
+                </div>
+              )}
             </div>
             <label className="flex cursor-pointer items-center gap-2 text-slate-300">
               <input
@@ -1594,7 +1673,9 @@ export function ScriptStudioWorkspace() {
                       <div className="flex items-center overflow-hidden rounded-md border border-studio-border bg-studio-bg p-0.5 text-[10px]">
                         <button
                           type="button"
-                          onClick={() => setScript(setSceneProductionMode(scriptPresent, scene.scene_id, "per_line"))}
+                          onClick={() =>
+                            updateScript((cur) => setSceneProductionMode(cur, scene.scene_id, "per_line"))
+                          }
                           className={`rounded px-2 py-0.5 font-medium transition ${
                             !isOmni ? "bg-sky-500/25 text-sky-200" : "text-zinc-400 hover:text-white"
                           }`}
@@ -1603,7 +1684,11 @@ export function ScriptStudioWorkspace() {
                         </button>
                         <button
                           type="button"
-                          onClick={() => setScript(setSceneProductionMode(scriptPresent, scene.scene_id, "seed_audio_omni"))}
+                          onClick={() =>
+                            updateScript((cur) =>
+                              setSceneProductionMode(cur, scene.scene_id, "seed_audio_omni"),
+                            )
+                          }
                           className={`rounded px-2 py-0.5 font-medium transition ${
                             isOmni ? "bg-violet-500/25 text-violet-200" : "text-zinc-400 hover:text-white"
                           }`}
@@ -1623,7 +1708,7 @@ export function ScriptStudioWorkspace() {
                       <button
                         type="button"
                         disabled={sceneIdx === 0}
-                        onClick={() => setScript(moveScene(scriptPresent, sceneIdx, sceneIdx - 1))}
+                        onClick={() => updateScript((cur) => moveScene(cur, sceneIdx, sceneIdx - 1))}
                         className="rounded border border-[#2a2f3b] bg-[#161922] p-1 text-zinc-400 hover:text-white disabled:opacity-30"
                         title="上移场次"
                       >
@@ -1632,7 +1717,7 @@ export function ScriptStudioWorkspace() {
                       <button
                         type="button"
                         disabled={sceneIdx === scriptPresent.scenes.length - 1}
-                        onClick={() => setScript(moveScene(scriptPresent, sceneIdx, sceneIdx + 1))}
+                        onClick={() => updateScript((cur) => moveScene(cur, sceneIdx, sceneIdx + 1))}
                         className="rounded border border-[#2a2f3b] bg-[#161922] p-1 text-zinc-400 hover:text-white disabled:opacity-30"
                         title="下移场次"
                       >
@@ -2034,8 +2119,11 @@ export function ScriptStudioWorkspace() {
                                   style={{ backgroundColor: chMeta.color }}
                                 />
                               )}
-                              <span className="font-mono text-[10px] text-slate-500">{line.line_id}</span>
+                              <span className="font-mono text-[10px] text-slate-500" title={`内部 ID: ${line.line_id}`}>
+                                #{lineIdx + 1}
+                              </span>
                               <select
+                                aria-label="选择角色"
                                 className="studio-input py-1 text-xs"
                                 value={line.character_id}
                                 onChange={(e) => updateLine(line.line_id, { character_id: e.target.value })}
@@ -2047,13 +2135,14 @@ export function ScriptStudioWorkspace() {
                                 ))}
                               </select>
                               <select
+                                aria-label="选择情绪"
                                 className="studio-input py-1 text-xs"
                                 value={line.emotion_tag}
                                 onChange={(e) => updateLine(line.line_id, { emotion_tag: e.target.value })}
                               >
                                 {EMOTION_OPTIONS.map((em) => (
                                   <option key={em} value={em}>
-                                    {em}
+                                    {EMOTION_LABELS_ZH[em] ?? em}
                                   </option>
                                 ))}
                               </select>
@@ -2136,6 +2225,7 @@ export function ScriptStudioWorkspace() {
                                     setScript(moveLineInScene(scriptPresent, scene.scene_id, lineIdx, lineIdx - 1))
                                   }
                                   className="rounded border border-[#2a2f3b] bg-[#161922] p-1 text-zinc-400 hover:text-white disabled:opacity-30"
+                                  aria-label="上移此句"
                                   title="上移此句"
                                 >
                                   <ArrowUp className="h-3 w-3" />
@@ -2147,6 +2237,7 @@ export function ScriptStudioWorkspace() {
                                     setScript(moveLineInScene(scriptPresent, scene.scene_id, lineIdx, lineIdx + 1))
                                   }
                                   className="rounded border border-[#2a2f3b] bg-[#161922] p-1 text-zinc-400 hover:text-white disabled:opacity-30"
+                                  aria-label="下移此句"
                                   title="下移此句"
                                 >
                                   <ArrowDown className="h-3 w-3" />
@@ -2157,6 +2248,7 @@ export function ScriptStudioWorkspace() {
                                     setScript(deleteLineFromScene(scriptPresent, scene.scene_id, line.line_id))
                                   }
                                   className="rounded border border-[#2a2f3b] bg-[#161922] p-1 text-zinc-500 hover:border-rose-500/40 hover:text-rose-300"
+                                  aria-label="删除此句"
                                   title="删除此句"
                                 >
                                   <Trash2 className="h-3 w-3" />

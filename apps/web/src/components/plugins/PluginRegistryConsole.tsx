@@ -6,9 +6,12 @@ import type {
   PluginProviderType,
 } from "@voxstudio/contracts";
 import {
+  AlertTriangle,
   CheckCircle2,
+  Cpu,
   ExternalLink,
   KeyRound,
+  Mic,
   Pencil,
   Play,
   Plus,
@@ -31,10 +34,37 @@ const CAP_LABELS: Record<PluginCapability | "all", string> = {
   audio_fx: "音频特效/VST",
 };
 
+const SILENT_WAV_100MS_B64 = (() => {
+  // 16kHz 16-bit mono PCM silence (1600 samples = 100ms, 3244 bytes)
+  const samples = 1600;
+  const dataLen = samples * 2;
+  const buf = new Uint8Array(44 + dataLen);
+  const view = new DataView(buf.buffer);
+  const writeAscii = (offset: number, s: string) => {
+    for (let i = 0; i < s.length; i += 1) buf[offset + i] = s.charCodeAt(i);
+  };
+  writeAscii(0, "RIFF");
+  view.setUint32(4, 36 + dataLen, true);
+  writeAscii(8, "WAVE");
+  writeAscii(12, "fmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, 16000, true);
+  view.setUint32(28, 32000, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeAscii(36, "data");
+  view.setUint32(40, dataLen, true);
+  let bin = "";
+  for (let i = 0; i < buf.length; i += 1) bin += String.fromCharCode(buf[i]!);
+  return typeof btoa === "function" ? btoa(bin) : "";
+})();
+
 const SAMPLE_PAYLOADS: Record<PluginCapability, Record<string, unknown>> = {
   tts: { text: "VoxStudio 插件连通性测试", target_duration_ms: 800 },
-  audio_process: { operation: "super_resolution" },
-  asr_qa: { expected_text: "测试文本正常" },
+  audio_process: { operation: "super_resolution", audio_b64: SILENT_WAV_100MS_B64 },
+  asr_qa: { expected_text: "测试文本正常", audio_b64: SILENT_WAV_100MS_B64 },
   llm: { messages: [{ role: "user", content: "旁白：测试剧本拆解。" }] },
   media_search: { query: "海浪", limit: 3 },
   audio_fx: { action: "describe" },
@@ -42,6 +72,14 @@ const SAMPLE_PAYLOADS: Record<PluginCapability, Record<string, unknown>> = {
 
 function isMiniMaxPreset(p: PluginConfig): boolean {
   return p.extra_config?.["provider_group"] === "minimax";
+}
+
+function isSiliconFlowPreset(p: PluginConfig): boolean {
+  return p.extra_config?.["provider_group"] === "siliconflow";
+}
+
+function isAudioProcessPreset(p: PluginConfig): boolean {
+  return p.extra_config?.["provider_group"] === "cpu_audio_process";
 }
 
 function isProtectedPreset(p: PluginConfig): boolean {
@@ -58,6 +96,15 @@ export function PluginRegistryConsole() {
 
   const [miniMaxKeyInput, setMiniMaxKeyInput] = useState("");
   const [miniMaxBusy, setMiniMaxBusy] = useState(false);
+
+  const [sfKeyInput, setSfKeyInput] = useState("");
+  const [sfModel, setSfModel] = useState("Qwen/Qwen3-ASR-1.7B");
+  const [sfBusy, setSfBusy] = useState(false);
+
+  const [apUrl, setApUrl] = useState("http://host.docker.internal:9106");
+  const [apToken, setApToken] = useState("");
+  const [apBusy, setApBusy] = useState(false);
+  const [apStatus, setApStatus] = useState<string | null>(null);
 
   const [jimengUrl, setJimengUrl] = useState("http://host.docker.internal:9105");
   const [jimengToken, setJimengToken] = useState("");
@@ -76,6 +123,7 @@ export function PluginRegistryConsole() {
 
   const [editing, setEditing] = useState<PluginConfig | null>(null);
   const [showForm, setShowForm] = useState(false);
+  const [authMode, setAuthMode] = useState<string | null>(null);
 
   const [pluginId, setPluginId] = useState("");
   const [name, setName] = useState("");
@@ -102,6 +150,13 @@ export function PluginRegistryConsole() {
   useEffect(() => {
     void reload();
   }, [reload]);
+
+  useEffect(() => {
+    api
+      .authStatus()
+      .then((res) => setAuthMode(res.auth_mode))
+      .catch(() => undefined);
+  }, []);
 
   useEffect(() => {
     api
@@ -172,6 +227,75 @@ export function PluginRegistryConsole() {
   const miniMaxLlm = allPlugins.find((p) => p.plugin_id === "minimax-llm") ?? null;
   const miniMaxTts = allPlugins.find((p) => p.plugin_id === "minimax-tts") ?? null;
   const miniMaxReady = Boolean(miniMaxLlm?.has_api_key && miniMaxTts?.has_api_key);
+
+  const siliconFlowAsr = allPlugins.find((p) => p.plugin_id === "siliconflow-asr-qa") ?? null;
+  const cpuAudioProcess = allPlugins.find((p) => p.plugin_id === "cpu-audio-process") ?? null;
+
+  useEffect(() => {
+    const modelVal = siliconFlowAsr?.extra_config?.["model"];
+    if (typeof modelVal === "string" && modelVal.trim()) {
+      setSfModel(modelVal);
+    }
+    if (cpuAudioProcess?.endpoint_url) {
+      setApUrl(cpuAudioProcess.endpoint_url);
+    }
+  }, [siliconFlowAsr, cpuAudioProcess]);
+
+  const handleSaveSiliconFlow = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = sfKeyInput.trim();
+    if (!trimmed) {
+      setError("请先填入硅基流动 API Key");
+      return;
+    }
+    setSfBusy(true);
+    setError(null);
+    try {
+      const res = await api.configureSiliconFlowApiKey({
+        api_key: trimmed,
+        model: sfModel.trim() || "Qwen/Qwen3-ASR-1.7B",
+        enable: true,
+      });
+      setSfKeyInput("");
+      const status = String(res.health?.["status"] ?? "unknown");
+      flash(
+        status === "ok"
+          ? `硅基流动 ${res.model} 已加密保存并连通启用`
+          : `已保存并启用 ${res.model}，健康检测返回：${status}`,
+      );
+      await reload();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "保存硅基流动 API Key 失败");
+    } finally {
+      setSfBusy(false);
+    }
+  };
+
+  const handleSaveAudioProcess = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setApBusy(true);
+    setError(null);
+    try {
+      const res = await api.configureAudioProcessPreset({
+        endpoint_url: apUrl.trim(),
+        api_key: apToken.trim() || null,
+        enable: true,
+      });
+      setApToken("");
+      const status = String(res.health?.["status"] ?? "unknown");
+      setApStatus(status);
+      flash(
+        status === "ok"
+          ? "轻量 CPU 音频处理服务已连通并启用（降噪 / 人声清晰 / 轻量分轨）"
+          : `已保存并启用配置，但服务状态为：${status}`,
+      );
+      await reload();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "配置 CPU 音频处理服务失败");
+    } finally {
+      setApBusy(false);
+    }
+  };
 
   const handleSaveMiniMaxKey = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -331,6 +455,20 @@ export function PluginRegistryConsole() {
         </button>
       </div>
 
+      {authMode === "single_user" && (
+        <div className="flex items-start gap-2.5 rounded-xl border border-amber-500/45 bg-amber-500/12 px-4 py-3 text-xs text-amber-100">
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-300" />
+          <div className="space-y-1">
+            <div className="font-semibold text-amber-200">
+              当前处于单机免登模式（AUTH_MODE=single_user）—— 局域网安全提醒
+            </div>
+            <p className="leading-relaxed text-amber-100/90">
+              局域网内任何访问本地址的浏览器都会自动拥有管理员权限，可直接修改插件配置或调用外部付费接口。若本机部署在多人内网环境，请在 <code className="rounded bg-black/30 px-1">.env</code> 中设置 <code className="rounded bg-black/30 px-1">AUTH_MODE=strict</code> 与强随机 <code className="rounded bg-black/30 px-1">PLUGIN_SECRET_KEY</code> 后重启服务。
+            </p>
+          </div>
+        </div>
+      )}
+
       {error && (
         <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-4 py-2.5 text-sm text-rose-200">
           {error}
@@ -395,7 +533,7 @@ export function PluginRegistryConsole() {
             <input
               type="password"
               aria-label="MiniMax API Key"
-              className="studio-input w-full pl-9 text-xs"
+              className="studio-input w-full !pl-9 text-xs"
               value={miniMaxKeyInput}
               onChange={(e) => setMiniMaxKeyInput(e.target.value)}
               placeholder={
@@ -486,7 +624,7 @@ export function PluginRegistryConsole() {
               type="number"
               min={1}
               max={500}
-              className="studio-input w-16 py-1.5 font-mono text-xs"
+              className="studio-input w-20 py-1.5 font-mono text-xs"
               value={jimengMaxTts}
               onChange={(e) => setJimengMaxTts(Number(e.target.value) || 50)}
             />
@@ -497,7 +635,7 @@ export function PluginRegistryConsole() {
               type="number"
               min={1}
               max={1000}
-              className="studio-input w-16 py-1.5 font-mono text-xs"
+              className="studio-input w-20 py-1.5 font-mono text-xs"
               value={jimengMaxMusic}
               onChange={(e) => setJimengMaxMusic(Number(e.target.value) || 100)}
             />
@@ -505,6 +643,134 @@ export function PluginRegistryConsole() {
           <button type="submit" disabled={jimengBusy} className="studio-btn-primary text-xs">
             {jimengBusy ? "检测中..." : "测试连接并启用"}
           </button>
+        </form>
+      </section>
+
+      {/* SiliconFlow Qwen3-ASR-1.7B Quick Setup Card */}
+      <section className="studio-card border-emerald-500/30 bg-[#14161b] p-4">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <Mic className="h-4 w-4 text-emerald-400" />
+              <h2 className="text-sm font-semibold text-white">
+                硅基流动 Qwen3-ASR-1.7B 快捷接入（ASR 质检）
+              </h2>
+              <span
+                className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                  siliconFlowAsr?.enabled && siliconFlowAsr?.has_api_key
+                    ? "bg-emerald-500/15 text-emerald-300 ring-1 ring-emerald-500/30"
+                    : "bg-amber-500/15 text-amber-300 ring-1 ring-amber-500/30"
+                }`}
+              >
+                {siliconFlowAsr?.has_api_key
+                  ? siliconFlowAsr.enabled
+                    ? "已启用"
+                    : "已填 Key"
+                  : "待填 API Key"}
+              </span>
+            </div>
+            <p className="text-xs text-zinc-400">
+              调用 <code className="text-zinc-200">api.siliconflow.cn/v1/audio/transcriptions</code> 执行真实中文语音反查与字级 Diff 质检（标点容错 + 错字定位），密钥以 Fernet 加密存储。
+            </p>
+          </div>
+        </div>
+        <form onSubmit={handleSaveSiliconFlow} className="mt-3 flex flex-wrap items-center gap-2.5">
+          <select
+            aria-label="SiliconFlow ASR Model"
+            className="studio-input w-56 text-xs"
+            value={sfModel}
+            onChange={(e) => setSfModel(e.target.value)}
+          >
+            <option value="Qwen/Qwen3-ASR-1.7B">Qwen/Qwen3-ASR-1.7B</option>
+            <option value="FunAudioLLM/SenseVoiceSmall">FunAudioLLM/SenseVoiceSmall</option>
+          </select>
+          <div className="relative min-w-[240px] flex-1">
+            <KeyRound className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
+            <input
+              type="password"
+              aria-label="SiliconFlow API Key"
+              className="studio-input w-full !pl-9 text-xs"
+              value={sfKeyInput}
+              onChange={(e) => setSfKeyInput(e.target.value)}
+              placeholder={
+                siliconFlowAsr?.has_api_key
+                  ? "已配置密钥（输入新的硅基流动 API Key 可覆盖更新）"
+                  : "填入硅基流动 API Key (sk-...)..."
+              }
+            />
+          </div>
+          <button type="submit" disabled={sfBusy} className="studio-btn-primary text-xs">
+            {sfBusy ? "保存中..." : "保存并启用 ASR 质检"}
+          </button>
+          {siliconFlowAsr && (
+            <button
+              type="button"
+              onClick={() => void handleHealth(siliconFlowAsr)}
+              className="studio-btn-secondary py-2 text-xs"
+            >
+              <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
+              检测连接
+            </button>
+          )}
+        </form>
+      </section>
+
+      {/* Lightweight CPU Audio Process Quick Setup Card */}
+      <section className="studio-card border-cyan-500/30 bg-[#14161b] p-4">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <Cpu className="h-4 w-4 text-cyan-400" />
+              <h2 className="text-sm font-semibold text-white">
+                轻量 CPU 音频处理（降噪 / 人声清晰 / 轻量分轨）
+              </h2>
+              <span
+                className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                  cpuAudioProcess?.enabled && apStatus !== "unreachable" && apStatus !== "error"
+                    ? "bg-emerald-500/15 text-emerald-300 ring-1 ring-emerald-500/30"
+                    : "bg-amber-500/15 text-amber-300 ring-1 ring-amber-500/30"
+                }`}
+              >
+                {cpuAudioProcess?.enabled ? (apStatus === "ok" ? "在线已启用" : "已启用") : "未启用"}
+              </span>
+            </div>
+            <p className="text-xs text-zinc-400">
+              宿主机零 GPU FFmpeg 独立服务（默认 <code className="text-zinc-200">:9106</code>），支持{" "}
+              <code className="text-zinc-200">denoise</code>（自适应 FFT 降噪）、{" "}
+              <code className="text-zinc-200">super_resolution</code>（SoX 48kHz 人声清晰修复）与{" "}
+              <code className="text-zinc-200">stem_separation</code>（中置/侧边轻量分轨），输出 48kHz/24-bit WAV。
+            </p>
+          </div>
+        </div>
+        <form onSubmit={handleSaveAudioProcess} className="mt-3 flex flex-wrap items-center gap-2.5">
+          <input
+            aria-label="Audio Process Endpoint URL"
+            className="studio-input min-w-[240px] flex-1 font-mono text-xs"
+            value={apUrl}
+            onChange={(e) => setApUrl(e.target.value)}
+            placeholder="http://host.docker.internal:9106"
+          />
+          <input
+            type="password"
+            aria-label="Audio Process Token"
+            className="studio-input w-44 text-xs"
+            value={apToken}
+            onChange={(e) => setApToken(e.target.value)}
+            placeholder="Adapter Token (可选)"
+          />
+          <button type="submit" disabled={apBusy} className="studio-btn-primary text-xs">
+            {apBusy ? "检测中..." : "保存并启用"}
+          </button>
+          {cpuAudioProcess && (
+            <button
+              type="button"
+              onClick={() => void handleHealth(cpuAudioProcess)}
+              className="studio-btn-secondary py-2 text-xs"
+            >
+              <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
+              检测服务
+            </button>
+          )}
         </form>
       </section>
 
@@ -530,12 +796,20 @@ export function PluginRegistryConsole() {
       <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
         {plugins.map((p) => {
           const isMm = isMiniMaxPreset(p);
-          const needsKey = isMm && !p.has_api_key;
+          const isSf = isSiliconFlowPreset(p);
+          const isAp = isAudioProcessPreset(p);
+          const needsKey = (isMm || isSf) && !p.has_api_key;
           return (
             <div
               key={p.plugin_id}
               className={`studio-card flex flex-col justify-between p-4 ${
-                isMm ? "border-sky-500/35" : ""
+                isMm
+                  ? "border-sky-500/35"
+                  : isSf
+                    ? "border-emerald-500/35"
+                    : isAp
+                      ? "border-cyan-500/35"
+                      : ""
               }`}
             >
               <div>
@@ -570,6 +844,16 @@ export function PluginRegistryConsole() {
                       MiniMax M Plan
                     </span>
                   )}
+                  {isSf && (
+                    <span className="rounded bg-emerald-500/15 px-2 py-0.5 text-emerald-300">
+                      硅基流动 ASR
+                    </span>
+                  )}
+                  {isAp && (
+                    <span className="rounded bg-cyan-500/15 px-2 py-0.5 text-cyan-300">
+                      轻量 CPU FFmpeg
+                    </span>
+                  )}
                   {p.has_api_key && (
                     <span className="inline-flex items-center gap-1 rounded bg-emerald-500/15 px-2 py-0.5 text-emerald-300">
                       <KeyRound className="h-3 w-3" />
@@ -582,7 +866,7 @@ export function PluginRegistryConsole() {
                     ID: <code className="text-zinc-300">{p.plugin_id}</code>
                   </div>
                   <div className="truncate">
-                    Endpoint: <code className="text-zinc-300">{p.endpoint_url ?? "内置本地 Mock"}</code>
+                    Endpoint: <code className="text-zinc-300">{p.endpoint_url ?? "未配置"}</code>
                   </div>
                   {typeof p.extra_config?.["model"] === "string" && (
                     <div className="truncate">
@@ -722,7 +1006,6 @@ export function PluginRegistryConsole() {
                   disabled={Boolean(editing)}
                 >
                   <option value="http">外部 HTTP 服务 (http)</option>
-                  <option value="mock">离线模拟 (mock)</option>
                 </select>
               </label>
               <label className="text-xs text-zinc-400 sm:col-span-2">

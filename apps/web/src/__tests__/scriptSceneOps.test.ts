@@ -11,8 +11,10 @@ import {
   mergeSceneWithPrev,
   moveLineInScene,
   moveScene,
+  setSceneProductionMode,
   splitSceneAtLine,
 } from "../components/script/scriptSceneOps";
+import { useVoxStore } from "../lib/store";
 
 function makeIR(): ScriptIR {
   return {
@@ -167,5 +169,29 @@ describe("scriptSceneOps", () => {
     expect(slot.slot_track_type).toBe("bgm");
     expect(slot.slot_duration_ms).toBe(180000);
     expect(estimateSceneDurationSec(slot)).toBe(180);
+  });
+
+  it("preserves all rapid consecutive scene mode toggles via atomic updateScript", () => {
+    const base = makeIR();
+    const fourScenes: ScriptIR = {
+      ...base,
+      scenes: [
+        { ...base.scenes[0]!, scene_id: "s1", production_mode: "per_line" },
+        { ...base.scenes[0]!, scene_id: "s2", production_mode: "per_line" },
+        { ...base.scenes[0]!, scene_id: "s3", production_mode: "per_line" },
+        { ...base.scenes[0]!, scene_id: "s4", production_mode: "per_line" },
+      ],
+    };
+    useVoxStore.getState().resetScriptHistory(fourScenes);
+    for (const id of ["s1", "s2", "s3", "s4"]) {
+      useVoxStore.getState().updateScript((cur) => setSceneProductionMode(cur, id, "seed_audio_omni"));
+    }
+    const result = useVoxStore.getState().scriptPresent!;
+    expect(result.scenes.map((sc) => sc.production_mode)).toEqual([
+      "seed_audio_omni",
+      "seed_audio_omni",
+      "seed_audio_omni",
+      "seed_audio_omni",
+    ]);
   });
 });

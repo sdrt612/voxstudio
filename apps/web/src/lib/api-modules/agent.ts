@@ -59,6 +59,36 @@ export const agentApi = {
       "/api/v1/plugins/presets/minimax/api-key",
       { method: "POST", body: JSON.stringify({ api_key: payload.api_key, enable: payload.enable ?? true }) },
     ),
+  configureSiliconFlowApiKey: (payload: { api_key: string; model?: string; enable?: boolean }) =>
+    requestJson<{
+      configured: boolean;
+      enabled: boolean;
+      model: string;
+      health: Record<string, unknown>;
+      plugin: PluginConfig;
+    }>("/api/v1/plugins/presets/siliconflow/api-key", {
+      method: "POST",
+      body: JSON.stringify({
+        api_key: payload.api_key,
+        model: payload.model ?? "Qwen/Qwen3-ASR-1.7B",
+        enable: payload.enable ?? true,
+      }),
+    }),
+  configureAudioProcessPreset: (payload: {
+    endpoint_url: string;
+    api_key?: string | null;
+    enable?: boolean;
+  }) =>
+    requestJson<{
+      configured: boolean;
+      enabled: boolean;
+      endpoint_url: string;
+      health: Record<string, unknown>;
+      plugin: PluginConfig;
+    }>("/api/v1/plugins/presets/audio-process/configure", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   configureJimengPreset: (payload: {
     endpoint_url: string;
     api_key?: string | null;

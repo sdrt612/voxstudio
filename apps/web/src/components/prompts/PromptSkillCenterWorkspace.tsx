@@ -49,7 +49,9 @@ const FORMAT_OPTIONS = [
 ];
 
 export function PromptSkillCenterWorkspace() {
-  const { activeProjectId } = useVoxStore();
+  const { activeProjectId, setActiveSelection } = useVoxStore();
+  const [projects, setProjects] = useState<Array<{ project_id: string; title: string }>>([]);
+  const [selectedScopeProjectId, setSelectedScopeProjectId] = useState<string>(activeProjectId ?? "");
   const [scopeTab, setScopeTab] = useState<"project" | "user" | "system">("system");
   const [tab, setTab] = useState<"system" | "skills" | "templates">("system");
   const [prompts, setPrompts] = useState<SystemPromptTemplate[]>([]);
@@ -106,14 +108,19 @@ export function PromptSkillCenterWorkspace() {
     setLoading(true);
     setError(null);
     try {
-      const [pList, sList, tList] = await Promise.all([
+      const [pList, sList, tList, projList] = await Promise.all([
         api.listSystemPrompts(),
         api.listCreationSkills(),
         api.listQuickPromptTemplates(),
+        api.listProjects().catch(() => []),
       ]);
       setPrompts(pList);
       setSkills(sList);
       setTemplates(tList);
+      setProjects(projList.map((p) => ({ project_id: p.project_id, title: p.title })));
+      if (!selectedScopeProjectId && (activeProjectId || projList[0]?.project_id)) {
+        setSelectedScopeProjectId(activeProjectId || projList[0]!.project_id);
+      }
       if (pList.length > 0 && !selectedPromptKey) {
         setSelectedPromptKey(pList[0]!.prompt_key);
         setPromptDraft(pList[0]!.content);
@@ -473,25 +480,45 @@ export function PromptSkillCenterWorkspace() {
 
       {/* Scope Switcher Bar: Project / User / System */}
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-1 rounded-xl border border-[#242936] bg-[#101217] p-1 text-xs">
-          {([
-            ["project", activeProjectId ? `当前项目 (${activeProjectId.slice(-6)})` : "当前项目"],
-            ["user", "我的个人配置"],
-            ["system", "系统默认"],
-          ] as const).map(([key, lbl]) => (
-            <button
-              key={key}
-              type="button"
-              onClick={() => setScopeTab(key)}
-              className={`rounded-lg px-3 py-1 font-medium transition ${
-                scopeTab === key
-                  ? "bg-violet-500/25 text-violet-100 ring-1 ring-violet-400/40"
-                  : "text-zinc-400 hover:text-zinc-200"
-              }`}
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center gap-1 rounded-xl border border-[#242936] bg-[#101217] p-1 text-xs">
+            {([
+              ["project", "当前项目"],
+              ["user", "我的个人配置"],
+              ["system", "系统默认"],
+            ] as const).map(([key, lbl]) => (
+              <button
+                key={key}
+                type="button"
+                onClick={() => setScopeTab(key)}
+                className={`rounded-lg px-3 py-1 font-medium transition ${
+                  scopeTab === key
+                    ? "bg-violet-500/25 text-violet-100 ring-1 ring-violet-400/40"
+                    : "text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
+                {lbl}
+              </button>
+            ))}
+          </div>
+          {scopeTab === "project" && (
+            <select
+              aria-label="选择目标项目"
+              value={selectedScopeProjectId}
+              onChange={(e) => {
+                setSelectedScopeProjectId(e.target.value);
+                if (e.target.value) setActiveSelection(e.target.value, null);
+              }}
+              className="h-8 rounded-lg border border-violet-500/35 bg-[#101217] px-2.5 text-xs text-zinc-100 outline-none focus:border-violet-400"
             >
-              {lbl}
-            </button>
-          ))}
+              <option value="">（请选择项目）</option>
+              {projects.map((p) => (
+                <option key={p.project_id} value={p.project_id}>
+                  {p.title}
+                </option>
+              ))}
+            </select>
+          )}
         </div>
         <span className="text-[11px] text-zinc-500">
           优先级：项目专属 ＞ 个人默认 ＞ 部门默认 ＞ 系统出厂默认
@@ -600,9 +627,10 @@ export function PromptSkillCenterWorkspace() {
                     </button>
                     <button
                       type="button"
-                      disabled={busy}
+                      disabled={busy || promptDraft === activePrompt.content}
                       onClick={() => void handleSavePrompt()}
-                      className="inline-flex h-8 items-center gap-1 rounded-lg bg-zinc-100 px-3.5 text-xs font-semibold text-zinc-950 hover:bg-white disabled:opacity-50"
+                      title={promptDraft === activePrompt.content ? "暂无未保存修改" : "保存当前系统提示词"}
+                      className="inline-flex h-8 items-center gap-1 rounded-lg bg-zinc-100 px-3.5 text-xs font-semibold text-zinc-950 hover:bg-white disabled:cursor-not-allowed disabled:opacity-45"
                     >
                       <Save className="h-3.5 w-3.5" /> 保存修改
                     </button>
@@ -714,16 +742,16 @@ export function PromptSkillCenterWorkspace() {
                   <div className="flex items-center gap-2">
                     {!isNewSkill && activeSkill && (
                       <>
-                        {activeProjectId && (
+                        {(selectedScopeProjectId || activeProjectId) && (
                           <button
                             type="button"
                             disabled={busy}
                             onClick={() =>
                               void api
-                                .shareSkillToProject(activeSkill.skill_id, activeProjectId)
+                                .shareSkillToProject(activeSkill.skill_id, selectedScopeProjectId || activeProjectId!)
                                 .then((cloned) => {
                                   setSkills((prev) => [cloned, ...prev]);
-                                  flash("已共享副本到当前项目");
+                                  flash("已共享副本到所选项目");
                                 })
                                 .catch((err) => setError(err instanceof Error ? err.message : "共享失败"))
                             }

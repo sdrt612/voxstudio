@@ -232,6 +232,15 @@ async def delete_annotation(
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
+_STAGE_LABELS_ZH = {
+    "draft": "草稿",
+    "review_1": "一审",
+    "review_2": "二审",
+    "review_3": "三审",
+    "final": "定稿",
+}
+
+
 @router.post("/episodes/{episode_id}/advance-stage")
 async def advance_review_stage(
     episode_id: str,
@@ -264,9 +273,10 @@ async def advance_review_stage(
         )
         open_count = int((await session.execute(open_count_stmt)).scalar_one())
         if open_count > 0:
+            stage_label = _STAGE_LABELS_ZH.get(next_stage.value, next_stage.value)
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail=f"尚有 {open_count} 条未关闭的审片批注，请全部解决后再推进至「{next_stage.value}」",
+                detail=f"尚有 {open_count} 条未关闭的审片批注，请全部解决后再推进至「{stage_label}」",
             )
 
     ep.review_stage = next_stage.value

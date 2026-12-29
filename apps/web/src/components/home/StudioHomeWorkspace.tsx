@@ -59,6 +59,17 @@ const MODE_META: Record<
   },
 };
 
+const SAMPLE_BRIEFS: Record<ProjectMode, string> = {
+  radio_drama:
+    "【雨夜钟表铺】\n林夏：陈队，茶水凉透了，死亡时间绝不会晚于九点四十五分。\n陈默：有意思，那九点五十九分的语音是谁发的？",
+  radio_program:
+    "【晚高峰城市资讯】\n主播：各位听众早上好，欢迎收听今天的早间资讯。\n搭档：先来看今天大家最关心的地铁新线和周末天气。",
+  audiobook:
+    "旁白：深夜的海风吹过迷雾灯塔，远方传来低沉的汽笛声。\n林默：快把舱门锁好，风暴比预报来得更快！",
+  video_dubbing:
+    "旁白：三十秒带你掌握广播级声音制作流程，从稿件到成片一气呵成。",
+};
+
 const STYLE_OPTIONS = [
   { value: "", label: "自动识别风格" },
   { value: "悬疑紧张", label: "悬疑 / 紧张" },
@@ -447,7 +458,25 @@ export function StudioHomeWorkspace() {
 
               <button
                 type="button"
-                onClick={() => setCreateOpen(true)}
+                onClick={() => setBriefInput(SAMPLE_BRIEFS[selectedMode])}
+                className="inline-flex h-8 items-center gap-1 rounded-lg border border-[#243248] bg-[#0c1320] px-2.5 text-[11px] text-cyan-300 transition hover:border-cyan-400/50 hover:text-cyan-200"
+              >
+                <Sparkles className="h-3 w-3" />
+                <span>填入示例试跑</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  try {
+                    if (briefInput.trim()) {
+                      window.sessionStorage.setItem("voxstudio.pending.brief", briefInput.trim());
+                    }
+                  } catch {
+                    // ignore storage errors
+                  }
+                  setCreateOpen(true);
+                }}
                 className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-transparent px-2 text-[11px] text-slate-400 transition hover:border-[#243248] hover:bg-[#0c1320] hover:text-slate-100"
               >
                 <SlidersHorizontal className="h-3.5 w-3.5" />

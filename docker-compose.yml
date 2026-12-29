@@ -79,7 +79,7 @@ services:
       OIDC_REDIRECT_URI: ${OIDC_REDIRECT_URI:-}
       ALLOW_PRIVATE_PLUGIN_URLS: ${ALLOW_PRIVATE_PLUGIN_URLS:-false}
       SSRF_ALLOWED_HOSTS: ${SSRF_ALLOWED_HOSTS:-host.docker.internal}
-      ENABLE_BUILTIN_MOCKS: ${ENABLE_BUILTIN_MOCKS:-true}
+      ENABLE_BUILTIN_MOCKS: ${ENABLE_BUILTIN_MOCKS:-false}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     ports:

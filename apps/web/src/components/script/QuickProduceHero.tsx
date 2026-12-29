@@ -83,7 +83,19 @@ export function QuickProduceHero({
   isModal = false,
 }: QuickProduceHeroProps) {
   const [stylePreset, setStylePreset] = useState<ProjectMode>(defaultMode || "radio_drama");
-  const [rawText, setRawText] = useState(SAMPLE_SCRIPTS[defaultMode || "radio_drama"]);
+  const [rawText, setRawText] = useState(() => {
+    if (typeof window === "undefined") return "";
+    try {
+      const pending = window.sessionStorage.getItem("voxstudio.pending.brief");
+      if (pending) {
+        window.sessionStorage.removeItem("voxstudio.pending.brief");
+        return pending;
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return "";
+  });
   const [advOpen, setAdvOpen] = useState(false);
   const [productionMode, setProductionMode] = useState<"auto" | "per_line" | "seed_audio_omni">("auto");
   const [llmId, setLlmId] = useState("");
@@ -91,6 +103,10 @@ export function QuickProduceHero({
 
   const [running, setRunning] = useState(false);
   const [job, setJob] = useState<AsyncJobDTO | null>(null);
+  const [partialResult, setPartialResult] = useState<{
+    message: string;
+    result: { project_id?: string; episode_id?: string; dialogue_succeeded?: number; failed_audio_count?: number };
+  } | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const currentStage = String(job?.result?.["stage"] ?? (running ? "segment" : ""));
@@ -103,6 +119,7 @@ export function QuickProduceHero({
     }
     setRunning(true);
     setError(null);
+    setPartialResult(null);
     setJob(null);
     try {
       const created = await api.quickProduceEpisode(episodeId, {
@@ -117,7 +134,29 @@ export function QuickProduceHero({
       });
       setJob(created);
       const done = await api.waitForJob(created.job_id, (snap) => setJob(snap));
-      const res = (done.result ?? {}) as { project_id?: string; episode_id?: string };
+      const res = (done.result ?? {}) as {
+        project_id?: string;
+        episode_id?: string;
+        partial_failure?: boolean;
+        dialogue_succeeded?: number;
+        dialogue_failed?: number;
+        failed_audio_count?: number;
+      };
+      if (done.status === "failed") {
+        setError(done.message || done.error_message || "对白配音全部失败，请检查 TTS 插件配置或额度。");
+        setRunning(false);
+        return;
+      }
+      if (res.partial_failure || (res.failed_audio_count ?? 0) > 0) {
+        setPartialResult({
+          message:
+            done.message ||
+            `初版部分就绪：对白成功 ${res.dialogue_succeeded ?? 0} 句，失败或待补素材 ${res.failed_audio_count ?? 0} 项。`,
+          result: res,
+        });
+        setRunning(false);
+        return;
+      }
       onComplete(res);
     } catch (err) {
       setError(err instanceof Error ? err.message : "一键出初版失败，请稍后重试");
@@ -328,6 +367,28 @@ export function QuickProduceHero({
                 </span>
               );
             })}
+          </div>
+        </div>
+      )}
+
+      {partialResult && (
+        <div className="mt-3 space-y-2 rounded-lg border border-amber-500/45 bg-amber-500/12 px-3 py-2.5 text-xs text-amber-100">
+          <div>{partialResult.message}</div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => onComplete(partialResult.result)}
+              className="rounded-md bg-amber-400 px-3 py-1 text-[11px] font-semibold text-slate-950 hover:bg-amber-300"
+            >
+              进入剪辑台查看已就绪部分
+            </button>
+            <button
+              type="button"
+              onClick={() => setPartialResult(null)}
+              className="rounded-md border border-amber-400/40 px-3 py-1 text-[11px] text-amber-100 hover:bg-amber-500/20"
+            >
+              留在当前页排查
+            </button>
           </div>
         </div>
       )}

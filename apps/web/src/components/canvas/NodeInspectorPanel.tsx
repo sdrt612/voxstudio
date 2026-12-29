@@ -77,10 +77,9 @@ export function NodeInspectorPanel({
   onClose: () => void;
 }) {
   const node = nodes.find((n) => n.id === nodeId);
-  const [pickedTts, setPickedTts] = useState(actions.ttsPlugins[0]?.plugin_id ?? "mock-tts");
+  const [pickedTts, setPickedTts] = useState(actions.ttsPlugins[0]?.plugin_id ?? "");
   const [pickedScenario, setPickedScenario] = useState<"omni-dubbing" | "text-reading">("omni-dubbing");
   const [synthBusy, setSynthBusy] = useState(false);
-  const [genAssetBusy, setGenAssetBusy] = useState(false);
   const [genMusicBusy, setGenMusicBusy] = useState(false);
   const [skills, setSkills] = useState<CreationSkill[]>([]);
   const [pickedSkillIds, setPickedSkillIds] = useState<string[]>([]);
@@ -96,7 +95,7 @@ export function NodeInspectorPanel({
     const d = (node.data ?? {}) as Record<string, unknown>;
     const preferred = d["preferred_tts_plugin_id"]
       ? String(d["preferred_tts_plugin_id"])
-      : actions.ttsPlugins[0]?.plugin_id ?? "mock-tts";
+      : actions.ttsPlugins[0]?.plugin_id ?? "";
     if (actions.ttsPlugins.some((p) => p.plugin_id === preferred)) {
       setPickedTts(preferred);
     } else if (actions.ttsPlugins[0]) {
@@ -634,7 +633,7 @@ export function NodeInspectorPanel({
           const color = entry?.color ?? DEFAULT_CHARACTER_COLOR;
           const voiceAssetId = d["voice_asset_id"] ? String(d["voice_asset_id"]) : "";
           const voiceId = d["voice_id"] ? String(d["voice_id"]) : "";
-          const preferredTts = String(d["preferred_tts_plugin_id"] ?? actions.ttsPlugins[0]?.plugin_id ?? "mock-tts");
+          const preferredTts = String(d["preferred_tts_plugin_id"] || actions.ttsPlugins[0]?.plugin_id || "");
           const isFiltered = actions.activeCharacterFilter === name;
 
           return (
@@ -901,19 +900,8 @@ export function NodeInspectorPanel({
                     </option>
                   ))}
                 </select>
-                <div className="flex gap-1.5">
-                  <button
-                    type="button"
-                    disabled={genAssetBusy}
-                    onClick={() => {
-                      setGenAssetBusy(true);
-                      void actions.generateAndBindDemoAsset(node.id, trackType).finally(() => setGenAssetBusy(false));
-                    }}
-                    className="flex-1 rounded-md bg-cyan-500/20 py-1.5 text-[11px] font-medium text-cyan-200 hover:bg-cyan-500/35 disabled:opacity-50"
-                  >
-                    {genAssetBusy ? "入库中..." : "+ 生成示例音频"}
-                  </button>
-                  {mediaAssetId && (
+                {mediaAssetId && (
+                  <div className="flex gap-1.5">
                     <button
                       type="button"
                       onClick={() => void actions.auditionAsset(mediaAssetId)}
@@ -921,8 +909,8 @@ export function NodeInspectorPanel({
                     >
                       <Play className="h-3 w-3" /> 试听
                     </button>
-                  )}
-                </div>
+                  </div>
+                )}
               </div>
 
               <div className="rounded-lg border border-[#252934] bg-[#111317] p-2.5 space-y-1.5">

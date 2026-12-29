@@ -7,6 +7,29 @@ import { useEffect, useRef, useState } from "react";
 import { api } from "@/lib/api";
 import { useVoxStore } from "@/lib/store";
 
+const _peaksCache = new Map<string, PeaksData>();
+const _peaksInFlight = new Map<string, Promise<PeaksData>>();
+
+function fetchPeaksCached(assetId: string): Promise<PeaksData> {
+  const hit = _peaksCache.get(assetId);
+  if (hit) return Promise.resolve(hit);
+  const inflight = _peaksInFlight.get(assetId);
+  if (inflight) return inflight;
+  const p = api
+    .getMediaPeaks(assetId)
+    .then((data) => {
+      _peaksCache.set(assetId, data);
+      _peaksInFlight.delete(assetId);
+      return data;
+    })
+    .catch((err) => {
+      _peaksInFlight.delete(assetId);
+      throw err;
+    });
+  _peaksInFlight.set(assetId, p);
+  return p;
+}
+
 export function MiniWaveformPlayer({
   assetId,
   title,
@@ -18,15 +41,46 @@ export function MiniWaveformPlayer({
   durationMs?: number;
   height?: number;
 }) {
+  const rootRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const [peaks, setPeaks] = useState<PeaksData | null>(null);
+  const [visible, setVisible] = useState(false);
+  const [peaks, setPeaks] = useState<PeaksData | null>(() => _peaksCache.get(assetId) ?? null);
   const { playingAssetId, isPlaying, playAsset, stopAudio } = useVoxStore();
   const active = playingAssetId === assetId && isPlaying;
 
   useEffect(() => {
+    if (_peaksCache.has(assetId)) {
+      setPeaks(_peaksCache.get(assetId) ?? null);
+      setVisible(true);
+      return;
+    }
+    const el = rootRef.current;
+    if (!el || typeof IntersectionObserver === "undefined") {
+      setVisible(true);
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setVisible(true);
+          observer.disconnect();
+        }
+      },
+      { rootMargin: "120px" },
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [assetId]);
+
+  useEffect(() => {
+    if (!visible && !active) return;
+    const hit = _peaksCache.get(assetId);
+    if (hit) {
+      setPeaks(hit);
+      return;
+    }
     let cancelled = false;
-    api
-      .getMediaPeaks(assetId)
+    fetchPeaksCached(assetId)
       .then((data) => {
         if (!cancelled) setPeaks(data);
       })
@@ -36,7 +90,7 @@ export function MiniWaveformPlayer({
     return () => {
       cancelled = true;
     };
-  }, [assetId]);
+  }, [assetId, visible, active]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -81,7 +135,7 @@ export function MiniWaveformPlayer({
   const effectiveMs = durationMs ?? peaks?.duration_ms ?? 0;
 
   return (
-    <div className="flex items-center gap-2 rounded-lg border border-studio-border bg-studio-bg px-2 py-1.5">
+    <div ref={rootRef} className="flex items-center gap-2 rounded-lg border border-studio-border bg-studio-bg px-2 py-1.5">
       <button
         type="button"
         onClick={() => (active ? stopAudio() : playAsset(assetId, title))}
@@ -90,6 +144,7 @@ export function MiniWaveformPlayer({
             ? "bg-studio-amber text-slate-950"
             : "bg-studio-accent/20 text-studio-accent hover:bg-studio-accent/35"
         }`}
+        aria-label={active ? `停止试听 ${title}` : `试听 ${title}`}
         title={active ? "停止预览" : "试听 Opus 预览流"}
       >
         {active ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}

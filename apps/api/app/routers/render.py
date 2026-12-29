@@ -44,6 +44,7 @@ from ..services.delivery_package import (
     compute_clock_fit_plan,
 )
 from ..services.jobs import AsyncJobService
+from ..services.media_tagging import build_asset_content_tags
 from ..services.storage import StorageBackend
 
 router = APIRouter(prefix="/api/v1/render", tags=["render"])
@@ -183,6 +184,15 @@ async def render_timeline_endpoint(
             kind=AssetKind.EXPORT_MASTER,
             project_id=payload.project_id,
             input_ext=".wav",
+        )
+        media_asset.content_tags = build_asset_content_tags(
+            name=payload.output_name,
+            kind=AssetKind.EXPORT_MASTER,
+            text=f"{payload.timeline.loudness_preset.value} {report.integrated_lufs} LUFS",
+            duration_ms=media_asset.duration_ms,
+            source_engine="broadcast-render",
+            extra_tags=[payload.timeline.loudness_preset.value, "48kHz", "24bit"],
+            reusable=False,
         )
         await persist_media_asset_row(session, media_asset)
 
@@ -457,6 +467,17 @@ async def build_delivery_package_endpoint(
         for a in ann_rows
     ]
 
+    asset_summaries: dict[str, str] = {}
+    for tr in timeline.tracks:
+        for cl in tr.clips:
+            aid = cl.media_asset_id
+            if aid and aid not in asset_summaries:
+                arow = await session.get(MediaAssetRow, aid)
+                if arow is not None:
+                    tags = arow.content_tags_json if isinstance(arow.content_tags_json, dict) else {}
+                    summary = str(tags.get("summary") or "").strip()
+                    asset_summaries[aid] = summary or str(arow.name or "").strip()
+
     zip_bytes, manifest = build_delivery_package_zip(
         master_wav=master_wav,
         timeline=timeline,
@@ -465,6 +486,8 @@ async def build_delivery_package_endpoint(
         episode_title=ep.title,
         review_stage=ep.review_stage,
         cover_bytes=cover_bytes,
+        cover_preset=proj.cover_preset if proj else None,
+        asset_summaries=asset_summaries,
         annotations=annotations,
     )
 

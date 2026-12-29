@@ -45,7 +45,7 @@ class Settings(BaseSettings):
     allow_private_plugin_urls: bool = False
     ssrf_allowed_hosts: str = ""
 
-    enable_builtin_mocks: bool = True
+    enable_builtin_mocks: bool = False
     cors_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
 
     storage_backend: Literal["rustfs", "memory"] = "rustfs"

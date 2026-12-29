@@ -48,6 +48,9 @@ from vox_plugin_sdk import (
     MockLLMPlugin,
     MockMediaSearchPlugin,
     MockTTSPlugin,
+    SILICONFLOW_ASR_DEFAULT_ENDPOINT,
+    SILICONFLOW_ASR_DEFAULT_MODEL,
+    SiliconFlowASRQAPlugin,
     TTSPlugin,
 )
 
@@ -102,7 +105,7 @@ _BUILTIN_PROVIDER_PRESETS: list[dict[str, Any]] = [
         "capability": PluginCapability.TTS,
         "endpoint_url": MINIMAX_TTS_DEFAULT_ENDPOINT,
         "max_concurrency": 4,
-        "routing_weight": 200,
+        "routing_weight": 240,
         "timeout_s": 90.0,
         "extra_config": {
             "builtin_preset": True,
@@ -124,7 +127,7 @@ _BUILTIN_PROVIDER_PRESETS: list[dict[str, Any]] = [
         "capability": PluginCapability.TTS,
         "endpoint_url": "http://host.docker.internal:9105",
         "max_concurrency": 2,
-        "routing_weight": 220,
+        "routing_weight": 200,
         "timeout_s": 360.0,
         "extra_config": {
             "builtin_preset": True,
@@ -155,6 +158,39 @@ _BUILTIN_PROVIDER_PRESETS: list[dict[str, Any]] = [
             "duration_min_s": 30,
             "duration_max_s": 360,
             "max_credits_music": 100,
+            "explicit_only": True,
+            "pricing": {"per_call_usd": 0.0},
+        },
+    },
+    {
+        "plugin_id": "siliconflow-asr-qa",
+        "name": "硅基流动 Qwen3-ASR-1.7B",
+        "capability": PluginCapability.ASR_QA,
+        "endpoint_url": SILICONFLOW_ASR_DEFAULT_ENDPOINT,
+        "max_concurrency": 4,
+        "routing_weight": 200,
+        "timeout_s": 60.0,
+        "extra_config": {
+            "builtin_preset": True,
+            "provider_group": "siliconflow",
+            "adapter": "siliconflow_asr",
+            "model": SILICONFLOW_ASR_DEFAULT_MODEL,
+            "pricing": {"per_audio_second_usd": 0.0001, "per_call_usd": 0.0},
+        },
+    },
+    {
+        "plugin_id": "cpu-audio-process",
+        "name": "轻量 CPU 音频处理（降噪/人声清晰/分轨）",
+        "capability": PluginCapability.AUDIO_PROCESS,
+        "endpoint_url": "http://host.docker.internal:9106",
+        "max_concurrency": 4,
+        "routing_weight": 200,
+        "timeout_s": 120.0,
+        "extra_config": {
+            "builtin_preset": True,
+            "provider_group": "cpu_audio_process",
+            "adapter": "http",
+            "operations": ["denoise", "super_resolution", "stem_separation"],
             "pricing": {"per_call_usd": 0.0},
         },
     },
@@ -407,6 +443,7 @@ class PluginRegistryService:
         session: AsyncSession,
         capability: PluginCapability,
         plugin_id: str | None = None,
+        payload: dict[str, Any] | None = None,
     ) -> PluginConfigRow:
         if plugin_id is not None:
             row = await self.get_plugin_row(session, plugin_id)
@@ -426,8 +463,47 @@ class PluginRegistryService:
         rows = (await session.execute(stmt)).scalars().all()
         if not rows:
             raise PluginNotFoundError(f"No enabled plugin registered for capability '{capability.value}'")
-        weights = [max(1, r.routing_weight) for r in rows]
-        return random.choices(rows, weights=weights, k=1)[0]
+        # Exclude explicit-only / generative-only plugins (e.g. jimeng-seed-music) from default auto-routing.
+        auto_rows = [
+            r
+            for r in rows
+            if not bool((r.extra_config_json or {}).get("explicit_only"))
+            and not (
+                capability == PluginCapability.MEDIA_SEARCH
+                and str((r.extra_config_json or {}).get("adapter") or "").strip().lower() == "jimeng_cli"
+            )
+        ]
+        candidates = auto_rows or rows
+        # Prefer real (non-mock) enabled plugins when no explicit plugin_id is requested.
+        non_mock = [r for r in candidates if r.provider_type != PluginProviderType.MOCK.value]
+        pool = non_mock or candidates
+
+        # Smart TTS routing: omni_scene / ref audio -> jimeng-seed-audio; per_line / MiniMax voice ID -> minimax-tts
+        if capability == PluginCapability.TTS and len(pool) > 1 and isinstance(payload, dict):
+            params = payload.get("params") if isinstance(payload.get("params"), dict) else {}
+            is_omni = (
+                params.get("mode") == "omni_scene"
+                or params.get("scenario") == "omni-dubbing"
+                or bool(params.get("reference_audios"))
+                or bool(payload.get("reference_video_url"))
+            )
+            voice_id = str(payload.get("voice_id") or "").strip()
+            is_minimax_voice = voice_id.startswith(("male-", "female-", "audiobook_", "presenter_"))
+            if is_omni:
+                omni_pool = [
+                    r for r in pool if str((r.extra_config_json or {}).get("adapter") or "") == "jimeng_cli"
+                ]
+                if omni_pool:
+                    return omni_pool[0]
+            else:
+                mm_pool = [
+                    r for r in pool if str((r.extra_config_json or {}).get("adapter") or "") == "minimax_tts"
+                ]
+                if mm_pool and (is_minimax_voice or not is_omni):
+                    return mm_pool[0]
+
+        weights = [max(1, r.routing_weight) for r in pool]
+        return random.choices(pool, weights=weights, k=1)[0]
 
     def instantiate_plugin(self, row: PluginConfigRow) -> BasePlugin:
         cap = PluginCapability(row.capability)
@@ -452,6 +528,15 @@ class PluginRegistryService:
                 )
             if cap == PluginCapability.TTS and adapter == "minimax_tts":
                 return MiniMaxTTSPlugin(
+                    plugin_id=row.plugin_id,
+                    endpoint_url=safe_url or row.endpoint_url,
+                    api_key=self.decrypt_api_key(row),
+                    auth_header=row.auth_header,
+                    timeout_s=row.timeout_s,
+                    config=extra,
+                )
+            if cap == PluginCapability.ASR_QA and adapter == "siliconflow_asr":
+                return SiliconFlowASRQAPlugin(
                     plugin_id=row.plugin_id,
                     endpoint_url=safe_url or row.endpoint_url,
                     api_key=self.decrypt_api_key(row),
@@ -494,7 +579,7 @@ class PluginRegistryService:
             proj = await session.get(ProjectRow, project_id)
             if proj is not None:
                 eff_group_id = proj.group_id
-        row = await self.resolve_plugin_row(session, capability, plugin_id=plugin_id)
+        row = await self.resolve_plugin_row(session, capability, plugin_id=plugin_id, payload=payload)
         if eff_group_id and row.provider_type != PluginProviderType.MOCK.value:
             grp = await session.get(UserGroupRow, eff_group_id)
             if grp is not None and grp.monthly_ai_quota_usd is not None:

@@ -88,7 +88,7 @@ export function ProjectCreateModal({
   const [description, setDescription] = useState("");
   const [initialEpTitle, setInitialEpTitle] = useState("第 1 集");
   const [programFormatId, setProgramFormatId] = useState("news");
-  const [targetDurationMin, setTargetDurationMin] = useState<string>("30");
+  const [targetDurationMin, setTargetDurationMin] = useState<string>("5");
   const [availableSkills, setAvailableSkills] = useState<CreationSkill[]>([]);
   const [selectedSkillIds, setSelectedSkillIds] = useState<string[]>([]);
   const [hostCount, setHostCount] = useState(2);
@@ -126,7 +126,7 @@ export function ProjectCreateModal({
       setDescription("");
       setInitialEpTitle("第 1 集");
       setProgramFormatId("news");
-      setTargetDurationMin("30");
+      setTargetDurationMin("5");
       setHostCount(2);
       setHostNames(["男主播", "女主播", "主播3", "主播4", "主播5", "主播6"]);
       setCoverPreset(COVER_PRESETS[0]!.id);
@@ -141,6 +141,15 @@ export function ProjectCreateModal({
         .catch(() => setAvailableSkills([]));
     }
   }, [open, editingProject, defaultMode]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, onClose]);
 
   useEffect(() => {
     return () => {

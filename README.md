@@ -11,7 +11,7 @@ VoxStudio 是一套面向**有声小说、精品广播剧、普通广播节目�
    - `preview.opus`（轻量预览流，供浏览器 `/api/v1/media/{id}/stream/preview` 与 Web Audio 实时试听）
    - `peaks.json`（极简波形包络，供 Canvas 秒画波形）
 4. **广电声学品质底线**：统一 48kHz/24-bit 输出；切片拼接默认施加 5~15ms Zero-crossing 余弦微淡入淡出消除爆音；内置 Room Tone 环境底噪轨与 Lookahead BGM 自动闪避；支持 `-23/-24 LUFS (≤ -1.5 dBTP)` / `-18 LUFS` / `-14 LUFS` 响度标准化。
-5. **内置 Mock 插件自闭环**：自带 6 大能力离线 `MockPlugin`，无需外部算力即可跑通全部流程与测试。
+5. **真实插件优先，零 Mock 污染生产库**：`ENABLE_BUILTIN_MOCKS` 默认关闭（`false`），避免测试正弦波/假数据混入正式资产库；开发/CI 单测仍可显式开启内置 Mock 插件。
 6. **严禁越级开发**：严格按 Phase 0 → Phase 4 逐阶段交付验收（**现已全部完成**）。
 
 ## 目录结构
@@ -60,6 +60,7 @@ voxstudio/
 │   ├── seed-audio-adapter/            # 火山 Seed Audio 1.5 HTTP Adapter
 │   ├── indextts-adapter/              # 独立 IndexTTS HTTP Adapter
 │   ├── vst-agent/                     # 独立录音室远程 VST3 宿主微代理
+│   ├── audio-process-adapter/         # 纯 CPU 音频降噪/响度/分离微代理（:9106）
 │   └── jimeng-cli-adapter/            # 即梦 dreamina-canvas CLI 桥接适配器（Seed Audio 1.5 / SeedMusic 1.0）
 └── tests/                             # 契约同步、Mock 插件、Phase 0–4 API 与黄金端到端测试
 ```
@@ -225,3 +226,8 @@ cd apps/api && ../../.venv/bin/alembic upgrade head
   - **外部 MCP 高风险工具审批门禁**：`mcp_server.py` 为 `run_audio_synthesis`、`sync_canvas_to_timeline`、`trigger_review_or_export` 声明 `confirm` 参数；未传 `confirm: true` 时先校验 RBAC，拦截执行并落库待审批 `AgentApprovalRow` 推送至画布右侧「AI 副导演」审批卡。
   - **画布 ↔ 副导演联动 Hook 解耦与「4 刀减法」**：抽离 `useCanvasAgentBridge.ts` 独立管理抽屉状态、URL 同步、高亮计时与任务回填；首页合并为单一三合一居中创作框；顶栏 4 步收束为 3 步并在 Step 1 提供 `文字视图 | 画布视图` 无缝切换；画布 4 排按钮压成 1 行 40px 工具栏并删除重名「AI 自动导演」；AI 副导演增设问候/引导零工具快路径、中文执行细节默认折叠（`toolLabels.ts`）与主动下一步建议按钮。
   - **三大核心界面旗舰视觉与效率升级（对标广播剧导演工作台）**：首页落地行号剧本编辑区、实时预估时长与 16:9 氛围海报封面卡（`ProjectCoverArt size="banner"`）；画布 L1 分镜卡升级声波条、角色色点、音效线索/台词摘录、加锁按钮、贝塞尔连线与缩放 HUD，审批/方案卡升级祖母绿确认卡并带「试听预览」；多轨台统一青/琥珀/翠绿三色分层与 `3.5px` 轨头色条，点选片段自动展开双栏 `ClipDetailEditor` 单轨精剪器（Take 切换、`RotaryKnob` 增益旋钮、淡入淡出曲线手柄、语速滑块），点击空白或按 `Esc` 自动收起；通过 pytest（`test_v3_agent_harness_and_security.py` 7/7）、Vitest（48/48）、`tsc`/`next build`（15/15 路由）及 Playwright 1440×900 真机截图验收。
+- [x] **v4.0 实测评估全面整改、去 Mock 化、资产标签体系与 520 款真实音效库**：
+  - **真实外部算力全链路接通**：新增硅基流动 **`Qwen/Qwen3-ASR-1.7B`** ASR 质检插件（`packages/plugin-sdk/vox_plugin_sdk/siliconflow.py`）与纯 CPU 音频处理微代理（`adapters/audio-process-adapter/`）；配合 MiniMax M Plan（LLM/TTS）与即梦 CLI 桥接（Seed Audio 1.5 / SeedMusic 1.0 Preview），6 大核心能力全面切换到真实可用插件。
+  - **内网实测 26 项问题全量整改**：对照《VoxStudio 平台实测评估报告》完成修复——合规交付包升级真实中文字体 PDF（零乱码 `??`）、`-16.01 LUFS / -1.64 dBTP` 播客 M4A（含封面与章节）与真实 SRT 字幕；修复 `AUTH_MODE=single_user` 显式警示、资产页 `peaks` 请求风暴收敛（`106 → 2`）、中文情绪与编号显示、母带/预览切换、删除按钮明确标签与无变更保存禁用态。
+  - **彻底清除 Mock 污染与结构化跨项目标签**：`ENABLE_BUILTIN_MOCKS` 默认设为 `false`，清退全部 6 个模拟插件与 42 条历史 Mock/烟测音频；新增 Alembic `0006_asset_content_tags`、`AssetContentTags` 双端契约与 `services/media_tagging.py`（分类 / 情绪 / 场景 / 声学要素 / 使用建议 / 关键词 / 来源引擎 / `reusable`），自动回填 `pgvector` 向量索引支持跨项目复用检索。
+  - **即梦 Seed Audio 1.5 打造 520 款 48kHz/24-bit 通用音效库**：通过即梦画布无参考音色纯音效提示词管线分批入库（首批高频 20 条 + 广播剧/广播节目/有声小说 12 大品类 **400 条** + 游戏近远程打击/魔法/物品动作/UI 点击 2 批 **100 条**），全部统一转码为 `48kHz/24-bit` 立体声 `master.wav` + `preview.opus` + `peaks.json` 三件套并写入全局跨项目资产库（全站资产达 **639 条** / 可复用 **527 条**）。

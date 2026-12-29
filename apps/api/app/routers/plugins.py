@@ -15,6 +15,7 @@ from vox_contracts import (
     PluginConfigUpdate,
     TTSRequest,
 )
+from vox_plugin_sdk import SILICONFLOW_ASR_DEFAULT_MODEL
 
 from ..core.database import yield_session
 from ..core.security import (
@@ -296,6 +297,111 @@ async def configure_jimeng_preset(
         "endpoint_url": cleaned_url,
         "health": health_info,
         "plugins": updated,
+    }
+
+
+class SiliconFlowQuickConfigRequest(BaseModel):
+    api_key: str
+    model: str = SILICONFLOW_ASR_DEFAULT_MODEL
+    enable: bool = True
+
+
+@router.post("/presets/siliconflow/api-key")
+async def configure_siliconflow_api_key(
+    payload: SiliconFlowQuickConfigRequest,
+    session: AsyncSession = Depends(get_db_session),
+    registry: PluginRegistryService = Depends(get_registry),
+    user: AuthenticatedUser | None = Depends(require_roles("admin", "producer")),
+) -> dict[str, Any]:
+    cleaned_key = payload.api_key.strip()
+    if not cleaned_key:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="API Key 不能为空")
+    cleaned_model = payload.model.strip() or SILICONFLOW_ASR_DEFAULT_MODEL
+
+    await registry.seed_builtin_presets(session)
+    cur = await registry.get_plugin(session, "siliconflow-asr-qa")
+    extra = dict(cur.extra_config or {})
+    extra["model"] = cleaned_model
+    dto = await registry.update_plugin(
+        session,
+        "siliconflow-asr-qa",
+        PluginConfigUpdate(
+            api_key=cleaned_key,
+            enabled=payload.enable,
+            extra_config=extra,
+        ),
+    )
+
+    record_audit_log(
+        session,
+        user=user,
+        action="plugin.preset.siliconflow_key",
+        resource_type="plugin",
+        resource_id="siliconflow-asr-qa",
+        detail={"enabled": payload.enable, "model": cleaned_model, "key_configured": True},
+    )
+    await session.commit()
+
+    health_info: dict[str, Any]
+    try:
+        health_info = await registry.check_plugin_health(session, "siliconflow-asr-qa")
+    except Exception as exc:
+        health_info = {"status": "error", "error": str(exc)}
+
+    return {
+        "configured": True,
+        "enabled": payload.enable,
+        "model": cleaned_model,
+        "health": health_info,
+        "plugin": dto,
+    }
+
+
+class AudioProcessQuickConfigRequest(BaseModel):
+    endpoint_url: str = "http://host.docker.internal:9106"
+    api_key: str | None = None
+    enable: bool = True
+
+
+@router.post("/presets/audio-process/configure")
+async def configure_audio_process_preset(
+    payload: AudioProcessQuickConfigRequest,
+    session: AsyncSession = Depends(get_db_session),
+    registry: PluginRegistryService = Depends(get_registry),
+    user: AuthenticatedUser | None = Depends(require_roles("admin", "producer")),
+) -> dict[str, Any]:
+    cleaned_url = payload.endpoint_url.strip().rstrip("/")
+    if not cleaned_url:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Endpoint URL 不能为空")
+
+    await registry.seed_builtin_presets(session)
+    patch = PluginConfigUpdate(endpoint_url=cleaned_url, enabled=payload.enable)
+    if payload.api_key is not None and payload.api_key.strip():
+        patch.api_key = payload.api_key.strip()
+    dto = await registry.update_plugin(session, "cpu-audio-process", patch)
+
+    record_audit_log(
+        session,
+        user=user,
+        action="plugin.preset.audio_process_configure",
+        resource_type="plugin",
+        resource_id="cpu-audio-process",
+        detail={"endpoint_url": cleaned_url, "enabled": payload.enable},
+    )
+    await session.commit()
+
+    health_info: dict[str, Any]
+    try:
+        health_info = await registry.check_plugin_health(session, "cpu-audio-process")
+    except Exception as exc:
+        health_info = {"status": "unreachable", "error": str(exc)}
+
+    return {
+        "configured": True,
+        "enabled": payload.enable,
+        "endpoint_url": cleaned_url,
+        "health": health_info,
+        "plugin": dto,
     }
 
 

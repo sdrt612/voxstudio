@@ -26,6 +26,11 @@ from .minimax import (
     MiniMaxLLMPlugin,
     MiniMaxTTSPlugin,
 )
+from .siliconflow import (
+    SILICONFLOW_ASR_DEFAULT_ENDPOINT,
+    SILICONFLOW_ASR_DEFAULT_MODEL,
+    SiliconFlowASRQAPlugin,
+)
 from .mocks import (
     MockASRQAPlugin,
     MockAudioFXPlugin,
@@ -60,6 +65,9 @@ __all__ = [
     "MINIMAX_LLM_DEFAULT_MODEL",
     "MINIMAX_TTS_DEFAULT_MODEL",
     "MINIMAX_TTS_DEFAULT_VOICE",
+    "SiliconFlowASRQAPlugin",
+    "SILICONFLOW_ASR_DEFAULT_ENDPOINT",
+    "SILICONFLOW_ASR_DEFAULT_MODEL",
     "MockTTSPlugin",
     "MockAudioProcessPlugin",
     "MockASRQAPlugin",

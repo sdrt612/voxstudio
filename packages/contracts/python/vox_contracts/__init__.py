@@ -26,7 +26,7 @@ from .common import (
     ReviewStatus,
     TrackType,
 )
-from .media import CopyrightMetadata, MediaAsset, PeaksData, VoiceRightsMetadata
+from .media import AssetContentTags, CopyrightMetadata, MediaAsset, PeaksData, VoiceRightsMetadata
 from .plugin import (
     ASRQARequest,
     ASRQAResponse,
@@ -121,6 +121,7 @@ __all__ = [
     "AgentApproval",
     "AgentMessage",
     "AgentSession",
+    "AssetContentTags",
     "VoiceRightsMetadata",
     "CopyrightMetadata",
     "PeaksData",

@@ -73,12 +73,28 @@ export function RightStudioDrawer({
   onSeekToLine: (lineId: string) => void;
   onSeek: (ms: number) => void;
 }) {
-  const [filterKind, setFilterKind] = useState<string>("all");
+  const [filterKind, setFilterKind] = useState<string>("library");
   const [assetSearch, setAssetSearch] = useState("");
 
   const filteredAssets = mediaAssets.filter((m) => {
-    if (filterKind !== "all" && m.kind !== filterKind) return false;
-    if (assetSearch.trim() && !m.name.toLowerCase().includes(assetSearch.trim().toLowerCase())) return false;
+    if (filterKind === "library") {
+      if (m.kind === "dialogue_take" || m.kind === "export_master") return false;
+    } else if (filterKind !== "all" && m.kind !== filterKind) {
+      return false;
+    }
+    const q = assetSearch.trim().toLowerCase();
+    if (q) {
+      const hay = [
+        m.name,
+        m.content_tags?.summary ?? "",
+        ...(m.content_tags?.keywords ?? []),
+        ...(m.content_tags?.moods ?? []),
+        ...(m.content_tags?.scenes ?? []),
+      ]
+        .join(" ")
+        .toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
     return true;
   });
 
@@ -158,11 +174,12 @@ export function RightStudioDrawer({
 
             <div className="flex flex-wrap gap-1">
               {([
-                ["all", "全部"],
+                ["library", "曲库/音效"],
                 ["bgm", "BGM"],
                 ["sfx", "SFX"],
                 ["room_tone", "底噪"],
                 ["dialogue_take", "对白"],
+                ["all", "全部"],
               ] as const).map(([k, lbl]) => (
                 <button
                   key={k}
@@ -203,16 +220,20 @@ export function RightStudioDrawer({
                     <GripVertical className="h-3.5 w-3.5 shrink-0 text-zinc-600 group-hover:text-zinc-400" />
                     <div className="min-w-0 flex-1">
                       <div className="truncate text-[11px] font-medium text-zinc-200">
-                        {cleanDisplayName(m.name, m.kind)}
+                        {m.content_tags?.summary || cleanDisplayName(m.name, m.kind)}
                       </div>
-                      <div className="font-mono text-[9px] text-zinc-500">
-                        {m.kind} · {(Math.max(0, m.duration_ms) / 1000).toFixed(1)}s
+                      <div className="flex flex-wrap items-center gap-1 font-mono text-[9px] text-zinc-500">
+                        <span>{m.kind} · {(Math.max(0, m.duration_ms) / 1000).toFixed(1)}s</span>
+                        {(m.content_tags?.keywords ?? []).slice(0, 2).map((t: string) => (
+                          <span key={t} className="rounded bg-sky-500/10 px-1 text-sky-300">#{t}</span>
+                        ))}
                       </div>
                     </div>
                     <button
                       type="button"
                       onClick={() => void webAudioEngine.auditionSingleAssetWithPreset(m.media_asset_id, null)}
                       className="rounded bg-[#252934] p-1 text-zinc-300 hover:text-sky-300"
+                      aria-label={`试听 ${m.name}`}
                       title="试听预览"
                     >
                       <Play className="h-2.5 w-2.5" />
@@ -221,6 +242,7 @@ export function RightStudioDrawer({
                       type="button"
                       onClick={() => onAddAssetToActiveTrack(m)}
                       className="rounded bg-sky-500/20 p-1 text-sky-300 hover:bg-sky-500/35"
+                      aria-label={`添加 ${m.name} 到当前轨道`}
                       title="快速添加到当前轨道"
                     >
                       <Plus className="h-2.5 w-2.5" />

@@ -5,6 +5,8 @@ export interface VoiceRightsMetadata {
   valid_from: string | null;
   valid_until: string | null;
   allowed_programs: string[];
+  allow_ai_cloning?: boolean;
+  license_doc_ref?: string;
   notes: string;
 }
 
@@ -14,6 +16,20 @@ export interface CopyrightMetadata {
   attribution: string;
   commercial_allowed: boolean;
   tags: string[];
+}
+
+export interface AssetContentTags {
+  summary: string;
+  category: string;
+  moods: string[];
+  scenes: string[];
+  characters: string[];
+  instruments_or_elements: string[];
+  usage_hints: string[];
+  source_engine: string;
+  language: string;
+  keywords: string[];
+  reusable: boolean;
 }
 
 export interface PeaksData {
@@ -41,6 +57,7 @@ export interface MediaAsset {
   true_peak_dbtp: number | null;
   voice_rights: VoiceRightsMetadata | null;
   copyright: CopyrightMetadata | null;
+  content_tags?: AssetContentTags | null;
   embedding_model: string | null;
   created_at: string;
 }

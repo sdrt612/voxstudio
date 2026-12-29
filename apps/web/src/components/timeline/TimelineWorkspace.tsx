@@ -630,6 +630,8 @@ export function TimelineWorkspace() {
       }
       if (e.key === "Escape") {
         setBottomDrawer((d) => (d === "clip" ? "closed" : d));
+        setExportModalOpen(false);
+        setClockFitOpen(false);
         setTakeMenu(null);
         setCtxMenu(null);
         return;
@@ -683,13 +685,30 @@ export function TimelineWorkspace() {
   const handleDropAsset = (
     trackId: string,
     startMs: number,
-    asset: { media_asset_id: string; name: string; duration_ms: number },
+    asset: { media_asset_id: string; name: string; duration_ms: number; content_tags?: { summary?: string } | null },
   ) => {
     if (!timelinePresent) return;
+    let linkedLineId: string | null = null;
+    let displayLabel = asset.content_tags?.summary || cleanDisplayName(asset.name, "素材");
+    if (scriptIr) {
+      for (const sc of scriptIr.scenes) {
+        for (const ln of sc.lines) {
+          if (ln.takes.some((tk) => tk.media_asset_id === asset.media_asset_id)) {
+            linkedLineId = ln.line_id;
+            const charName = scriptIr.characters.find((c) => c.character_id === ln.character_id)?.name ?? "";
+            const cleanLine = stripPromptDirective(ln.text).slice(0, 48);
+            displayLabel = charName ? `${charName}：${cleanLine}` : cleanLine || displayLabel;
+            break;
+          }
+        }
+        if (linkedLineId) break;
+      }
+    }
     const clip: AudioClip = {
       clip_id: `clip-${Date.now().toString(36)}`,
       media_asset_id: asset.media_asset_id,
-      linked_line_id: null,
+      linked_line_id: linkedLineId,
+      display_label: displayLabel,
       start_ms: Math.max(0, startMs),
       duration_ms: Math.max(400, asset.duration_ms || 3000),
       source_offset_ms: 0,
@@ -712,7 +731,7 @@ export function TimelineWorkspace() {
     );
     setSelectedClip(trackId, clip.clip_id);
     setLastSavedText("未保存");
-    flash(`已入轨：${cleanDisplayName(asset.name, "素材")}`);
+    flash(`已入轨：${displayLabel}`);
   };
 
   const handleAddAssetToActiveTrack = (asset: MediaAsset) => {
@@ -927,6 +946,50 @@ export function TimelineWorkspace() {
     onSave: handleAutoSaveTimeline,
   });
 
+  const unsyncedReadyLinesCount = useMemo(() => {
+    if (!scriptIr || !timelinePresent) return 0;
+    const tlLineIds = new Set<string>();
+    const tlAssetIds = new Set<string>();
+    for (const tr of timelinePresent.tracks) {
+      if (tr.track_type !== "dialogue_main" && tr.track_type !== "dialogue_overlap") continue;
+      for (const cl of tr.clips) {
+        if (cl.linked_line_id) tlLineIds.add(cl.linked_line_id);
+        if (cl.media_asset_id) tlAssetIds.add(cl.media_asset_id);
+      }
+    }
+    let missing = 0;
+    for (const sc of scriptIr.scenes) {
+      const isOmni = sc.production_mode === "seed_audio_omni";
+      sc.lines.forEach((ln, idx) => {
+        if (isOmni && idx > 0) return;
+        const tk = ln.takes.find((t) => t.take_id === ln.active_take_id) ?? ln.takes[ln.takes.length - 1];
+        if (!tk) return;
+        if (!tlLineIds.has(ln.line_id) && !tlAssetIds.has(tk.media_asset_id)) missing += 1;
+      });
+    }
+    return missing;
+  }, [scriptIr, timelinePresent]);
+
+  const handleSyncFromScript = async () => {
+    if (!episodeId) return;
+    setBusy(true);
+    try {
+      await tlAutoSave.flushNow();
+      const tl = await api.compileCanvasToTimeline(episodeId, {
+        mode: "incremental",
+        auto_synthesize_missing: false,
+        sync_review_notes: true,
+      });
+      resetTimelineHistory(tl);
+      setTlHydratedVer((v) => v + 1);
+      flash("已从剧本/画布增量同步最新对白入轨");
+    } catch (err) {
+      flash(err instanceof Error ? err.message : "同步入轨失败", true);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleRender = async () => {
     if (!timelinePresent) return;
     setExportModalOpen(true);
@@ -951,7 +1014,6 @@ export function TimelineWorkspace() {
     });
     try {
       await tlAutoSave.flushNow();
-      await api.saveTimeline(episodeId, timelinePresent);
       const job = await api.submitRenderTimelineJob({ timeline: timelinePresent, project_id: projectId || null, output_name: `${episodeId}_master` });
       setJobProgress(job);
       const done = await api.waitForJob(job.job_id, setJobProgress);
@@ -1234,6 +1296,17 @@ export function TimelineWorkspace() {
             <Film className="h-3.5 w-3.5" />
             <span className="hidden xl:inline">监看</span>
           </button>
+          {unsyncedReadyLinesCount > 0 && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void handleSyncFromScript()}
+              className="inline-flex h-7 items-center gap-1 rounded-md border border-amber-500/50 bg-amber-500/15 px-2 text-[11px] font-medium text-amber-200 transition hover:bg-amber-500/25 disabled:opacity-50"
+              title="剧本台有已合成对白尚未同步到当前时间轴，点击一键增量入轨"
+            >
+              <span>⚠ 待同步 {unsyncedReadyLinesCount} 句 · 一键入轨</span>
+            </button>
+          )}
           {(renderResult || renderHistory.some((r) => r.status === "succeeded")) && (
             <button
               type="button"
@@ -1996,19 +2069,31 @@ export function TimelineWorkspace() {
                 </div>
                 <button
                   type="button"
-                  disabled={deliveryBusy || !timelinePresent}
+                  disabled={deliveryBusy || !timelinePresent || !renderResult}
                   onClick={() => void handleBuildDeliveryPackage()}
-                  className="inline-flex h-7 items-center gap-1 rounded-lg bg-violet-500 px-3 text-[11px] font-semibold text-white hover:bg-violet-400 disabled:opacity-50"
+                  title={!renderResult ? "需先渲染成片后才可生成合规交付包" : "生成包含母带、播客 M4A、字幕和中文 PDF 报告的交付包"}
+                  className="inline-flex h-7 items-center gap-1 rounded-lg bg-violet-500 px-3 text-[11px] font-semibold text-white hover:bg-violet-400 disabled:cursor-not-allowed disabled:opacity-45"
                 >
                   {deliveryBusy ? <Loader2 className="h-3 w-3 animate-spin" /> : <Package className="h-3 w-3" />}
-                  {deliveryBusy ? "打包中..." : "生成交付包 ZIP"}
+                  {deliveryBusy ? "打包中..." : !renderResult ? "需先渲染成片" : "生成交付包 ZIP"}
                 </button>
               </div>
               {deliveryResult && (
                 <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-violet-500/30 bg-[#101217] px-3 py-2 text-[11px]">
-                  <span className="font-mono text-zinc-200">
-                    {deliveryResult.filename} ({(deliveryResult.size_bytes / 1024 / 1024).toFixed(2)} MB)
-                  </span>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-mono text-zinc-200">
+                      {deliveryResult.filename} ({(deliveryResult.size_bytes / 1024 / 1024).toFixed(2)} MB)
+                    </span>
+                    <span
+                      className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                        deliveryResult.manifest["compliance_status"] === "final_compliant"
+                          ? "bg-emerald-500/20 text-emerald-300"
+                          : "bg-amber-500/20 text-amber-200"
+                      }`}
+                    >
+                      {String(deliveryResult.manifest["compliance_label"] ?? "草稿预览包")}
+                    </span>
+                  </div>
                   <a
                     href={deliveryResult.download_path}
                     download

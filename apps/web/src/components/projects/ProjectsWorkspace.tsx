@@ -36,6 +36,7 @@ import {
   X,
 } from "lucide-react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { api, type AuthUserDTO, type ProjectMemberDTO } from "@/lib/api";
@@ -88,6 +89,7 @@ function formatDurationShort(ms: number | undefined | null): string {
 }
 
 export function ProjectsWorkspace() {
+  const router = useRouter();
   const [projects, setProjects] = useState<Project[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const selectedIdRef = useRef<string | null>(null);
@@ -137,6 +139,7 @@ export function ProjectsWorkspace() {
   const [openSnapshotEpIds, setOpenSnapshotEpIds] = useState<Record<string, boolean>>({});
   const [castList, setCastList] = useState<CharacterBible[]>([]);
   const [loadingCast, setLoadingCast] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<{ projectId: string; title: string } | null>(null);
 
   const [newEpTitle, setNewEpTitle] = useState("");
   const [snapLabels, setSnapLabels] = useState<Record<string, string>>({});
@@ -258,6 +261,34 @@ export function ProjectsWorkspace() {
     });
   }, [projects, searchQuery, modeFilter]);
 
+  useEffect(() => {
+    if (filteredProjects.length === 0) {
+      if (selectedId !== null) {
+        selectedIdRef.current = null;
+        setSelectedId(null);
+      }
+      return;
+    }
+    if (!selectedId || !filteredProjects.some((p) => p.project_id === selectedId)) {
+      const first = filteredProjects[0]!;
+      selectedIdRef.current = first.project_id;
+      setSelectedId(first.project_id);
+      syncProjectSelection(first);
+    }
+  }, [filteredProjects, selectedId, syncProjectSelection]);
+
+  useEffect(() => {
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        setDeleteTarget(null);
+        setMembersModalOpen(false);
+        setOpenMenuProjectId(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
   const handleModalSubmit = async (data: {
     title: string;
     mode: ProjectMode;
@@ -299,6 +330,15 @@ export function ProjectsWorkspace() {
       if (data.coverFile) {
         created = await api.uploadProjectCover(created.project_id, data.coverFile);
       }
+      const firstEpId = created.episodes[0]?.episode_id ?? "";
+      setActiveSelection(created.project_id, firstEpId || null);
+      if (firstEpId) {
+        flash(`已创建作品「${created.title}」，正在进入剧本工作台`);
+        router.push(
+          `/script?projectId=${encodeURIComponent(created.project_id)}&episodeId=${encodeURIComponent(firstEpId)}`,
+        );
+        return;
+      }
       flash(`已创建作品「${created.title}」`);
       await reload(created.project_id);
     }
@@ -316,11 +356,15 @@ export function ProjectsWorkspace() {
     }
   };
 
-  const handleDeleteProject = async (projectId: string, title: string) => {
+  const handleDeleteProject = (projectId: string, title: string) => {
     setOpenMenuProjectId(null);
-    if (typeof window !== "undefined" && !window.confirm(`确定删除作品「${title}」及其全部剧集吗？`)) {
-      return;
-    }
+    setDeleteTarget({ projectId, title });
+  };
+
+  const confirmDeleteProject = async () => {
+    if (!deleteTarget) return;
+    const { projectId } = deleteTarget;
+    setDeleteTarget(null);
     try {
       await api.deleteProject(projectId);
       flash("已删除作品");
@@ -1168,11 +1212,17 @@ export function ProjectsWorkspace() {
                             }
                           >
                             <option value="">（不自动铺设）</option>
-                            {audioAssets.map((a) => (
-                              <option key={a.media_asset_id} value={a.media_asset_id}>
-                                [{a.kind}] {a.name} ({(a.duration_ms / 1000).toFixed(1)}s)
-                              </option>
-                            ))}
+                            {audioAssets
+                              .filter((a) =>
+                                field === "bed_music_asset_id"
+                                  ? a.kind === "bgm"
+                                  : a.kind === "sfx" || a.kind === "bgm",
+                              )
+                              .map((a) => (
+                                <option key={a.media_asset_id} value={a.media_asset_id}>
+                                  [{a.kind === "bgm" ? "配乐" : "音效/片花"}] {a.name} ({(a.duration_ms / 1000).toFixed(1)}s)
+                                </option>
+                              ))}
                           </select>
                         </div>
                       ))}
@@ -1379,6 +1429,39 @@ export function ProjectsWorkspace() {
                   </div>
                 ))
               )}
+            </div>
+          </div>
+        </div>
+      )}
+      {/* Styled Delete Confirmation Modal (replaces browser window.confirm) */}
+      {deleteTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+          onClick={() => setDeleteTarget(null)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-sm space-y-4 rounded-2xl border border-rose-500/40 bg-[#14171e] p-5 shadow-2xl"
+          >
+            <h3 className="text-sm font-semibold text-white">确认删除作品</h3>
+            <p className="text-xs leading-relaxed text-zinc-300">
+              确定删除作品「<span className="font-semibold text-white">{deleteTarget.title}</span>」及其全部剧集、剧本与时间轴吗？此操作无法撤销。
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setDeleteTarget(null)}
+                className="rounded-lg border border-[#2a2f3b] bg-[#1a1d24] px-3.5 py-1.5 text-xs text-zinc-300 hover:text-white"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={() => void confirmDeleteProject()}
+                className="rounded-lg bg-rose-500 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-rose-400"
+              >
+                确认删除
+              </button>
             </div>
           </div>
         </div>

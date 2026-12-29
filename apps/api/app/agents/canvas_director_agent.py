@@ -302,7 +302,7 @@ async def generate_ai_director_canvas(
             .order_by(PluginConfigRow.routing_weight.desc(), PluginConfigRow.plugin_id.asc())
         )
     ).scalars().first()
-    default_tts_plugin_id = default_tts_row.plugin_id if default_tts_row is not None else "mock-tts"
+    default_tts_plugin_id = default_tts_row.plugin_id if default_tts_row is not None else ""
 
     char_map: dict[str, dict[str, Any]] = {}
     for ch in char_rows:

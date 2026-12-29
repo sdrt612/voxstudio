@@ -116,6 +116,7 @@ interface VoxStudioState {
   scriptFuture: ScriptIR[];
   resetScriptHistory: (script: ScriptIR | null) => void;
   setScript: (script: ScriptIR, pushHistory?: boolean) => void;
+  updateScript: (updater: (current: ScriptIR) => ScriptIR, pushHistory?: boolean) => void;
   undoScript: () => void;
   redoScript: () => void;
 
@@ -213,6 +214,20 @@ export const useVoxStore = create<VoxStudioState>((set) => ({
       }
       return {
         scriptPresent: script,
+        scriptPast: [...state.scriptPast, state.scriptPresent].slice(-MAX_HISTORY),
+        scriptFuture: [],
+      };
+    }),
+  updateScript: (updater, pushHistory = true) =>
+    set((state) => {
+      if (!state.scriptPresent) return state;
+      const next = updater(state.scriptPresent);
+      if (next === state.scriptPresent) return state;
+      if (!pushHistory) {
+        return { scriptPresent: next, scriptFuture: [] };
+      }
+      return {
+        scriptPresent: next,
         scriptPast: [...state.scriptPast, state.scriptPresent].slice(-MAX_HISTORY),
         scriptFuture: [],
       };

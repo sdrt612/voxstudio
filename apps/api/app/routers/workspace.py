@@ -256,9 +256,47 @@ async def get_canvas(
     ep = await _get_episode_or_404(session, episode_id)
     await require_project_access(session, ep.project_id, user)
     response.headers["X-Episode-Version"] = str(int(ep.version or 1))
-    if ep.canvas_graph_json:
-        return CanvasGraph.model_validate(ep.canvas_graph_json)
-    return CanvasGraph(episode_id=episode_id)
+    if not ep.canvas_graph_json:
+        return CanvasGraph(episode_id=episode_id)
+    graph = CanvasGraph.model_validate(ep.canvas_graph_json)
+    # Single-source reconciliation: sync takes synthesized in /script into canvas TAKE_COMPARE_NODEs
+    if ep.script_ir_json:
+        ir = ScriptIR.model_validate(ep.script_ir_json)
+        line_map = {ln.line_id: ln for sc in ir.scenes for ln in sc.lines}
+        scene_omni_line = {
+            sc.scene_id: sc.lines[0]
+            for sc in ir.scenes
+            if sc.production_mode == "seed_audio_omni" and sc.lines
+        }
+        changed = False
+        for node in graph.nodes:
+            if node.type != CanvasNodeType.TAKE_COMPARE_NODE:
+                continue
+            lid = str(node.data.get("line_id") or "")
+            sc_id = str(node.data.get("scene_id") or "")
+            src_line = line_map.get(lid) if lid else None
+            if src_line is None and node.data.get("generation_mode") == "omni_scene" and sc_id in scene_omni_line:
+                src_line = scene_omni_line[sc_id]
+            if src_line is None or not src_line.takes:
+                continue
+            existing_takes = list(node.data.get("takes") or [])
+            if (
+                len(existing_takes) != len(src_line.takes)
+                or node.data.get("active_take_id") != src_line.active_take_id
+                or node.data.get("status") != "ready"
+            ):
+                node.data["line_id"] = src_line.line_id
+                node.data["takes"] = [t.model_dump(mode="json") for t in src_line.takes]
+                node.data["active_take_id"] = src_line.active_take_id or src_line.takes[-1].take_id
+                node.data["status"] = "ready"
+                if src_line.qa_report is not None:
+                    node.data["qa_report"] = src_line.qa_report.model_dump(mode="json")
+                changed = True
+        if changed:
+            ep.canvas_graph_json = dict(graph.model_dump(mode="json"))
+            session.add(ep)
+            await session.commit()
+    return graph
 
 
 @router.put("/api/v1/episodes/{episode_id}/canvas", response_model=CanvasGraph)
@@ -336,7 +374,7 @@ async def seed_canvas_from_script(
                     "character_id": ch.character_id,
                     "name": ch.name,
                     "voice_asset_id": ch.voice_asset_id,
-                    "preferred_tts_plugin_id": ch.preferred_tts_plugin_id or "mock-tts",
+                    "preferred_tts_plugin_id": ch.preferred_tts_plugin_id or "",
                 },
             )
         )

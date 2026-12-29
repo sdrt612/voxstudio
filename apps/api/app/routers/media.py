@@ -19,6 +19,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from vox_contracts import (
+    AssetContentTags,
     AssetKind,
     CopyrightMetadata,
     MediaAsset,
@@ -48,6 +49,11 @@ from ..models.tables import MediaAssetRow, PluginConfigRow, PluginUsageLogRow
 from ..plugins.pipeline import media_row_to_dto, persist_media_asset_row, pull_audio_bytes
 from ..plugins.registry import PluginNotFoundError, PluginRegistryService
 from ..services.embeddings import persist_asset_embedding, search_media_semantic
+from ..services.media_tagging import (
+    build_asset_content_tags,
+    merge_asset_content_tags,
+    tags_to_search_tokens,
+)
 from ..services.storage import StorageBackend
 
 router = APIRouter(prefix="/api/v1/media", tags=["media"])
@@ -78,12 +84,17 @@ class MediaIngestRequest(BaseModel):
     samples_per_pixel: int = 512
     voice_rights: VoiceRightsMetadata | None = None
     copyright: CopyrightMetadata | None = None
+    content_tags: AssetContentTags | None = None
+    summary: str | None = None
+    tags: list[str] = Field(default_factory=list)
+    reusable: bool | None = None
 
 
 class MediaAssetUpdateRequest(BaseModel):
     name: str | None = None
     voice_rights: VoiceRightsMetadata | None = None
     copyright: CopyrightMetadata | None = None
+    content_tags: AssetContentTags | None = None
 
 
 class UnifiedMediaSearchRequest(BaseModel):
@@ -109,9 +120,23 @@ def _matches_query(row: MediaAssetRow, q: str) -> bool:
     if needle in str(cp.get("source", "")).lower():
         return True
     vr = row.voice_rights_json or {}
-    if needle in str(vr.get("licensor", "")).lower():
+    if vr and any(needle in str(vr.get("licensor", "")).lower() for _ in (0,)):
         return True
+    for tok in tags_to_search_tokens(row.content_tags_json):
+        if needle in tok.lower():
+            return True
     return False
+
+
+def _matches_tag(row: MediaAssetRow, tag: str) -> bool:
+    needle = tag.strip().lower()
+    if not needle:
+        return True
+    for tok in tags_to_search_tokens(row.content_tags_json):
+        if needle in tok.lower():
+            return True
+    cp = row.copyright_json or {}
+    return any(needle in str(t).lower() for t in cp.get("tags", []))
 
 
 def _parse_http_range(range_header: str, total_size: int) -> tuple[int, int] | None:
@@ -142,6 +167,9 @@ async def list_media_assets(
     kind: AssetKind | None = Query(default=None),
     project_id: str | None = Query(default=None),
     q: str | None = Query(default=None),
+    tag: str | None = Query(default=None),
+    reusable_only: bool = Query(default=False),
+    offset: int = Query(default=0, ge=0),
     limit: int = Query(default=100, ge=1, le=500),
     session: AsyncSession = Depends(get_db_session),
     current_user: AuthenticatedUser | None = Depends(get_optional_user),
@@ -163,8 +191,18 @@ async def list_media_assets(
             elif vis == "group" and (not r.group_id or r.group_id in gids):
                 visible.append(r)
         rows = visible
+    if reusable_only:
+        rows = [
+            r
+            for r in rows
+            if bool((r.content_tags_json or {}).get("reusable"))
+            or r.kind in {AssetKind.BGM.value, AssetKind.SFX.value, AssetKind.ROOM_TONE.value, AssetKind.VOICE_MASTER.value}
+        ]
+    if tag:
+        rows = [r for r in rows if _matches_tag(r, tag)]
     if q:
         rows = [r for r in rows if _matches_query(r, q)]
+    sliced = rows[offset : offset + limit]
     return [
         {
             **media_row_to_dto(r).model_dump(mode="json"),
@@ -172,8 +210,85 @@ async def list_media_assets(
             "owner_id": r.owner_id,
             "group_id": r.group_id,
         }
-        for r in rows[:limit]
+        for r in sliced
     ]
+
+
+@router.get("/tags/summary")
+async def list_media_tags_summary(
+    kind: AssetKind | None = Query(default=None),
+    project_id: str | None = Query(default=None),
+    reusable_only: bool = Query(default=False),
+    limit: int = Query(default=40, ge=1, le=200),
+    session: AsyncSession = Depends(get_db_session),
+    _user: AuthenticatedUser | None = Depends(get_optional_user),
+) -> dict[str, Any]:
+    """Return top content tags across all assets for cross-project discovery & filtering."""
+    stmt = select(MediaAssetRow)
+    if kind is not None:
+        stmt = stmt.where(MediaAssetRow.kind == kind.value)
+    if project_id is not None:
+        stmt = stmt.where(MediaAssetRow.project_id == project_id)
+    rows = (await session.execute(stmt)).scalars().all()
+    if reusable_only:
+        rows = [
+            r
+            for r in rows
+            if bool((r.content_tags_json or {}).get("reusable"))
+            or r.kind in {AssetKind.BGM.value, AssetKind.SFX.value, AssetKind.ROOM_TONE.value, AssetKind.VOICE_MASTER.value}
+        ]
+    counts: dict[str, int] = {}
+    mood_counts: dict[str, int] = {}
+    scene_counts: dict[str, int] = {}
+    usage_counts: dict[str, int] = {}
+    reusable_cnt = 0
+    for r in rows:
+        ct = r.content_tags_json or {}
+        if not isinstance(ct, dict):
+            continue
+        if bool(ct.get("reusable")) or r.kind in {
+            AssetKind.BGM.value,
+            AssetKind.SFX.value,
+            AssetKind.ROOM_TONE.value,
+            AssetKind.VOICE_MASTER.value,
+        }:
+            reusable_cnt += 1
+        seen_row: set[str] = set()
+        for bucket in ("moods", "scenes", "instruments_or_elements", "usage_hints", "characters", "keywords"):
+            arr = ct.get(bucket)
+            if not isinstance(arr, list):
+                continue
+            target_map = (
+                mood_counts
+                if bucket == "moods"
+                else scene_counts
+                if bucket == "scenes"
+                else usage_counts
+                if bucket == "usage_hints"
+                else None
+            )
+            for val in arr:
+                s = str(val or "").strip()
+                if not s or len(s) > 20:
+                    continue
+                if target_map is not None:
+                    target_map[s] = target_map.get(s, 0) + 1
+                if s in seen_row:
+                    continue
+                seen_row.add(s)
+                counts[s] = counts.get(s, 0) + 1
+
+    def _top(m: dict[str, int]) -> list[dict[str, Any]]:
+        return [{"tag": k, "count": v} for k, v in sorted(m.items(), key=lambda kv: (-kv[1], kv[0]))[:limit]]
+
+    return {
+        "total_assets": len(rows),
+        "reusable_assets": reusable_cnt,
+        "tags": _top(counts),
+        "moods": _top(mood_counts),
+        "scenes": _top(scene_counts),
+        "usage_hints": _top(usage_counts),
+    }
 
 
 class MediaVisibilityRequest(BaseModel):
@@ -300,6 +415,31 @@ async def ingest_media(
             voice_rights=payload.voice_rights,
             copyright=payload.copyright,
         )
+        base_tags = build_asset_content_tags(
+            name=payload.name,
+            kind=payload.kind,
+            text=payload.summary or "",
+            duration_ms=asset.duration_ms,
+            source_engine=(payload.copyright.source if payload.copyright else "api-ingest"),
+            extra_tags=payload.tags,
+            reusable=payload.reusable,
+        )
+        if payload.content_tags is not None:
+            asset.content_tags = merge_asset_content_tags(
+                base_tags,
+                summary=payload.content_tags.summary or None,
+                category=payload.content_tags.category or None,
+                moods=payload.content_tags.moods,
+                scenes=payload.content_tags.scenes,
+                characters=payload.content_tags.characters,
+                instruments_or_elements=payload.content_tags.instruments_or_elements,
+                usage_hints=payload.content_tags.usage_hints,
+                source_engine=payload.content_tags.source_engine or None,
+                keywords=payload.content_tags.keywords,
+                reusable=payload.content_tags.reusable,
+            )
+        else:
+            asset.content_tags = base_tags
         await persist_media_asset_row(session, asset)
         row = await session.get(MediaAssetRow, asset_id)
         if row is not None and current_user is not None:
@@ -321,6 +461,13 @@ async def ingest_media_upload(
     name: str | None = Form(default=None),
     kind: AssetKind = Form(default=AssetKind.DIALOGUE_TAKE),
     project_id: str | None = Form(default=None),
+    summary: str | None = Form(default=None),
+    tags: str | None = Form(default=None),
+    moods: str | None = Form(default=None),
+    scenes: str | None = Form(default=None),
+    usage_hints: str | None = Form(default=None),
+    reusable: bool | None = Form(default=None),
+    source_engine: str | None = Form(default=None),
     session: AsyncSession = Depends(get_db_session),
     storage: StorageBackend = Depends(get_storage),
     current_user: AuthenticatedUser | None = Depends(require_creator_role()),
@@ -341,6 +488,30 @@ async def ingest_media_upload(
         kind=kind,
         project_id=project_id,
         input_ext=ext,
+    )
+
+    def _split_csv(val: str | None) -> list[str]:
+        if not val:
+            return []
+        return [s.strip() for s in re.split(r"[,，、;；\s]+", val) if s.strip()]
+
+    base_tags = build_asset_content_tags(
+        name=asset_name,
+        kind=kind,
+        text=(summary or "").strip(),
+        duration_ms=asset.duration_ms,
+        source_engine=(source_engine or "user-upload").strip(),
+        extra_tags=_split_csv(tags),
+        reusable=reusable,
+    )
+    asset.content_tags = merge_asset_content_tags(
+        base_tags,
+        summary=(summary or "").strip() or None,
+        moods=_split_csv(moods),
+        scenes=_split_csv(scenes),
+        usage_hints=_split_csv(usage_hints),
+        keywords=_split_csv(tags),
+        reusable=reusable,
     )
     await persist_media_asset_row(session, asset)
     return asset
@@ -486,6 +657,15 @@ async def generate_music_media(
             tags=["seed_music_1.0", "bgm"],
         ),
     )
+    asset.content_tags = build_asset_content_tags(
+        name=asset.name,
+        kind=AssetKind.BGM,
+        prompt=payload.prompt,
+        duration_ms=asset.duration_ms,
+        source_engine=payload.plugin_id,
+        extra_tags=["seed_music_1.0", "ai_generated"],
+        reusable=True,
+    )
     await persist_media_asset_row(session, asset)
 
     session.add(
@@ -590,6 +770,10 @@ async def update_media_asset(
     if "copyright" in updates:
         row.copyright_json = (
             payload.copyright.model_dump(mode="json") if payload.copyright is not None else None
+        )
+    if "content_tags" in updates:
+        row.content_tags_json = (
+            payload.content_tags.model_dump(mode="json") if payload.content_tags is not None else None
         )
     session.add(row)
     await session.flush()

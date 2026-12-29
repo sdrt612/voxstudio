@@ -85,7 +85,7 @@ export function EpisodeWorkflowBar({
   };
 
   return (
-    <header className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-[#1e293b] bg-[#0c121d] px-3">
+    <header className="flex h-11 shrink-0 items-center justify-between gap-2 overflow-x-auto border-b border-[#1e293b] bg-[#0c121d] px-3 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
       {/* Left: Back to Portfolio + Compact Project / Episode Pill */}
       <div className="flex min-w-0 shrink-0 items-center gap-2">
         <button

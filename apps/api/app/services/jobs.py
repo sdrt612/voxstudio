@@ -23,15 +23,15 @@ from vox_contracts import (
     TTSRequest,
 )
 from vox_media_worker import celery_app, ingest_audio_asset, render_timeline
-from vox_plugin_sdk.mocks.audio_gen import generate_pcm24_wav_bytes
 
 from ..agents.qa_agent import run_broadcast_qa_agent
 from ..models.tables import AsyncJobRow, EpisodeRow, MediaAssetRow, PluginConfigRow, RenderJobRow
 from ..plugins.pipeline import PluginPipelineService, persist_media_asset_row, pull_audio_bytes
 from ..plugins.registry import PluginRegistryService
-from .canvas_compiler import ensure_script_line
+from .canvas_compiler import ensure_script_line, strip_prompt_directive
 from .daw_export import export_daw_bundle_zip
 from .embeddings import search_media_semantic
+from .media_tagging import build_asset_content_tags, build_human_asset_name
 from .storage import StorageBackend
 
 
@@ -738,21 +738,54 @@ class AsyncJobService:
                                         if ref_audios:
                                             req_params["reference_audios"] = ref_audios
 
+                                    clean_text = strip_prompt_directive(str(tn.data.get("text") or "").strip()) or str(tn.data.get("text") or "").strip()
+                                    char_name = str(tn.data.get("character_name") or "旁白")
+                                    emo_tag = str(tn.data.get("emotion_tag") or "neutral")
+                                    human_name = build_human_asset_name(
+                                        AssetKind.DIALOGUE_TAKE,
+                                        character_name=char_name,
+                                        text=clean_text,
+                                        fallback=f"{episode_id}_{tn.data.get('line_id') or tn.id}",
+                                    )
                                     req = TTSRequest(
                                         text=str(tn.data.get("text") or "").strip(),
                                         voice_id=str(voice_id) if voice_id else None,
-                                        emotion_tag=str(tn.data.get("emotion_tag") or "neutral"),
+                                        emotion_tag=emo_tag,
                                         sample_rate=48000,
                                         params=req_params,
                                     )
-                                    res = await pipeline.synthesize_with_pipeline(
-                                        session=ws,
-                                        tts_request=req,
-                                        plugin_id=str(tts_plugin) if tts_plugin else None,
-                                        project_id=project_id,
-                                        asset_name=f"{episode_id}_{tn.data.get('line_id') or tn.id}",
-                                        run_asr_qa=False if is_omni else run_asr_qa,
+                                    tags_obj = build_asset_content_tags(
+                                        name=human_name,
+                                        kind=AssetKind.DIALOGUE_TAKE,
+                                        text=clean_text,
+                                        character_name=char_name,
+                                        emotion_tag=emo_tag,
+                                        source_engine=str(tts_plugin or "auto"),
+                                        reusable=False,
                                     )
+                                    try:
+                                        res = await pipeline.synthesize_with_pipeline(
+                                            session=ws,
+                                            tts_request=req,
+                                            plugin_id=str(tts_plugin) if tts_plugin else None,
+                                            project_id=project_id,
+                                            asset_name=human_name,
+                                            run_asr_qa=False if is_omni else run_asr_qa,
+                                            content_tags=tags_obj,
+                                        )
+                                    except Exception:
+                                        if not is_omni and str(tts_plugin or "") != "minimax-tts":
+                                            res = await pipeline.synthesize_with_pipeline(
+                                                session=ws,
+                                                tts_request=req,
+                                                plugin_id="minimax-tts",
+                                                project_id=project_id,
+                                                asset_name=human_name,
+                                                run_asr_qa=run_asr_qa,
+                                                content_tags=tags_obj,
+                                            )
+                                        else:
+                                            raise
                                 asset = res["media_asset"]
                                 line = ensure_script_line(
                                     ir,
@@ -812,34 +845,11 @@ class AsyncJobService:
                                 mn.data["status"] = "ready"
                                 node_statuses[mn.id] = "ready"
                                 ready_count += 1
-                            elif auto_generate_music_fallback:
-                                dur_ms = 4000 if kind == AssetKind.BGM else 3000 if kind == AssetKind.ROOM_TONE else 900
-                                freq = 110.0 if kind == AssetKind.BGM else 80.0 if kind == AssetKind.ROOM_TONE else 523.25
-                                amp = 0.04 if kind == AssetKind.ROOM_TONE else 0.14
-                                wav = generate_pcm24_wav_bytes(duration_ms=dur_ms, freq_hz=freq, amplitude=amp)
-                                asset_id = f"asset-{uuid.uuid4().hex[:12]}"
-                                label_name = str(mn.data.get("label") or f"{kind.value}_{asset_id[-4:]}")
-                                asset = await ingest_audio_asset(
-                                    wav,
-                                    storage,
-                                    asset_id=asset_id,
-                                    name=label_name,
-                                    kind=kind,
-                                    project_id=project_id,
-                                    input_ext=".wav",
-                                )
-                                await persist_media_asset_row(s, asset)
-                                mn.data["media_asset_id"] = asset.media_asset_id
-                                mn.data["media_name"] = asset.name
-                                mn.data["duration_ms"] = asset.duration_ms or dur_ms
-                                mn.data["status"] = "ready"
-                                node_statuses[mn.id] = "ready"
-                                ready_count += 1
                             else:
                                 mn.data["status"] = "error"
-                                mn.data["error_message"] = "未找到匹配的本地媒资"
+                                mn.data["error_message"] = "曲库中未找到匹配的真实素材，请先在素材库上传或生成"
                                 node_statuses[mn.id] = "error"
-                                node_errors[mn.id] = "未找到匹配的本地媒资"
+                                node_errors[mn.id] = "曲库中未找到匹配的真实素材，请先在素材库上传或生成"
                                 failed_count += 1
                         except Exception as exc:
                             mn.data["status"] = "error"
@@ -1020,9 +1030,12 @@ class AsyncJobService:
                         generation_mode=effective_mode,  # type: ignore[arg-type]
                     )
 
-                # Stage 4: Synthesize pending dialogue & bind/generate music/SFX
-                ready_audio_count = 0
-                failed_audio_count = 0
+                # Stage 4: Synthesize pending dialogue & bind real music/SFX
+                dialogue_succeeded = 0
+                dialogue_failed = 0
+                music_succeeded = 0
+                music_failed = 0
+                first_dialogue_error = ""
                 async with self.app_state.session_factory() as s:
                     ep = await s.get(EpisodeRow, episode_id)
                     if ep is None:
@@ -1072,7 +1085,7 @@ class AsyncJobService:
                     )
 
                     async def _synth_one(tn) -> None:
-                        nonlocal done_takes, ready_audio_count, failed_audio_count
+                        nonlocal done_takes, dialogue_succeeded, dialogue_failed, first_dialogue_error
                         async with sem:
                             try:
                                 async with self.app_state.session_factory() as ws:
@@ -1083,35 +1096,68 @@ class AsyncJobService:
                                         tts_plugin_id
                                         or tn.data.get("preferred_tts_plugin_id")
                                         or vbind.get("preferred_tts_plugin_id")
-                                        or None
+                                        or ("jimeng-seed-audio" if is_omni else "minimax-tts")
                                     )
                                     voice_id = vbind.get("voice_id") or vbind.get("voice_asset_id") or None
                                     req_params: dict[str, Any] = {}
                                     if is_omni:
                                         req_params["mode"] = "omni_scene"
                                         req_params["scenario"] = str(tn.data.get("scenario") or "omni-dubbing")
+                                    clean_text = strip_prompt_directive(str(tn.data.get("text") or "").strip()) or str(tn.data.get("text") or "").strip()
+                                    char_name = str(tn.data.get("character_name") or "旁白")
+                                    emo_tag = str(tn.data.get("emotion_tag") or "neutral")
+                                    human_name = build_human_asset_name(
+                                        AssetKind.DIALOGUE_TAKE,
+                                        character_name=char_name,
+                                        text=clean_text,
+                                        fallback=f"{episode_id}_{tn.data.get('line_id') or tn.id}",
+                                    )
+                                    tags_obj = build_asset_content_tags(
+                                        name=human_name,
+                                        kind=AssetKind.DIALOGUE_TAKE,
+                                        text=clean_text,
+                                        character_name=char_name,
+                                        emotion_tag=emo_tag,
+                                        source_engine=str(chosen_plugin),
+                                        reusable=False,
+                                    )
                                     req = TTSRequest(
                                         text=str(tn.data.get("text") or "").strip(),
                                         voice_id=str(voice_id) if voice_id else None,
-                                        emotion_tag=str(tn.data.get("emotion_tag") or "neutral"),
+                                        emotion_tag=emo_tag,
                                         sample_rate=48000,
                                         params=req_params,
                                     )
-                                    res = await pipeline.synthesize_with_pipeline(
-                                        session=ws,
-                                        tts_request=req,
-                                        plugin_id=str(chosen_plugin) if chosen_plugin else None,
-                                        project_id=project_id,
-                                        asset_name=f"{episode_id}_{tn.data.get('line_id') or tn.id}",
-                                        run_asr_qa=False,
-                                    )
+                                    try:
+                                        res = await pipeline.synthesize_with_pipeline(
+                                            session=ws,
+                                            tts_request=req,
+                                            plugin_id=str(chosen_plugin) if chosen_plugin else None,
+                                            project_id=project_id,
+                                            asset_name=human_name,
+                                            run_asr_qa=False,
+                                            content_tags=tags_obj,
+                                        )
+                                    except Exception:
+                                        if not is_omni and str(chosen_plugin or "") != "minimax-tts":
+                                            res = await pipeline.synthesize_with_pipeline(
+                                                session=ws,
+                                                tts_request=req,
+                                                plugin_id="minimax-tts",
+                                                project_id=project_id,
+                                                asset_name=human_name,
+                                                run_asr_qa=False,
+                                                content_tags=tags_obj,
+                                            )
+                                        else:
+                                            raise
                                     asset = res["media_asset"]
                                     line = ensure_script_line(
                                         ir,
                                         line_id=str(tn.data.get("line_id") or "") or None,
-                                        character_name=str(tn.data.get("character_name") or "旁白"),
+                                        character_name=char_name,
                                         text=str(tn.data.get("text") or "").strip(),
-                                        emotion_tag=str(tn.data.get("emotion_tag") or "neutral"),
+                                        emotion_tag=emo_tag,
                                     )
                                     take = LineTake(
                                         take_id=f"take-{uuid.uuid4().hex[:8]}",
@@ -1128,11 +1174,13 @@ class AsyncJobService:
                                     tn.data["takes"] = [t.model_dump(mode="json") for t in line.takes]
                                     tn.data["active_take_id"] = take.take_id
                                     tn.data["status"] = "ready"
-                                    ready_audio_count += 1
+                                    dialogue_succeeded += 1
                             except Exception as exc:
                                 tn.data["status"] = "error"
                                 tn.data["error_message"] = str(exc)
-                                failed_audio_count += 1
+                                dialogue_failed += 1
+                                if not first_dialogue_error:
+                                    first_dialogue_error = str(exc)
                             finally:
                                 done_takes += 1
                                 pct = 42 + int((done_takes / total_takes) * 34)
@@ -1150,7 +1198,7 @@ class AsyncJobService:
                         job_id,
                         status="running",
                         progress_pct=82,
-                        message="⑤ 正在铺设配乐与环境底噪...",
+                        message="⑤ 正在匹配真实配乐与环境底噪...",
                         result={"stage": "music"},
                     )
                     for mn in pending_music:
@@ -1171,39 +1219,50 @@ class AsyncJobService:
                                 mn.data["media_name"] = row.name
                                 mn.data["duration_ms"] = int(row.duration_ms or 4000)
                                 mn.data["status"] = "ready"
-                                ready_audio_count += 1
+                                music_succeeded += 1
                             else:
-                                dur_ms = 4000 if kind == AssetKind.BGM else 3000 if kind == AssetKind.ROOM_TONE else 900
-                                freq = 110.0 if kind == AssetKind.BGM else 80.0 if kind == AssetKind.ROOM_TONE else 523.25
-                                amp = 0.04 if kind == AssetKind.ROOM_TONE else 0.14
-                                wav = generate_pcm24_wav_bytes(duration_ms=dur_ms, freq_hz=freq, amplitude=amp)
-                                asset_id = f"asset-{uuid.uuid4().hex[:12]}"
-                                label_name = str(mn.data.get("label") or f"{kind.value}_{asset_id[-4:]}")
-                                asset = await ingest_audio_asset(
-                                    wav,
-                                    storage,
-                                    asset_id=asset_id,
-                                    name=label_name,
-                                    kind=kind,
-                                    project_id=project_id,
-                                    input_ext=".wav",
-                                )
-                                await persist_media_asset_row(s, asset)
-                                mn.data["media_asset_id"] = asset.media_asset_id
-                                mn.data["media_name"] = asset.name
-                                mn.data["duration_ms"] = asset.duration_ms or dur_ms
-                                mn.data["status"] = "ready"
-                                ready_audio_count += 1
+                                mn.data["status"] = "error"
+                                mn.data["error_message"] = "曲库中未找到匹配的真实素材"
+                                music_failed += 1
                         except Exception as exc:
                             mn.data["status"] = "error"
                             mn.data["error_message"] = str(exc)
-                            failed_audio_count += 1
+                            music_failed += 1
 
                     ep.canvas_graph_json = dict(graph.model_dump(mode="json"))
                     ep.script_ir_json = dict(ir.model_dump(mode="json"))
                     ep.updated_at = _utc_now()
                     s.add(ep)
                     await s.commit()
+
+                ready_audio_count = dialogue_succeeded + music_succeeded
+                failed_audio_count = dialogue_failed + music_failed
+                scene_count = len(ir.scenes)
+                line_count = sum(len(sc.lines) for sc in ir.scenes)
+
+                if pending_takes and dialogue_succeeded == 0:
+                    await self.update_job(
+                        job_id,
+                        status="failed",
+                        progress_pct=80,
+                        message=f"对白配音全部失败（0/{len(pending_takes)}），已中止入轨，请检查 TTS 插件配置或额度",
+                        error_message=first_dialogue_error or "All dialogue TTS synthesis attempts failed",
+                        result={
+                            "stage": "error",
+                            "project_id": project_id,
+                            "episode_id": episode_id,
+                            "scene_count": scene_count,
+                            "line_count": line_count,
+                            "dialogue_succeeded": dialogue_succeeded,
+                            "dialogue_failed": dialogue_failed,
+                            "music_succeeded": music_succeeded,
+                            "music_failed": music_failed,
+                            "ready_audio_count": ready_audio_count,
+                            "failed_audio_count": failed_audio_count,
+                            "clip_count": 0,
+                        },
+                    )
+                    return
 
                 # Stage 5: Compile into multi-track timeline
                 await self.update_job(
@@ -1229,20 +1288,29 @@ class AsyncJobService:
                         ),
                     )
                     clip_count = sum(len(t.clips) for t in tl.tracks)
-                    scene_count = len(ir.scenes)
-                    line_count = sum(len(sc.lines) for sc in ir.scenes)
 
+                partial_failure = failed_audio_count > 0
+                final_msg = (
+                    f"初版部分就绪：对白成功 {dialogue_succeeded}/{len(pending_takes)}，未就绪 {failed_audio_count} 项，请查看失败节点并补充真实素材"
+                    if partial_failure
+                    else "初版节目已就绪，即将进入剪辑台试听"
+                )
                 await self.update_job(
                     job_id,
                     status="succeeded",
                     progress_pct=100,
-                    message="初版节目已就绪，即将进入剪辑台试听",
+                    message=final_msg,
                     result={
                         "stage": "done",
+                        "partial_failure": partial_failure,
                         "project_id": project_id,
                         "episode_id": episode_id,
                         "scene_count": scene_count,
                         "line_count": line_count,
+                        "dialogue_succeeded": dialogue_succeeded,
+                        "dialogue_failed": dialogue_failed,
+                        "music_succeeded": music_succeeded,
+                        "music_failed": music_failed,
                         "ready_audio_count": ready_audio_count,
                         "failed_audio_count": failed_audio_count,
                         "clip_count": clip_count,

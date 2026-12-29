@@ -111,7 +111,7 @@ export function StoryboardTableView({
   const handleDrawRow = async (nodeId: string) => {
     setBusyRowId(nodeId);
     try {
-      await actions.synthesizeNode(nodeId, actions.ttsPlugins[0]?.plugin_id ?? "mock-tts");
+      await actions.synthesizeNode(nodeId, actions.ttsPlugins[0]?.plugin_id ?? "");
     } finally {
       setBusyRowId(null);
     }

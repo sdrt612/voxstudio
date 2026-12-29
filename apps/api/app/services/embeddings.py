@@ -62,6 +62,15 @@ def build_asset_search_text(row: MediaAssetRow) -> str:
             parts.append(str(tag))
     if row.voice_rights_json and row.voice_rights_json.get("licensor"):
         parts.append(str(row.voice_rights_json["licensor"]))
+    if row.content_tags_json and isinstance(row.content_tags_json, dict):
+        ct = row.content_tags_json
+        for k in ("summary", "category", "source_engine"):
+            if ct.get(k):
+                parts.append(str(ct[k]))
+        for k in ("moods", "scenes", "characters", "instruments_or_elements", "usage_hints", "keywords"):
+            arr = ct.get(k)
+            if isinstance(arr, list):
+                parts.extend(str(x) for x in arr if x)
     return " ".join(p for p in parts if p)
 
 

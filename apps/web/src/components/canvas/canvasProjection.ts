@@ -136,7 +136,7 @@ export function buildCharacterRegistry(
       name,
       voiceId: d["voice_id"] ? String(d["voice_id"]) : null,
       voiceAssetId: d["voice_asset_id"] ? String(d["voice_asset_id"]) : null,
-      preferredTtsPluginId: String(d["preferred_tts_plugin_id"] ?? "mock-tts"),
+      preferredTtsPluginId: String(d["preferred_tts_plugin_id"] ?? ""),
     });
   }
 
@@ -167,7 +167,7 @@ export function buildCharacterRegistry(
         name: ch.name,
         voiceId: ch.default_params?.["voice_id"] ? String(ch.default_params["voice_id"]) : null,
         voiceAssetId: ch.voice_asset_id ?? null,
-        preferredTtsPluginId: ch.preferred_tts_plugin_id ?? "mock-tts",
+        preferredTtsPluginId: ch.preferred_tts_plugin_id ?? "",
       });
     }
     for (const sc of scriptIr.scenes) {
@@ -228,7 +228,7 @@ export function buildCharacterRegistry(
         name,
         voiceId: null,
         voiceAssetId: null,
-        preferredTtsPluginId: "mock-tts",
+        preferredTtsPluginId: "",
       });
     }
     if (!scriptIr) {
@@ -273,7 +273,7 @@ export function resolveTakeCharacter(
     color: DEFAULT_CHARACTER_COLOR,
     voiceId: null,
     voiceAssetId: null,
-    preferredTtsPluginId: "mock-tts",
+    preferredTtsPluginId: "",
     lineCount: 0,
     readyLineCount: 0,
   };

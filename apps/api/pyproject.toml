@@ -21,6 +21,8 @@ dependencies = [
     "python-multipart>=0.0.12",
     "cryptography>=44.0,<46.0",
     "pyjwt>=2.10,<3.0",
+    "reportlab>=4.2,<5.0",
+    "Pillow>=10.0,<12.0",
     "vox-contracts",
     "vox-plugin-sdk",
     "vox-media-worker",

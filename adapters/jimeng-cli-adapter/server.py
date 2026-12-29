@@ -152,7 +152,7 @@ async def run_cli(*args: str, timeout_s: float = 120.0) -> tuple[int, dict[str, 
 
     stdout_s = stdout_b.decode("utf-8", errors="replace")
     stderr_s = stderr_b.decode("utf-8", errors="replace")
-    parsed = _parse_cli_json(stdout_s)
+    parsed = _parse_cli_json(stdout_s) or _parse_cli_json(stderr_s)
     return int(proc.returncode or 0), parsed, stdout_s, stderr_s
 
 
@@ -763,7 +763,42 @@ async def synthesize(request: TTSRequest) -> TTSResponse:
             prompt_text = prompt_text[:300]
             prompt_text = _CHAR_PLACEHOLDER_RE.sub(lambda m: m.group(1).strip(), prompt_text)
 
-        voice_id = (request.voice_id or params.get("voice_id") or "").strip() or None
+        raw_voice_id = (request.voice_id or params.get("voice_id") or "").strip()
+        voice_id: str | None = raw_voice_id if (raw_voice_id.isdigit() and int(raw_voice_id) > 0) else None
+        if scenario == "text-reading" and not voice_id:
+            # Resolve non-numeric (e.g. MiniMax) or missing voice_id to a valid official numeric voiceId
+            try:
+                cat = await catalog(refresh=False)
+                cat_voices = list(cat.get("voices") or [])
+                hint_female = any(h in raw_voice_id.lower() for h in ("female", "shaonv", "chengshu", "yujie", "女"))
+                hint_male = any(h in raw_voice_id.lower() for h in ("male", "男"))
+                chosen = None
+                for v in cat_voices:
+                    vid = str(v.get("voiceId") or "").strip()
+                    if not (vid.isdigit() and int(vid) > 0):
+                        continue
+                    tag_blob = " ".join(
+                        [str(v.get("voiceName") or "")]
+                        + [str(tv) for tv in (v.get("tags") or {}).values()]
+                    ).lower()
+                    if hint_female and ("女" in tag_blob or "female" in tag_blob):
+                        chosen = vid
+                        break
+                    if hint_male and ("男" in tag_blob or "male" in tag_blob):
+                        chosen = vid
+                        break
+                if not chosen:
+                    for v in cat_voices:
+                        vid = str(v.get("voiceId") or "").strip()
+                        if vid.isdigit() and int(vid) > 0:
+                            chosen = vid
+                            break
+                voice_id = chosen
+            except Exception as exc:
+                print(f"[jimeng-cli-bridge] WARN voice fallback lookup failed: {exc}", flush=True)
+        elif scenario == "omni-dubbing" and raw_voice_id and not voice_id:
+            print(f"[jimeng-cli-bridge] INFO ignoring non-numeric voice_id={raw_voice_id!r} for omni-dubbing", flush=True)
+
         submit_id = str(uuid.uuid4())
         cap = _max_credits_tts()
         ceiling = min(int(params.get("credit_ceiling") or cap), cap * 4)

@@ -11,6 +11,7 @@ import httpx
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from vox_contracts import (
+    AssetContentTags,
     AssetKind,
     MediaAsset,
     PluginCapability,
@@ -23,6 +24,7 @@ from vox_plugin_sdk import parse_webhook_envelope
 from ..core.security import validate_external_url
 from ..models.tables import MediaAssetRow, PluginConfigRow, PluginJobRow
 from ..services.embeddings import EMBEDDING_MODEL, persist_asset_embedding
+from ..services.media_tagging import build_asset_content_tags
 from ..services.storage import StorageBackend
 from .registry import PluginRegistryService
 
@@ -48,6 +50,7 @@ async def persist_media_asset_row(session: AsyncSession, asset: MediaAsset) -> M
         true_peak_dbtp=asset.true_peak_dbtp,
         voice_rights_json=asset.voice_rights.model_dump(mode="json") if asset.voice_rights else None,
         copyright_json=asset.copyright.model_dump(mode="json") if asset.copyright else None,
+        content_tags_json=asset.content_tags.model_dump(mode="json") if asset.content_tags else None,
         embedding_model=asset.embedding_model or EMBEDDING_MODEL,
         created_at=asset.created_at,
     )
@@ -76,6 +79,7 @@ def media_row_to_dto(row: MediaAssetRow) -> MediaAsset:
         true_peak_dbtp=row.true_peak_dbtp,
         voice_rights=row.voice_rights_json,
         copyright=row.copyright_json,
+        content_tags=row.content_tags_json,
         embedding_model=row.embedding_model,
         created_at=row.created_at,
     )
@@ -155,6 +159,7 @@ class PluginPipelineService:
         plugin_id: str | None = None,
         project_id: str | None = None,
         asset_name: str = "dialogue_take",
+        content_tags: AssetContentTags | None = None,
         run_asr_qa: bool = False,
         asr_plugin_id: str | None = None,
         asr_params: dict[str, Any] | None = None,
@@ -220,6 +225,15 @@ class PluginPipelineService:
             kind=AssetKind.DIALOGUE_TAKE,
             project_id=project_id,
             input_ext=f".{audio_ext}",
+        )
+        media_asset.content_tags = content_tags or build_asset_content_tags(
+            name=asset_name,
+            kind=AssetKind.DIALOGUE_TAKE,
+            text=tts_request.text,
+            emotion_tag=tts_request.emotion_tag,
+            duration_ms=media_asset.duration_ms,
+            source_engine=selected_id,
+            reusable=False,
         )
         await persist_media_asset_row(session, media_asset)
 

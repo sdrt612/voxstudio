@@ -67,13 +67,18 @@ export function ReviewWorkspace() {
 
   const [playheadMs, setPlayheadMs] = useState(0);
   const [playing, setPlaying] = useState(false);
+  const [listenMode, setListenMode] = useState<"master" | "timeline">("timeline");
   const [playbackRate, setPlaybackRate] = useState(1.0);
   const [comment, setComment] = useState("");
   const [reviewerName, setReviewerName] = useState("审片员");
   const [busy, setBusy] = useState(false);
+  const [confirmDraftReset, setConfirmDraftReset] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const masterAudioRef = useRef<HTMLAudioElement | null>(null);
+
+  const stageLabelOf = (stage: string) => STAGES.find((s) => s.key === stage)?.label ?? stage;
 
   const flash = (msg: string) => {
     setNotice(msg);
@@ -156,13 +161,35 @@ export function ReviewWorkspace() {
 
   const currentProject = projects.find((p) => p.project_id === projectId) ?? null;
   const currentEpisode = currentProject?.episodes.find((e) => e.episode_id === episodeId) ?? null;
+  const latestMasterAssetId = currentEpisode?.latest_master_asset_id ?? null;
+
+  useEffect(() => {
+    setListenMode(latestMasterAssetId ? "master" : "timeline");
+  }, [latestMasterAssetId]);
 
   const totalDurationMs = Math.max(
     10000,
+    currentEpisode?.duration_ms ?? 0,
     ...(timeline?.tracks.flatMap((t) => t.clips.map((c) => c.start_ms + c.duration_ms)) ?? [10000]),
   );
 
   const togglePlay = async () => {
+    if (listenMode === "master" && latestMasterAssetId && masterAudioRef.current) {
+      if (playing) {
+        masterAudioRef.current.pause();
+        setPlaying(false);
+      } else {
+        webAudioEngine.stop();
+        masterAudioRef.current.playbackRate = playbackRate;
+        masterAudioRef.current.currentTime = playheadMs / 1000;
+        await masterAudioRef.current.play().catch((err) => {
+          setError(err instanceof Error ? err.message : "成片母带播放失败");
+          setPlaying(false);
+        });
+        setPlaying(true);
+      }
+      return;
+    }
     if (!timeline) return;
     if (playing) {
       webAudioEngine.stop();
@@ -259,7 +286,8 @@ export function ReviewWorkspace() {
         target_stage: target,
         require_all_resolved: target !== "draft",
       });
-      flash(`审核状态已流转至：${res.review_stage}`);
+      flash(`审核状态已流转至：「${stageLabelOf(res.review_stage)}」`);
+      setConfirmDraftReset(false);
       await loadProjects(projectId, episodeId);
     } catch (err) {
       setError(err instanceof Error ? err.message : "阶段流转受阻");
@@ -368,8 +396,9 @@ export function ReviewWorkspace() {
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={() => void handleAdvanceStage("draft")}
-              className="studio-btn-secondary py-1 text-xs"
+              disabled={currentEpisode.review_stage === "draft"}
+              onClick={() => setConfirmDraftReset(true)}
+              className="studio-btn-secondary py-1 text-xs disabled:opacity-40"
             >
               <RotateCcw className="h-3.5 w-3.5" /> 退回草稿
             </button>
@@ -432,9 +461,53 @@ export function ReviewWorkspace() {
         <div className="space-y-4">
           <div className="studio-card space-y-3 p-4">
             <div className="flex flex-wrap items-center gap-3">
+              <div className="inline-flex rounded-lg border border-studio-border bg-studio-bg p-0.5 text-[11px]">
+                <button
+                  type="button"
+                  disabled={!latestMasterAssetId}
+                  onClick={() => {
+                    webAudioEngine.stop();
+                    masterAudioRef.current?.pause();
+                    setPlaying(false);
+                    setListenMode("master");
+                  }}
+                  className={`rounded-md px-2.5 py-1 transition disabled:opacity-35 ${
+                    listenMode === "master"
+                      ? "bg-emerald-500/20 font-medium text-emerald-200"
+                      : "text-slate-400 hover:text-white"
+                  }`}
+                >
+                  成片母带审听
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    webAudioEngine.stop();
+                    masterAudioRef.current?.pause();
+                    setPlaying(false);
+                    setListenMode("timeline");
+                  }}
+                  className={`rounded-md px-2.5 py-1 transition ${
+                    listenMode === "timeline"
+                      ? "bg-sky-500/20 font-medium text-sky-200"
+                      : "text-slate-400 hover:text-white"
+                  }`}
+                >
+                  时间轴实时预听
+                </button>
+              </div>
+              {latestMasterAssetId && (
+                <audio
+                  ref={masterAudioRef}
+                  src={`/api/v1/media/${encodeURIComponent(latestMasterAssetId)}/stream/preview`}
+                  className="hidden"
+                  onTimeUpdate={(e) => setPlayheadMs(Math.round(e.currentTarget.currentTime * 1000))}
+                  onEnded={() => setPlaying(false)}
+                />
+              )}
               <button type="button" onClick={() => void togglePlay()} className="studio-btn-primary py-1.5 text-xs">
                 {playing ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
-                {playing ? "暂停" : "播放预览"}
+                {playing ? "暂停" : listenMode === "master" ? "播放成片母带" : "播放时间轴预听"}
               </button>
               <span className="font-mono text-xs text-studio-accent">
                 {(playheadMs / 1000).toFixed(2)}s / {(totalDurationMs / 1000).toFixed(2)}s
@@ -527,7 +600,7 @@ export function ReviewWorkspace() {
                       {(ann.timestamp_ms / 1000).toFixed(2)}s
                     </button>
                     <span className="rounded bg-studio-surface px-1.5 py-0.5 text-slate-300">
-                      {ann.stage}
+                      {stageLabelOf(ann.stage)}
                     </span>
                     <span className="text-slate-400">{ann.reviewer_name ?? ann.reviewer_id}</span>
                     {ann.linked_line_id && (
@@ -618,17 +691,36 @@ export function ReviewWorkspace() {
               <div className="space-y-2 text-xs">
                 <div className="flex items-center justify-between rounded bg-studio-bg p-3">
                   <span>就绪评分：<strong className="text-lg text-white">{qaReport.score}</strong> / 100</span>
-                  <span className={`rounded-full px-2.5 py-0.5 font-medium ${qaReport.overall_status === "pass" ? "bg-emerald-500/20 text-emerald-300" : "bg-amber-500/20 text-amber-200"}`}>
-                    {qaReport.overall_status.toUpperCase()}
+                  <span className={`rounded-full px-2.5 py-0.5 font-medium ${qaReport.overall_status === "pass" ? "bg-emerald-500/20 text-emerald-300" : qaReport.overall_status === "fail" ? "bg-rose-500/25 text-rose-200" : "bg-amber-500/20 text-amber-200"}`}>
+                    {qaReport.overall_status === "pass" ? "通过" : qaReport.overall_status === "fail" ? "未通过（阻断）" : "存在警告"}
                   </span>
                 </div>
+                {((qaReport as unknown as { structural_issues?: Array<{ severity: string; message: string }> }).structural_issues ?? []).map((si, idx) => (
+                  <div
+                    key={idx}
+                    className={`flex items-start gap-1.5 rounded px-2.5 py-1.5 ${
+                      si.severity === "fail"
+                        ? "border border-rose-500/40 bg-rose-500/15 text-rose-200"
+                        : "border border-amber-500/35 bg-amber-500/10 text-amber-200"
+                    }`}
+                  >
+                    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                    <span>{si.message}</span>
+                  </div>
+                ))}
                 {qaReport.loudness && (
                   <div className="rounded bg-studio-bg p-2.5 text-slate-300">
                     <div>
                       响度实测：<code>{qaReport.loudness.measured_lufs} LUFS</code>（目标 {qaReport.loudness.target_lufs}）/ 真峰值：<code>{qaReport.loudness.measured_true_peak_dbtp} dBTP</code>
                       {qaReport.loudness.source && (
-                        <span className="ml-2 rounded bg-studio-surface px-1.5 py-0.5 font-mono text-[10px] text-sky-300">
-                          {qaReport.loudness.source}
+                        <span className="ml-2 inline-block rounded bg-studio-surface px-1.5 py-0.5 text-[10px] text-sky-300">
+                          {qaReport.loudness.source === "latest_master"
+                            ? "最新母带"
+                            : qaReport.loudness.source === "simulated_master"
+                              ? "模拟母带"
+                              : qaReport.loudness.source === "raw_mix"
+                                ? "原始混音"
+                                : qaReport.loudness.source}
                         </span>
                       )}
                     </div>
@@ -795,6 +887,34 @@ export function ReviewWorkspace() {
         </div>
       )}
       </div>
+      {confirmDraftReset && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+          onClick={() => setConfirmDraftReset(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-sm space-y-4 rounded-2xl border border-amber-500/40 bg-[#14171e] p-5 shadow-2xl"
+          >
+            <h3 className="text-sm font-semibold text-white">确认退回草稿</h3>
+            <p className="text-xs leading-relaxed text-zinc-300">
+              确定将当前剧集审核状态退回至「草稿」吗？退回后需要重新走三审三校流程。
+            </p>
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setConfirmDraftReset(false)} className="studio-btn-secondary">
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleAdvanceStage("draft")}
+                className="rounded-lg bg-amber-500 px-3.5 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-amber-400"
+              >
+                确认退回草稿
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

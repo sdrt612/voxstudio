@@ -172,6 +172,10 @@ class MediaAssetRow(SQLModel, table=True):
         default=None,
         sa_column=Column(JSONBType, nullable=True),
     )
+    content_tags_json: dict[str, Any] | None = Field(
+        default=None,
+        sa_column=Column(JSONBType, nullable=True),
+    )
     embedding_model: str | None = Field(default=None, max_length=128)
     embedding_json: list[float] | None = Field(
         default=None,

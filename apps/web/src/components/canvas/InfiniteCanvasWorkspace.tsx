@@ -70,7 +70,6 @@ import { useEpisodeLock } from "@/lib/useEpisodeLock";
 import {
   CANVAS_NODE_TYPES,
   CanvasCtx,
-  generateDemoWav,
   type CanvasActions,
   type NodeMeta,
 } from "./CanvasNodes";
@@ -243,6 +242,7 @@ function InfiniteCanvasInner() {
   const [zoomPct, setZoomPct] = useState(100);
   const pendingFocusNodeRef = useRef<string | null>(null);
   const skipNextAutoViewportRef = useRef(false);
+  const autoSeededEpisodeRef = useRef<Set<string>>(new Set());
 
   // Menus & popovers
   const [addMenuOpen, setAddMenuOpen] = useState(false);
@@ -391,7 +391,21 @@ function InfiniteCanvasInner() {
       api.getScript(episodeId).catch(() => null),
       api.listAnnotations(episodeId).catch(() => [] as ReviewAnnotation[]),
     ])
-      .then(([g, ir, anns]) => {
+      .then(async ([rawGraph, ir, anns]) => {
+        let g = rawGraph;
+        if (
+          g.nodes.length === 0 &&
+          ir &&
+          ir.scenes.length > 0 &&
+          !autoSeededEpisodeRef.current.has(episodeId)
+        ) {
+          autoSeededEpisodeRef.current.add(episodeId);
+          try {
+            g = await api.seedCanvasFromScript(episodeId);
+          } catch {
+            g = rawGraph;
+          }
+        }
         const flow = graphToFlow(g);
         setNodes(flow.nodes);
         setEdges(flow.edges);
@@ -968,32 +982,6 @@ function InfiniteCanvasInner() {
     [episodeId, nodes, edges, nodeMeta, flash],
   );
 
-  const generateAndBindDemoAsset = useCallback(
-    async (nodeId: string, trackType: TrackType) => {
-      try {
-        const demo = generateDemoWav(trackType);
-        const asset = await api.ingestMediaBase64({
-          name: demo.name,
-          kind: demo.kind,
-          project_id: projectId || null,
-          audio_b64: demo.audio_b64,
-        });
-        setMediaLibrary((prev) => [asset, ...prev]);
-        updateNodeData(nodeId, {
-          media_asset_id: asset.media_asset_id,
-          media_name: asset.name,
-          duration_ms: asset.duration_ms || demo.duration_ms,
-          status: "ready",
-        });
-        setNodeStatuses((prev) => ({ ...prev, [nodeId]: "ready" }));
-        flash(`已生成示例音频并入库 RustFS：${asset.name}`);
-      } catch (err) {
-        setError(err instanceof Error ? err.message : "生成示例音频失败");
-      }
-    },
-    [projectId, updateNodeData, flash],
-  );
-
   const auditionAsset = useCallback(async (assetId: string) => {
     try {
       await webAudioEngine.auditionSingleAssetWithPreset(assetId, null);
@@ -1072,7 +1060,6 @@ function InfiniteCanvasInner() {
       syncNodeToTimeline,
       auditionFxNode,
       auditionAsset,
-      generateAndBindDemoAsset,
       generateMusicForNode,
     }),
     [
@@ -1100,7 +1087,6 @@ function InfiniteCanvasInner() {
       syncNodeToTimeline,
       auditionFxNode,
       auditionAsset,
-      generateAndBindDemoAsset,
       generateMusicForNode,
     ],
   );
@@ -1233,7 +1219,7 @@ function InfiniteCanvasInner() {
         height: 520,
         status: "pending",
       },
-      character_voice_node: { name: "新角色", preferred_tts_plugin_id: ttsPlugins[0]?.plugin_id ?? "mock-tts" },
+      character_voice_node: { name: "新角色", preferred_tts_plugin_id: ttsPlugins[0]?.plugin_id ?? "" },
       take_compare_node: {
         character_name: activeCharacterFilter ?? "旁白",
         text: "在此输入台词",

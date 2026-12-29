@@ -54,6 +54,7 @@ async def init_db(engine: AsyncEngine) -> None:
             "ALTER TABLE media_assets ADD COLUMN IF NOT EXISTS owner_id VARCHAR(128)",
             "ALTER TABLE media_assets ADD COLUMN IF NOT EXISTS group_id VARCHAR(128)",
             "ALTER TABLE media_assets ADD COLUMN IF NOT EXISTS visibility VARCHAR(32) NOT NULL DEFAULT 'group'",
+            "ALTER TABLE media_assets ADD COLUMN IF NOT EXISTS content_tags_json JSONB",
             "ALTER TABLE plugin_usage_logs ADD COLUMN IF NOT EXISTS user_id VARCHAR(128)",
             "ALTER TABLE plugin_usage_logs ADD COLUMN IF NOT EXISTS group_id VARCHAR(128)",
             "ALTER TABLE creation_skills ADD COLUMN IF NOT EXISTS scope_type VARCHAR(32) NOT NULL DEFAULT 'system'",
@@ -79,6 +80,7 @@ async def init_db(engine: AsyncEngine) -> None:
                 ("owner_id", "VARCHAR(128)"),
                 ("group_id", "VARCHAR(128)"),
                 ("visibility", "VARCHAR(32) NOT NULL DEFAULT 'group'"),
+                ("content_tags_json", "JSON"),
             ],
             "plugin_usage_logs": [
                 ("user_id", "VARCHAR(128)"),

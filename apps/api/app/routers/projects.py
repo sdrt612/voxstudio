@@ -770,6 +770,8 @@ async def delete_project(
     if row is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Project '{project_id}' not found")
     await require_project_access(session, project_id, user, allowed_roles={"producer"})
+    deleted_title = row.title
+    deleted_mode = row.mode
     await session.delete(row)
     record_audit_log(
         session,
@@ -777,6 +779,7 @@ async def delete_project(
         action="project.delete",
         resource_type="project",
         resource_id=project_id,
+        detail={"title": deleted_title, "mode": deleted_mode},
     )
     await session.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)

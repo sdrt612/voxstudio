@@ -35,13 +35,44 @@ async def run_broadcast_qa_agent(
     force_recheck_asr: bool = False,
     check_raw_mix: bool = False,
 ) -> dict[str, Any]:
-    """Run holistic broadcast QA: ASR reverse-check sweep, splice fades, master/raw loudness & open annotations."""
+    """Run holistic broadcast QA: timeline dialogue gate, ASR reverse-check, overlaps, fades, loudness & annotations."""
     ep = await session.get(EpisodeRow, episode_id)
     if ep is None:
         raise KeyError(f"Episode '{episode_id}' not found")
 
-    asr_summary = {"checked": 0, "passed": 0, "warning": 0, "failed": 0}
+    # Build timeline scope maps FIRST so QA only credits lines actually present on the timeline
+    tl: TimelineJSON | None = TimelineJSON.model_validate(ep.timeline_json) if ep.timeline_json else None
+    timeline_dialogue_clips = 0
+    timeline_line_ids: set[str] = set()
+    timeline_asset_ids: set[str] = set()
+    overlapping_bed_clips: list[dict[str, Any]] = []
+    if tl is not None:
+        for tr in tl.tracks:
+            if tr.track_type in {TrackType.DIALOGUE_MAIN, TrackType.DIALOGUE_OVERLAP}:
+                timeline_dialogue_clips += len(tr.clips)
+                for cl in tr.clips:
+                    if cl.linked_line_id:
+                        timeline_line_ids.add(cl.linked_line_id)
+                    if cl.media_asset_id:
+                        timeline_asset_ids.add(cl.media_asset_id)
+            elif tr.track_type in {TrackType.BGM, TrackType.ROOM_TONE} and len(tr.clips) > 1:
+                ordered = sorted(tr.clips, key=lambda c: (c.start_ms, c.clip_id))
+                for idx in range(len(ordered) - 1):
+                    cur_end = int(ordered[idx].start_ms) + int(ordered[idx].duration_ms)
+                    nxt_start = int(ordered[idx + 1].start_ms)
+                    if nxt_start < cur_end - 500:
+                        overlapping_bed_clips.append(
+                            {
+                                "track_type": tr.track_type.value,
+                                "clip_a": ordered[idx].clip_id,
+                                "clip_b": ordered[idx + 1].clip_id,
+                                "overlap_ms": cur_end - nxt_start,
+                            }
+                        )
+
+    asr_summary = {"checked": 0, "passed": 0, "warning": 0, "failed": 0, "scoped_to_timeline": tl is not None}
     asr_issues: list[dict[str, Any]] = []
+    missing_ready_lines: list[dict[str, Any]] = []
     ir_changed = False
 
     if ep.script_ir_json:
@@ -55,11 +86,28 @@ async def run_broadcast_qa_agent(
                 )
                 if active_take is None:
                     continue
+                on_timeline = (
+                    tl is None
+                    or line.line_id in timeline_line_ids
+                    or active_take.media_asset_id in timeline_asset_ids
+                )
                 expected_clean = strip_prompt_directive(line.text)
                 if is_omni_scene and active_take.emotion_tag == "omni_scene":
                     expected_clean = "\n".join(
                         strip_prompt_directive(ln.text) for ln in scene.lines if strip_prompt_directive(ln.text)
                     ) or expected_clean
+
+                if not on_timeline:
+                    if not (is_omni_scene and scene.lines and scene.lines[0].line_id != line.line_id):
+                        missing_ready_lines.append(
+                            {
+                                "line_id": line.line_id,
+                                "text": expected_clean[:40],
+                                "reason": "已在剧本台生成音频，但尚未同步到当前多轨时间轴",
+                            }
+                        )
+                    continue
+
                 if line.qa_report is None or force_recheck_asr:
                     asset_row = await session.get(MediaAssetRow, active_take.media_asset_id)
                     if asset_row is not None:
@@ -111,12 +159,42 @@ async def run_broadcast_qa_agent(
             await session.commit()
 
     splice_warnings: list[dict[str, Any]] = []
+    structural_issues: list[dict[str, Any]] = []
     has_room_tone = False
     loudness_result: dict[str, Any] | None = None
     recommendations: list[str] = []
 
-    if ep.timeline_json:
-        tl = TimelineJSON.model_validate(ep.timeline_json)
+    if tl is not None:
+        if timeline_dialogue_clips == 0:
+            structural_issues.append(
+                {
+                    "code": "empty_dialogue_track",
+                    "severity": "fail",
+                    "message": "多轨时间轴上没有任何对白片段，禁止通过广电成片质检！请先在剧本台或画布同步对白入轨。",
+                }
+            )
+            recommendations.append("当前时间轴没有对白片段（可能仅为配乐空壳），请先同步已配音对白再重新渲染与质检。")
+
+        if missing_ready_lines:
+            structural_issues.append(
+                {
+                    "code": "missing_ready_lines",
+                    "severity": "warning",
+                    "message": f"剧本台有 {len(missing_ready_lines)} 句已就绪音频尚未同步入轨。",
+                }
+            )
+            recommendations.append(f"剧本台有 {len(missing_ready_lines)} 句已生成音频未出现在时间轴上，请执行“一键同步入轨”。")
+
+        if overlapping_bed_clips:
+            structural_issues.append(
+                {
+                    "code": "overlapping_bed_clips",
+                    "severity": "warning",
+                    "message": f"检测到 {len(overlapping_bed_clips)} 处 BGM/环境底噪重叠叠播，可能产生串音或轰鸣。",
+                }
+            )
+            recommendations.append("检测到多条配乐或底噪在同一时间重叠，请在时间轴中去重或错开排布。")
+
         asset_keys: dict[str, str] = {}
         for track in tl.tracks:
             if track.track_type == TrackType.ROOM_TONE and track.clips:
@@ -221,9 +299,13 @@ async def run_broadcast_qa_agent(
     )
 
     score = 100
+    if tl is not None and timeline_dialogue_clips == 0:
+        score = min(score, 30)
     score -= asr_summary["warning"] * 8
     score -= asr_summary["failed"] * 20
     score -= len(splice_warnings) * 5
+    score -= min(15, len(missing_ready_lines) * 5)
+    score -= min(15, len(overlapping_bed_clips) * 5)
     # Cap annotation penalty so director sticky reminders do not tank broadcast loudness/ASR QA to 0
     score -= min(25, reviewer_open_count * 10)
     if not has_room_tone:
@@ -232,9 +314,17 @@ async def run_broadcast_qa_agent(
         score -= 20
     score = max(0, min(100, score))
 
-    if asr_summary["failed"] > 0 or (loudness_result is not None and not loudness_result["passed"]):
+    has_dialogue_fail = tl is not None and timeline_dialogue_clips == 0
+    if has_dialogue_fail or asr_summary["failed"] > 0 or (loudness_result is not None and not loudness_result["passed"]):
         overall_status = "fail"
-    elif asr_summary["warning"] > 0 or splice_warnings or reviewer_open_count > 0 or not has_room_tone:
+    elif (
+        asr_summary["warning"] > 0
+        or splice_warnings
+        or missing_ready_lines
+        or overlapping_bed_clips
+        or reviewer_open_count > 0
+        or not has_room_tone
+    ):
         overall_status = "warning"
     else:
         overall_status = "pass"
@@ -248,6 +338,10 @@ async def run_broadcast_qa_agent(
         "episode_id": episode_id,
         "overall_status": overall_status,
         "score": score,
+        "dialogue_clip_count": timeline_dialogue_clips,
+        "missing_ready_lines": missing_ready_lines,
+        "overlapping_bed_clips": overlapping_bed_clips,
+        "structural_issues": structural_issues,
         "asr_summary": asr_summary,
         "asr_issues": asr_issues,
         "splice_warnings": splice_warnings,
