@@ -287,8 +287,14 @@ async def test_ai_director_locked_preservation_materialize_and_incremental_diff(
                     assert len(n["data"]["takes"]) >= 1
                     assert n["data"]["status"] == "ready"
                 elif n["type"] == "music_sfx_node":
-                    assert n["data"]["media_asset_id"]
-                    assert n["data"]["status"] == "ready"
+                    # No library asset matches in this test env, so nodes stay unbound.
+                    # They must be reported as "pending" (awaiting manual bind/upload),
+                    # never "error" -- a missing library hit is not a failure.
+                    if n["data"].get("media_asset_id"):
+                        assert n["data"]["status"] == "ready"
+                    else:
+                        assert n["data"]["status"] == "pending"
+                        assert n["data"].get("error_message")
 
             # 3) Initial compile stamps source_node_id & anchor_clip_id
             comp1 = await client.post(

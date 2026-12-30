@@ -26,7 +26,13 @@ from vox_contracts import (
     XYPosition,
 )
 
-from ..models.tables import CharacterBibleRow, EpisodeRow, PluginConfigRow, ProjectRow
+from ..models.tables import (
+    CharacterBibleRow,
+    EpisodeRow,
+    MediaAssetRow,
+    PluginConfigRow,
+    ProjectRow,
+)
 from ..plugins.registry import PluginRegistryService
 from ..services.embeddings import search_media_semantic
 from ..services.prompt_registry import get_system_prompt
@@ -153,10 +159,24 @@ async def _find_best_local_asset(
         )
         hits = res.get("hits") or []
         if hits:
-            # Prefer a hit whose asset_id is actually persisted locally (if any), else expose search metadata
-            first = hits[0]
-            if isinstance(first, dict) and first.get("local_media_asset_id"):
-                return str(first["local_media_asset_id"]), str(first.get("title") or query), None
+            # Only accept a hit whose asset is actually persisted locally. A plugin may
+            # return an id that was never ingested (or was deleted since); binding it
+            # would mark the node "ready" while pointing at a non-existent asset.
+            for hit in hits:
+                if not isinstance(hit, dict):
+                    continue
+                aid = hit.get("local_media_asset_id")
+                if not aid:
+                    continue
+                aid_str = str(aid)
+                try:
+                    row = await session.get(MediaAssetRow, aid_str)
+                except Exception:
+                    row = None
+                if row is not None:
+                    return aid_str, str(hit.get("title") or row.name or query), (
+                        int(row.duration_ms or 0) or None
+                    )
     except Exception:
         pass
     return None, None, None

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
@@ -38,6 +39,7 @@ from ..core.security import (
 )
 from ..models.tables import CharacterBibleRow, EpisodeRow, MediaAssetRow, ProjectRow
 from ..agents.canvas_director_agent import generate_ai_director_canvas
+from ..harness.script_validator import parse_script_offline_clean, validate_script_structure
 from ..services.canvas_compiler import CompileCanvasRequest, compile_canvas_graph
 from ..services.jobs import AsyncJobService
 from ..services.media_tagging import build_asset_content_tags, build_human_asset_name
@@ -76,6 +78,59 @@ def get_pipeline(request: Request) -> PluginPipelineService:
     return request.app.state.plugin_pipeline
 
 
+class ScriptSegmentationValidationError(ValueError):
+    """Raised when LLM script segmentation fails structure validation and offline fallback is disabled."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        errors: list[str],
+        warnings: list[str] | None = None,
+        stats: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.errors = errors
+        self.warnings = warnings or []
+        self.stats = stats or {}
+
+
+_THINK_TAG_RE = re.compile(r"<think>[\s\S]*?</think>", re.IGNORECASE)
+_CODE_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)\s*```", re.IGNORECASE)
+
+
+def _extract_json_payload(raw_content: str) -> dict[str, Any] | None:
+    """Robustly extract a JSON object from LLM text containing <think> blocks, code fences, or prose."""
+    txt = _THINK_TAG_RE.sub("", str(raw_content or "")).strip()
+    if not txt:
+        return None
+    fence_match = _CODE_FENCE_RE.search(txt)
+    if fence_match:
+        candidate = fence_match.group(1).strip()
+        try:
+            obj = json.loads(candidate)
+            if isinstance(obj, dict):
+                return obj
+        except Exception:
+            txt = candidate
+    try:
+        obj = json.loads(txt)
+        if isinstance(obj, dict):
+            return obj
+    except Exception:
+        pass
+    first_brace = txt.find("{")
+    last_brace = txt.rfind("}")
+    if first_brace != -1 and last_brace > first_brace:
+        try:
+            obj = json.loads(txt[first_brace : last_brace + 1])
+            if isinstance(obj, dict):
+                return obj
+        except Exception:
+            return None
+    return None
+
+
 class SegmentScriptRequest(BaseModel):
     raw_text: str
     llm_plugin_id: str | None = None
@@ -83,6 +138,7 @@ class SegmentScriptRequest(BaseModel):
     production_mode: Literal["per_line", "seed_audio_omni"] = "per_line"
     skill_ids: list[str] | None = None
     style_preset: Literal["auto", "radio_drama", "radio_program", "audiobook", "video_dubbing"] = "auto"
+    allow_offline_fallback: bool = False
 
 
 class PushToTimelineRequest(BaseModel):
@@ -307,14 +363,38 @@ async def run_script_segmentation(
         if skills:
             system_prompt += "\n\n【已挂载创作规范（Skills）】\n" + format_skills_context(skills)
 
+    messages: list[dict[str, str]] = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": payload.raw_text},
+    ]
+
+    def _parse_and_validate(llm_response: dict[str, Any]) -> tuple[dict[str, Any] | None, list[dict[str, Any]], dict[str, Any], str]:
+        raw_content = str(llm_response.get("content") or "")
+        pj = llm_response.get("parsed_json")
+        parsed_obj = pj if isinstance(pj, dict) else _extract_json_payload(raw_content)
+        if parsed_obj is not None and not isinstance(parsed_obj.get("scenes"), list):
+            # Try re-extracting from content in case upstream parsed_json was partial
+            retry_obj = _extract_json_payload(raw_content)
+            if isinstance(retry_obj, dict) and isinstance(retry_obj.get("scenes"), list):
+                parsed_obj = retry_obj
+        scenes_cand = parsed_obj.get("scenes") if isinstance(parsed_obj, dict) else None
+        chars_cand = parsed_obj.get("characters") if isinstance(parsed_obj, dict) else None
+        valid_scenes = scenes_cand if isinstance(scenes_cand, list) else []
+        valid_chars = [c for c in chars_cand if isinstance(c, dict)] if isinstance(chars_cand, list) else None
+        report = validate_script_structure(payload.raw_text, valid_scenes, valid_chars)
+        if parsed_obj is None:
+            report = {
+                **report,
+                "passed": False,
+                "errors": ["LLM 返回内容无法解析为合法 JSON 对象（须包含 scenes 数组）", *report["errors"]],
+            }
+        return parsed_obj, valid_scenes, report, raw_content
+
     llm_plugin_id, llm_res = await registry.invoke(
         session=session,
         capability=PluginCapability.LLM,
         payload={
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": payload.raw_text},
-            ],
+            "messages": messages,
             "temperature": 0.1,
             "response_schema": {"type": "object"},
             "params": {"max_tokens": 8192},
@@ -322,41 +402,64 @@ async def run_script_segmentation(
         plugin_id=payload.llm_plugin_id,
         project_id=ep.project_id,
     )
+    parsed, raw_scenes, val_report, raw_content = _parse_and_validate(llm_res)
 
-    parsed = llm_res.get("parsed_json")
-    if parsed is None:
-        try:
-            parsed = json.loads(str(llm_res.get("content", "{}")))
-        except Exception:
-            parsed = None
+    # Automatic self-check retry (up to 1 retry) if JSON extraction failed or structure validation failed
+    if parsed is None or not raw_scenes or not val_report["passed"]:
+        err_bullets = "\n".join(f"- {e}" for e in val_report["errors"])
+        retry_messages = [
+            *messages,
+            {"role": "assistant", "content": raw_content[:6000] or "{}"},
+            {
+                "role": "user",
+                "content": (
+                    "你上一轮的拆本结果未通过结构质检，发现以下问题：\n"
+                    f"{err_bullets}\n\n"
+                    "请严格修正全部问题：严禁把剧名/时长/角色表/时间戳/音效标记拆成角色或台词，"
+                    "显式场次必须按场分开。请只输出合法 JSON 对象（含 scenes 数组），不要附带多余说明。"
+                ),
+            },
+        ]
+        llm_plugin_id, llm_res = await registry.invoke(
+            session=session,
+            capability=PluginCapability.LLM,
+            payload={
+                "messages": retry_messages,
+                "temperature": 0.05,
+                "response_schema": {"type": "object"},
+                "params": {"max_tokens": 8192},
+            },
+            plugin_id=payload.llm_plugin_id or llm_plugin_id,
+            project_id=ep.project_id,
+        )
+        parsed, raw_scenes, val_report, raw_content = _parse_and_validate(llm_res)
 
-    raw_scenes = parsed.get("scenes") if isinstance(parsed, dict) else None
     editing_suggestions: list[str] = (
         list(parsed.get("editing_suggestions", [])) if isinstance(parsed, dict) else []
     )
 
-    if not raw_scenes:
-        fallback_lines = []
-        for idx, raw_line in enumerate(payload.raw_text.splitlines(), start=1):
-            stripped = raw_line.strip()
-            if not stripped:
-                continue
-            if "：" in stripped:
-                speaker, text = stripped.split("：", 1)
-            elif ":" in stripped:
-                speaker, text = stripped.split(":", 1)
-            else:
-                speaker, text = "旁白", stripped
-            fallback_lines.append(
-                {
-                    "line_id": f"line-{idx}",
-                    "speaker": speaker.strip() or "旁白",
-                    "text": text.strip() or stripped,
-                    "emotion_tag": "neutral",
-                    "sfx_hints": [],
-                }
+    if parsed is None or not raw_scenes or not val_report["passed"]:
+        if payload.allow_offline_fallback:
+            clean_scenes = parse_script_offline_clean(payload.raw_text)
+            if not clean_scenes:
+                raise ScriptSegmentationValidationError(
+                    "离线规则解析未识别出任何有效台词",
+                    errors=val_report["errors"] or ["未识别出有效台词"],
+                    warnings=val_report["warnings"],
+                    stats=val_report["stats"],
+                )
+            raw_scenes = clean_scenes
+            editing_suggestions = [
+                *editing_suggestions,
+                "已使用确定性离线规则解析器完成干净分场（未写入头部元信息/音效垃圾角色）。",
+            ]
+        else:
+            raise ScriptSegmentationValidationError(
+                "AI 拆本重试后仍未通过结构质检，已拒绝写入脏数据",
+                errors=val_report["errors"],
+                warnings=val_report["warnings"],
+                stats=val_report["stats"],
             )
-        raw_scenes = [{"scene_id": "scene-1", "title": "场景一", "lines": fallback_lines}]
 
     char_rows = await _load_project_characters(session, ep.project_id)
     char_by_name: dict[str, CharacterBibleRow] = {}
@@ -464,6 +567,16 @@ async def segment_script(
         raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(exc)) from exc
     except PluginNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ScriptSegmentationValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={
+                "message": str(exc),
+                "errors": exc.errors,
+                "warnings": exc.warnings,
+                "stats": exc.stats,
+            },
+        ) from exc
     except (PluginCapabilityMismatchError, ValueError) as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     except (RuntimeError, httpx.HTTPError) as exc:
@@ -666,6 +779,16 @@ async def synthesize_script_line(
         raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(exc)) from exc
     except PluginNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ScriptSegmentationValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={
+                "message": str(exc),
+                "errors": exc.errors,
+                "warnings": exc.warnings,
+                "stats": exc.stats,
+            },
+        ) from exc
     except (PluginCapabilityMismatchError, ValueError) as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     except httpx.HTTPStatusError as exc:
@@ -937,6 +1060,16 @@ async def synthesize_scene_omni(
         raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(exc)) from exc
     except PluginNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ScriptSegmentationValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={
+                "message": str(exc),
+                "errors": exc.errors,
+                "warnings": exc.warnings,
+                "stats": exc.stats,
+            },
+        ) from exc
     except (PluginCapabilityMismatchError, ValueError) as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     except httpx.HTTPStatusError as exc:

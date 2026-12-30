@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import os
+import re
 import uuid
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
@@ -15,7 +17,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from vox_contracts import ProjectMode, ReviewStage
 
-from ..agents.canvas_director_agent import generate_ai_director_canvas
 from ..core.database import yield_session
 from ..core.security import (
     PROJECT_EDIT_ROLES,
@@ -47,7 +48,7 @@ from ..models.tables import (
     ProjectRow,
     UserRow,
 )
-from ..routers.script import SegmentScriptRequest, assign_default_sensory_voices, run_script_segmentation
+from ..routers.script import assign_default_sensory_voices
 from ..services.jobs import job_row_to_dto
 from ..services.prompt_registry import FORMAT_DEFAULT_SKILLS
 
@@ -435,6 +436,15 @@ async def decide_agent_approval(
     )
 
 
+_QUICK_START_TITLE_PREFIX_RE = re.compile(r"^(?:剧名|片名|标题)\s*[：:]\s*")
+_AUTO_START_PROMPT = (
+    "请读取 raw_input.txt，按当前节目形态完成分场拆本与角色表提取，"
+    "严禁把剧名/时长/时间戳/音效标记拆成角色。"
+    "拆完后必须调用 validate_script_structure 自检，如有问题自行修正直至通过，"
+    "然后调用 apply_to_studio 落库并完成默认音色绑定与初始画布生成。"
+)
+
+
 @router.post("/quick-start", status_code=status.HTTP_201_CREATED)
 async def quick_start_from_prompt(
     payload: QuickStartFromPromptRequest,
@@ -442,14 +452,17 @@ async def quick_start_from_prompt(
     session: AsyncSession = Depends(get_db_session),
     user: AuthenticatedUser | None = Depends(require_creator_role()),
 ) -> dict[str, Any]:
-    """Studio Home 'one sentence to start': create project + episode + script + canvas + Agent session."""
+    """Studio Home async handoff: create empty project/episode, write raw_input.txt to sandbox, return auto_start_prompt."""
     brief = payload.prompt.strip()
     mode = payload.mode or _infer_project_mode(brief)
     now = _utc_now()
     proj_id = f"proj-{uuid.uuid4().hex[:10]}"
     ep_id = f"ep-{uuid.uuid4().hex[:10]}"
-    clean_title = (payload.title or "").strip() or brief.splitlines()[0][:24].strip("。！？!?：: ") or "AI 新作品"
+    first_line = brief.splitlines()[0].strip() if brief.splitlines() else ""
+    stripped_title = _QUICK_START_TITLE_PREFIX_RE.sub("", first_line).strip("《》\"'“” 。！？!?：:")
+    clean_title = (payload.title or "").strip() or stripped_title[:24].strip() or "AI 新作品"
     owner_id = user.user_id if user else None
+    actor_id = owner_id or "usr-admin-seed"
     gids = await get_user_group_ids(session, user.user_id) if user else []
     group_id = gids[0] if gids else "grp-default"
 
@@ -493,110 +506,61 @@ async def quick_start_from_prompt(
         title="第 1 集",
         episode_number=1,
         review_stage=ReviewStage.DRAFT.value,
+        script_ir_json={
+            "episode_id": ep_id,
+            "raw_input": brief,
+            "characters": [],
+            "scenes": [],
+            "version": 1,
+        },
         created_at=now,
         updated_at=now,
     )
     session.add(ep)
-    await session.commit()
-    await session.refresh(ep)
+    await session.flush()
 
-    # Run deterministic/LLM segmentation + sensory voice binding + canvas director
-    seg_error: str | None = None
+    # Write original input text directly into sandbox workspace (zero synchronous LLM blocking!)
+    ep_dir = request.app.state.sandbox_manager.episode_workspace_dir(actor_id, ep_id)
+    raw_input_path = ep_dir / "raw_input.txt"
+    raw_input_path.write_text(brief, encoding="utf-8")
     try:
-        await run_script_segmentation(
-            session,
-            request.app.state.plugin_registry,
-            ep,
-            SegmentScriptRequest(
-                raw_text=brief,
-                auto_create_characters=True,
-                production_mode="per_line",
-                style_preset=mode.value,  # type: ignore[arg-type]
-            ),
-        )
-        await assign_default_sensory_voices(session, proj_id)
-        if payload.auto_generate_canvas:
-            await generate_ai_director_canvas(
-                session,
-                request.app.state.plugin_registry,
-                ep_id,
-                preserve_locked=True,
-                auto_bind_assets=True,
-                generation_mode="per_line",
-            )
-    except Exception as exc:
-        seg_error = str(exc)
+        os.chmod(raw_input_path, 0o666)
+    except OSError:
+        pass
 
-    # Create paired Agent session so user lands directly in Canvas with AI co-director ready
+    # Create paired Agent session in execute mode so frontend immediately auto-starts streaming split
     ag_sess = AgentSessionRow(
         session_id=f"asess-{uuid.uuid4().hex[:10]}",
         project_id=proj_id,
         episode_id=ep_id,
-        user_id=user.user_id if user else "usr-admin-seed",
+        user_id=actor_id,
         title=f"创作：{clean_title}",
-        mode="plan",
+        mode="execute",
         status="idle",
         created_at=now,
         updated_at=now,
     )
-    session.add(ag_sess)
-    await session.flush()
-    # Refresh episode to count generated scenes for proactive guidance
-    await session.refresh(ep)
-    scene_count = len(((ep.script_ir_json or {}).get("scenes") or []))
-    if scene_count == 0 and ep.canvas_graph_json:
-        scene_count = sum(
-            1
-            for n in (ep.canvas_graph_json.get("nodes") or [])
-            if n.get("type") == "scene_group_node"
-        )
-    welcome_msg = AgentMessageRow(
-        message_id=f"amsg-{uuid.uuid4().hex[:10]}",
-        session_id=ag_sess.session_id,
-        parent_id=None,
-        role="assistant",
-        content=(
-            f"初版《{clean_title}》已排好"
-            + (f"（共 {scene_count} 个场次）" if scene_count > 0 else "")
-            + "。要现在直接生成全部配音，还是先微调一下角色音色或氛围音效？"
-            + (f"\n（提示：自动拆场降级：{seg_error}）" if seg_error else "")
-        ),
-        tool_calls_json=[],
-        tool_result_json={
-            "suggested_actions": [
-                {
-                    "label": "立即生成全部配音",
-                    "prompt": "生成本集全部缺失音频",
-                    "mode": "execute",
-                },
-                {
-                    "label": "查一首配乐挂到第 1 场",
-                    "prompt": "先帮我查一下曲库里的氛围配乐，挑一首最搭的挂到第 1 场",
-                    "mode": "execute",
-                },
-                {
-                    "label": "先看本集导演方案",
-                    "prompt": "检查本集场次并给出一份声场和节奏优化方案",
-                    "mode": "plan",
-                },
-            ]
-        },
-        changed_node_ids_json=[],
-        created_at=now,
-    )
-    session.add(welcome_msg)
-    ag_sess.active_leaf_message_id = welcome_msg.message_id
     session.add(ag_sess)
     await session.commit()
 
     return {
         "project_id": proj_id,
         "episode_id": ep_id,
+        "session_id": ag_sess.session_id,
         "mode": mode.value,
         "title": clean_title,
-        "session_id": ag_sess.session_id,
-        "canvas_url": f"/canvas?projectId={proj_id}&episodeId={ep_id}&agentSessionId={ag_sess.session_id}",
-        "script_url": f"/script?projectId={proj_id}&episodeId={ep_id}",
+        "auto_start": True,
+        "auto_start_prompt": _AUTO_START_PROMPT,
+        "script_url": (
+            f"/script?projectId={proj_id}&episodeId={ep_id}"
+            f"&episode_id={ep_id}&agent_session={ag_sess.session_id}"
+            f"&agentSessionId={ag_sess.session_id}&autostart=1"
+        ),
+        "canvas_url": (
+            f"/canvas?projectId={proj_id}&episodeId={ep_id}"
+            f"&episode_id={ep_id}&agent_session={ag_sess.session_id}"
+            f"&agentSessionId={ag_sess.session_id}&autostart=1"
+        ),
     }
 
 

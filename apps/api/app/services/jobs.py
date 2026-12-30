@@ -668,6 +668,7 @@ class AsyncJobService:
                     done_count = 0
                     ready_count = 0
                     failed_count = 0
+                    pending_count = 0
 
                     for n in [*pending_takes, *pending_music]:
                         node_statuses[n.id] = "pending"
@@ -846,11 +847,20 @@ class AsyncJobService:
                                 node_statuses[mn.id] = "ready"
                                 ready_count += 1
                             else:
-                                mn.data["status"] = "error"
-                                mn.data["error_message"] = "曲库中未找到匹配的真实素材，请先在素材库上传或生成"
-                                node_statuses[mn.id] = "error"
-                                node_errors[mn.id] = "曲库中未找到匹配的真实素材，请先在素材库上传或生成"
-                                failed_count += 1
+                                # No matching library asset. This is NOT a failure: the node simply
+                                # stays unbound so the user can bind/generate it manually. Marking it
+                                # "error" made the whole batch look broken and reported a failed_count
+                                # that the UI surfaced as a red LED with no actionable reason.
+                                note = (
+                                    "素材库中暂无匹配的%s，可在素材库上传/生成后重新物化，"
+                                    "或在卡片上手动绑定素材"
+                                    % ("配乐" if kind == AssetKind.BGM else "环境底噪" if kind == AssetKind.ROOM_TONE else "音效")
+                                )
+                                mn.data["status"] = "pending"
+                                mn.data["error_message"] = note
+                                node_statuses[mn.id] = "pending"
+                                node_errors[mn.id] = note
+                                pending_count += 1
                         except Exception as exc:
                             mn.data["status"] = "error"
                             mn.data["error_message"] = str(exc)
@@ -882,10 +892,15 @@ class AsyncJobService:
                     job.job_id,
                     status="succeeded",
                     progress_pct=100,
-                    message=f"物化完成：就绪 {ready_count} 项，失败 {failed_count} 项",
+                    message=(
+                        f"物化完成：就绪 {ready_count} 项"
+                        + (f"，待绑定 {pending_count} 项" if pending_count else "")
+                        + (f"，失败 {failed_count} 项" if failed_count else "")
+                    ),
                     result={
                         "canvas": graph.model_dump(mode="json"),
                         "ready_count": ready_count,
+                        "pending_count": pending_count,
                         "failed_count": failed_count,
                         "node_statuses": node_statuses,
                         "node_errors": node_errors,

@@ -510,6 +510,8 @@ export const agentApi = {
       mode: ProjectMode;
       title: string;
       session_id: string;
+      auto_start?: boolean;
+      auto_start_prompt?: string;
       canvas_url: string;
       script_url: string;
     }>("/api/v1/agent/quick-start", {

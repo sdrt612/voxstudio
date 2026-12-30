@@ -345,8 +345,29 @@ export function StudioHomeWorkspace() {
         mode: selectedMode,
         auto_generate_canvas: true,
       });
+      const st = useVoxStore.getState();
       setActiveSelection(res.project_id, res.episode_id);
-      router.push(res.canvas_url);
+      if (res.auto_start && res.auto_start_prompt) {
+        st.setActiveAgentSessionId(res.session_id);
+        st.setPendingAutoStart({
+          sessionId: res.session_id,
+          episodeId: res.episode_id,
+          prompt: res.auto_start_prompt,
+        });
+        st.setAiSplittingEpisodeId(res.episode_id);
+        st.setAiPanelOpen(true);
+        try {
+          window.sessionStorage.setItem(
+            `voxstudio.autostart.${res.session_id}`,
+            JSON.stringify({ episodeId: res.episode_id, prompt: res.auto_start_prompt }),
+          );
+        } catch {
+          // ignore storage errors
+        }
+        router.push(res.script_url);
+      } else {
+        router.push(res.canvas_url);
+      }
     } catch (err) {
       setBriefError(err instanceof Error ? err.message : "启动失败，请稍后重试");
     } finally {

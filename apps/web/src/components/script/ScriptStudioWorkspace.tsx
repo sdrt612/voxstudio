@@ -42,7 +42,7 @@ import {
 } from "lucide-react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { MicRecordButton } from "@/components/audio/MicRecordButton";
 import { MiniWaveformPlayer } from "@/components/audio/MiniWaveformPlayer";
@@ -288,7 +288,10 @@ export function ScriptStudioWorkspace() {
     updateScript,
     undoScript,
     redoScript,
+    workspaceRefreshNonce,
+    aiSplittingEpisodeId,
   } = useVoxStore();
+  const seenRefreshRef = useRef(workspaceRefreshNonce);
   const episodeLock = useEpisodeLock(episodeId);
 
   const flash = (msg: string) => {
@@ -374,6 +377,16 @@ export function ScriptStudioWorkspace() {
   useEffect(() => {
     void loadEpisodeData(projectId, episodeId);
   }, [projectId, episodeId, loadEpisodeData]);
+
+  // Reload script & characters seamlessly when AI Producer commits via workspace_updated SSE
+  useEffect(() => {
+    if (workspaceRefreshNonce !== seenRefreshRef.current) {
+      seenRefreshRef.current = workspaceRefreshNonce;
+      if (projectId && episodeId) {
+        void loadEpisodeData(projectId, episodeId);
+      }
+    }
+  }, [workspaceRefreshNonce, projectId, episodeId, loadEpisodeData]);
 
   const currentProject = projects.find((p) => p.project_id === projectId) ?? null;
 
@@ -795,10 +808,16 @@ export function ScriptStudioWorkspace() {
     );
   }
 
+  const isAutoSplitting =
+    Boolean(episodeId) &&
+    (scriptPresent?.scenes.length ?? 0) === 0 &&
+    (aiSplittingEpisodeId === episodeId || searchParams.get("autostart") === "1");
+
   const showHeroEmpty =
     Boolean(episodeId && scriptPresent) &&
     (scriptPresent?.scenes.length ?? 0) === 0 &&
-    !manualBypassHero;
+    !manualBypassHero &&
+    !isAutoSplitting;
 
   const quickProduceComplete = (res: { project_id?: string; episode_id?: string }) => {
     const pid = res.project_id || projectId;
@@ -904,7 +923,32 @@ export function ScriptStudioWorkspace() {
       )}
 
       <div className="daw-scroll min-h-0 flex-1 overflow-y-auto px-6 py-5">
-      {showHeroEmpty ? (
+      {isAutoSplitting ? (
+        <div className="mx-auto max-w-4xl space-y-5 py-10">
+          <div className="rounded-2xl border border-cyan-500/30 bg-[#111622] p-6 shadow-xl">
+            <div className="flex items-center gap-3">
+              <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-cyan-500/15 text-cyan-300 ring-1 ring-cyan-400/30">
+                <Sparkles className="h-4 w-4 animate-pulse" />
+              </span>
+              <div>
+                <h2 className="text-sm font-semibold text-white">AI 制作人正在拆解剧本与角色…</h2>
+                <p className="mt-0.5 text-xs text-slate-400">
+                  正在阅读原文、按场次分离台词与音效，并通过结构自检后自动绑定默认音色与生成初始画布。
+                </p>
+              </div>
+            </div>
+            <div className="mt-5 space-y-3">
+              <div className="h-3 w-1/3 animate-pulse rounded bg-slate-800" />
+              <div className="grid gap-3 md:grid-cols-3">
+                <div className="h-24 animate-pulse rounded-xl border border-slate-800 bg-slate-900/60" />
+                <div className="h-24 animate-pulse rounded-xl border border-slate-800 bg-slate-900/60" />
+                <div className="h-24 animate-pulse rounded-xl border border-slate-800 bg-slate-900/60" />
+              </div>
+              <div className="h-16 animate-pulse rounded-xl border border-slate-800 bg-slate-900/50" />
+            </div>
+          </div>
+        </div>
+      ) : showHeroEmpty ? (
         <QuickProduceHero
           episodeId={episodeId}
           defaultMode={currentProject?.mode ?? "radio_drama"}

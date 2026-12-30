@@ -39,6 +39,7 @@ from .atomic_tools import (
     execute_atomic_tool,
     to_openai_tool_defs,
 )
+from .script_validator import parse_script_offline_clean
 from .workspace_mirror import mirror_episode_to_workspace
 
 
@@ -416,6 +417,7 @@ READ_ONLY_TOOLS = {
     "search_audio_assets",
     "read_file",
     "inspect_audio",
+    "validate_script_structure",
 }
 WRITE_TOOLS = {
     "patch_script_scenes",
@@ -444,6 +446,7 @@ TOOL_CN_NAME: dict[str, str] = {
     "run_bash": "沙箱音频处理",
     "vox_ai": "调用 AI 与音效库",
     "inspect_audio": "音频质检测试",
+    "validate_script_structure": "校验剧本结构",
     "apply_to_studio": "原子回写工程",
     "request_approval": "请求审批确认",
 }
@@ -623,28 +626,62 @@ def _summarize_observation(tool_name: str, res: dict[str, Any]) -> dict[str, Any
                 for s in (res.get("skills") or [])[:3]
             ],
         }
+    if tool_name == "validate_script_structure":
+        return {
+            "tool": tool_name,
+            "ok": bool(res.get("ok", True)),
+            "passed": bool(res.get("passed")),
+            "errors": list(res.get("errors") or []),
+            "warnings": list(res.get("warnings") or []),
+            "stats": dict(res.get("stats") or {}),
+        }
+    if tool_name == "read_file":
+        return {
+            "tool": tool_name,
+            "ok": bool(res.get("ok", True)),
+            "path": res.get("path"),
+            "content": str(res.get("content") or "")[:3200],
+        }
+    if tool_name == "apply_to_studio":
+        return {
+            "tool": tool_name,
+            "ok": bool(res.get("ok", False)),
+            "new_revision": res.get("new_revision"),
+            "errors": list(res.get("errors") or res.get("validation_errors") or []),
+            "changed_node_ids": list(res.get("changed_node_ids") or [])[:20],
+        }
     return {"tool": tool_name, "ok": True, "summary": res.get("summary") or "已完成"}
 
 
-def _build_system_prompt(mode: str, summary_text: str | None) -> str:
+def _build_system_prompt(mode: str, summary_text: str | None, *, sandbox_enabled: bool = False) -> str:
+    all_specs = list(TOOL_SPECS) + (list(ATOMIC_TOOL_SPECS) if sandbox_enabled else [])
     tools_desc = "\n".join(
         f"- {t.name} ({t.risk}): {t.description} 参数: {json.dumps(t.parameters_schema, ensure_ascii=False)}"
-        for t in TOOL_SPECS
+        for t in all_specs
     )
     mode_hint = (
         "当前为【Plan 仅讨论方案模式】：禁止调用任何修改/付费/覆盖工具，只能调用只读工具并通过 propose_director_plan 输出方案。"
         if mode == "plan"
         else "当前为【Execute 允许直接修改模式】：可调用局部修改工具（后端会自动跳过锁定节点并对付费/覆盖动作弹出确认卡）。"
     )
+    sandbox_hint = (
+        "\n【沙箱剧本拆分规范】收到拆分 `raw_input.txt` 任务时：\n"
+        "1. 先调用 read_file(path='raw_input.txt') 读取原文。\n"
+        "2. 用 edit_file 写入标准 script.md（`## [scene:scene-1] 场次标题` 与 `- [s1-line-1] **角色名** (emotion): 台词正文`，"
+        "严禁把剧名/时长/角色表/时间戳/音效标记拆成角色或口播正文，音效写入 `<!-- sfx: ... -->`，配乐写入 `<!-- bgm: ... -->`）与 cast.yaml。\n"
+        "3. 必须调用 validate_script_structure 自检；若 passed=false，逐条修正 errors 并重新自检直至 passed=true。\n"
+        "4. 自检通过后调用 apply_to_studio(summary='...', changed_files=['script.md', 'cast.yaml']) 原子落库（后端会自动绑定默认音色并生成初始画布）。\n"
+        if sandbox_enabled
+        else ""
+    )
     ctx_block = f"\n历史压缩摘要：\n{summary_text}\n" if summary_text else ""
     return (
-        "你是 VoxStudio 的 AI 副导演，用温暖、简洁、创作者听得懂的中文沟通，严禁在 reply 里出现任何英文函数名或代码标识（如 inspect_episode_state、patch_canvas_nodes）。\n"
-        "你可以进行多轮推理（最多 20 步）：遇到需要「先查再改」的复合指令（例如先查曲库里有没有某类 BGM/音效再挂到第 X 场），"
-        "必须先在当前步调用只读工具（如 search_audio_assets、inspect_episode_state），拿到真实返回的 media_asset_id、scene_group_id 或 node_id 后，"
-        "在下一轮再调用 patch_canvas_nodes（使用 add_bgm_node 或 add_sfx_node 并填入真实 media_asset_id 与 target_node_id）。\n"
+        "你是 VoxStudio 的 AI 制作人/副导演，用温暖、简洁、创作者听得懂的中文沟通，严禁在 reply 里出现任何英文函数名或代码标识（如 inspect_episode_state、patch_canvas_nodes、validate_script_structure）。\n"
+        "你可以进行多轮推理：遇到需要「先查再改」的复合指令（例如先查曲库里有没有某类 BGM/音效再挂到第 X 场，或读取 raw_input.txt 拆本），"
+        "必须先在当前步调用只读工具（如 search_audio_assets、inspect_episode_state、read_file、validate_script_structure），拿到真实结果后再继续下一步。\n"
         "若要一键铺开全剧画布，调用 patch_canvas_nodes 并传入 operations=[{\"op\":\"auto_layout\"}]。\n"
-        f"{mode_hint}\n{ctx_block}"
-        "可用导演工具（仅限这 10 个）：\n"
+        f"{mode_hint}{sandbox_hint}\n{ctx_block}"
+        "可用工具：\n"
         f"{tools_desc}\n\n"
         "请严格只输出 JSON 对象：\n"
         "{\"thought\":\"简短中文思考\",\"tool_calls\":[{\"name\":\"工具名\",\"arguments\":{}}],\"reply\":\"给创作者看的自然中文回复（不含英文工具名）\"}"
@@ -688,6 +725,19 @@ def _format_tool_reply(results: list[tuple[str, dict[str, Any]]], pending_approv
                 lines.append(f"暂时没找到「{res.get('query')}」相关的本地素材，可以先用描述词生成或上传音频。")
         elif name == "propose_director_plan":
             lines.append(f"我整理了一套方案：**{res.get('title')}**（共 {len(res.get('steps') or [])} 步），确认后可一键执行。")
+        elif name == "validate_script_structure":
+            if res.get("passed"):
+                st = res.get("stats") or {}
+                lines.append(f"剧本结构自检通过（共 {st.get('scene_count', 0)} 场、{st.get('line_count', 0)} 句、{st.get('speaker_count', 0)} 位角色）。")
+            else:
+                errs = "；".join(str(e) for e in (res.get("errors") or [])[:3])
+                lines.append(f"⚠️ 剧本结构自检未通过：{errs}")
+        elif name == "apply_to_studio":
+            if res.get("ok"):
+                lines.append(f"已将审核通过的改动原子落库（工程版本 v{res.get('new_revision')}）。")
+            else:
+                errs = "；".join(str(e) for e in (res.get("errors") or res.get("validation_errors") or [])[:3])
+                lines.append(f"⚠️ 工程落库被拦截：{errs}")
         elif name in WRITE_TOOLS:
             if res.get("summary"):
                 lines.append(f"{res['summary']}")
@@ -990,7 +1040,7 @@ async def run_agent_turn(
             # 1) Multi-step ReAct loop with real LLM (supports native tool_calls + JSON fallback)
             used_llm_react = False
             if chosen_llm and chosen_llm != "mock-llm":
-                sys_prompt = _build_system_prompt(ag_sess.mode, summary_txt)
+                sys_prompt = _build_system_prompt(ag_sess.mode, summary_txt, sandbox_enabled=sandbox_enabled)
                 scene_desc = ", ".join(
                     f"S{i + 1}={g['id']}({g['title']})" for i, g in enumerate(ep_stats.get("scene_groups") or [])
                 )
@@ -1139,7 +1189,16 @@ async def run_agent_turn(
                                 "data": {"job_id": t_res["job_id"], "status": t_res.get("status", "queued"), "summary": t_res.get("summary", "")},
                             }
                         step_obs.append(_summarize_observation(t_name, t_res))
-                        if t_name in WRITE_TOOLS or t_name == "propose_director_plan":
+                        # Sandbox workspace tools (edit_file/run_bash/vox_ai/validate_script_structure)
+                        # MUST feed observations back so the Agent can self-check and call apply_to_studio!
+                        if (
+                            t_name == "propose_director_plan"
+                            or (t_name == "apply_to_studio" and bool(t_res.get("ok")))
+                            or (
+                                t_name in WRITE_TOOLS
+                                and t_name not in {"edit_file", "run_bash", "vox_ai", "apply_to_studio"}
+                            )
+                        ):
                             ran_write_or_plan = True
 
                     if stopped_early or paused_for_approval:
@@ -1161,7 +1220,7 @@ async def run_agent_turn(
                             {
                                 "role": "user",
                                 "content": "[工具观测结果]\n" + json.dumps(step_obs, ensure_ascii=False)[:4000]
-                                + "\n请基于上述真实返回结果（如 media_asset_id、scene_group_id）决定下一步操作或直接给出自然中文答复。",
+                                + "\n请基于上述真实返回结果决定下一步：若刚写完 script.md/cast.yaml，请立即调用 validate_script_structure 自检；若自检通过请调用 apply_to_studio 落库；若自检或落库报错请修正后重试；全部完成后给出自然中文答复（不要输出 tool_calls）。",
                             }
                         )
                         continue
@@ -1172,7 +1231,65 @@ async def run_agent_turn(
 
             # 2) Deterministic Multi-Step Fallback (offline mock-llm or LLM failed before any tool ran)
             if not executed_results and not pending_approvals and not (used_llm_react and llm_reply):
-                if _is_compound_search_and_attach(content):
+                if (
+                    sandbox_enabled
+                    and ag_sess.episode_id
+                    and ag_sess.mode == "execute"
+                    and ("raw_input.txt" in content or ("拆本" in content and "validate_script_structure" in content))
+                ):
+                    import yaml as _yaml
+
+                    r_res = await _exec_and_record("read_file", {"path": "raw_input.txt"})
+                    yield {"event": "tool_start", "data": {"name": "read_file", "arguments": {"path": "raw_input.txt"}}}
+                    yield {"event": "tool_result", "data": {"name": "read_file", "result": r_res}}
+                    ep_dir = app_state.sandbox_manager.episode_workspace_dir(uid, ag_sess.episode_id)
+                    raw_file = ep_dir / "raw_input.txt"
+                    raw_txt = raw_file.read_text(encoding="utf-8", errors="replace") if raw_file.exists() else ""
+                    clean_scenes = parse_script_offline_clean(raw_txt)
+                    if clean_scenes:
+                        md_lines = [f"# 剧本 · {ag_sess.episode_id}", ""]
+                        speakers_ordered: list[str] = []
+                        for sc in clean_scenes:
+                            md_lines.append(f"## [scene:{sc['scene_id']}] {sc['title']}")
+                            for ln in sc["lines"]:
+                                sp = str(ln["speaker"])
+                                if sp not in speakers_ordered:
+                                    speakers_ordered.append(sp)
+                                md_lines.append(f"- [{ln['line_id']}] **{sp}** ({ln['emotion_tag']}): {ln['text']}")
+                                if ln.get("sfx_hints"):
+                                    md_lines.append(f"  <!-- sfx: {', '.join(ln['sfx_hints'])} -->")
+                                if ln.get("bgm_mood"):
+                                    md_lines.append(f"  <!-- bgm: {ln['bgm_mood']} -->")
+                            md_lines.append("")
+                        cast_data = [{"name": sp} for sp in speakers_ordered]
+                        e1 = await _exec_and_record("edit_file", {"path": "script.md", "create_content": "\n".join(md_lines)})
+                        e2 = await _exec_and_record("edit_file", {"path": "cast.yaml", "create_content": _yaml.safe_dump(cast_data, allow_unicode=True, sort_keys=False)})
+                        yield {"event": "tool_result", "data": {"name": "edit_file", "result": e1}}
+                        yield {"event": "tool_result", "data": {"name": "edit_file", "result": e2}}
+                        yield {"event": "tool_start", "data": {"name": "validate_script_structure", "arguments": {"episode_id": ag_sess.episode_id}}}
+                        v_res = await _exec_and_record("validate_script_structure", {"episode_id": ag_sess.episode_id})
+                        yield {"event": "tool_result", "data": {"name": "validate_script_structure", "result": v_res}}
+                        if v_res.get("passed"):
+                            ap_args = {"summary": "AI 拆本完成（已通过结构自检）", "changed_files": ["script.md", "cast.yaml"]}
+                            yield {"event": "tool_start", "data": {"name": "apply_to_studio", "arguments": ap_args}}
+                            ap_res = await _exec_and_record("apply_to_studio", ap_args)
+                            yield {"event": "tool_result", "data": {"name": "apply_to_studio", "result": ap_res}}
+                            if ap_res.get("ok"):
+                                yield {
+                                    "event": "workspace_updated",
+                                    "data": {
+                                        "changed_node_ids": list(ap_res.get("changed_node_ids") or []),
+                                        "changed_clip_ids": list(ap_res.get("changed_clip_ids") or []),
+                                        "workspace_revision": ap_res.get("new_revision"),
+                                        "plan_md": ap_res.get("plan_md"),
+                                    },
+                                }
+                                llm_reply = f"已完成分场拆本并通过结构自检：共 {len(clean_scenes)} 场、{len(speakers_ordered)} 位角色（{'、'.join(speakers_ordered)}），已落库并完成默认音色绑定与初始画布生成。"
+                            else:
+                                llm_reply = f"拆本落库被拦截：{'; '.join(str(x) for x in (ap_res.get('errors') or ap_res.get('validation_errors') or []))}"
+                        else:
+                            llm_reply = f"拆本自检未通过，需要进一步修正：{'; '.join(str(x) for x in (v_res.get('errors') or []))}"
+                elif _is_compound_search_and_attach(content):
                     q = _extract_search_query(content)
                     # Step 1: Search assets for REAL media_asset_id
                     s_args = {"query": q}

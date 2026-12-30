@@ -80,6 +80,11 @@ export const TOOL_HUMAN_LABELS: Record<string, ToolHumanMeta> = {
     running: "正在检测静音/响度/错字…",
     category: "音频质检",
   },
+  validate_script_structure: {
+    label: "已校验剧本分场与角色",
+    running: "正在自检剧本分场与角色结构…",
+    category: "剧本校验",
+  },
   apply_to_studio: {
     label: "已原子回写工程",
     running: "正在校验并落库工程…",

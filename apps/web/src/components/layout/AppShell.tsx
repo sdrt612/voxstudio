@@ -84,6 +84,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     hydrateActiveSelection,
     aiPanelOpen,
     setAiPanelOpen,
+    activeAgentSessionId,
+    setActiveAgentSessionId,
+    setAiSplittingEpisodeId,
     selectedCanvasNodes,
     selectedClipIds,
     timelinePlayheadMs,
@@ -105,6 +108,19 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     hydrateActiveSelection();
   }, [hydrateActiveSelection]);
+
+  // Auto-open AI Producer panel when landing with autostart=1 from Studio Home async quick-start
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const sp = new URLSearchParams(window.location.search);
+    if (sp.get("autostart") === "1") {
+      const sid = sp.get("agent_session") || sp.get("agentSessionId");
+      const eid = sp.get("episode_id") || sp.get("episodeId");
+      if (sid) setActiveAgentSessionId(sid);
+      if (eid) setAiSplittingEpisodeId(eid);
+      setAiPanelOpen(true);
+    }
+  }, [pathname, setActiveAgentSessionId, setAiPanelOpen, setAiSplittingEpisodeId]);
 
   // Hydrate sidebar & AI panel preference ONCE on mount (default AI panel hidden for zero-AI 100% width)
   useEffect(() => {
@@ -739,6 +755,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             onClose={() => toggleAiPanel()}
             projectId={activeProjectId ?? ""}
             episodeId={activeEpisodeId ?? ""}
+            initialSessionId={activeAgentSessionId}
             selectedNodes={selectedCanvasNodes}
             selectedClipIds={selectedClipIds}
             playheadMs={timelinePlayheadMs}

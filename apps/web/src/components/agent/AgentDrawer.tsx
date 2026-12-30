@@ -100,7 +100,13 @@ export function AgentDrawer({
   onActiveJobsChange?: (jobs: AsyncJobDTO[]) => void;
   onAuditionSelection?: () => void;
 }) {
-  const { notifyWorkspaceUpdated } = useVoxStore();
+  const {
+    notifyWorkspaceUpdated,
+    pendingAutoStart,
+    setPendingAutoStart,
+    setAiSplittingEpisodeId,
+  } = useVoxStore();
+  const autoStartedRef = useRef<Set<string>>(new Set());
   const [sandboxStatus, setSandboxStatus] = useState<SandboxStatus | null>(null);
   const [attachedAssets, setAttachedAssets] = useState<Array<{ id: string; name: string }>>([]);
   const [dragActive, setDragActive] = useState(false);
@@ -399,6 +405,7 @@ export function AgentDrawer({
           } else if (evt === "workspace_updated") {
             const cNodes = Array.isArray(data.changed_node_ids) ? (data.changed_node_ids as string[]) : [];
             const cClips = Array.isArray(data.changed_clip_ids) ? (data.changed_clip_ids as string[]) : [];
+            setAiSplittingEpisodeId(null);
             notifyWorkspaceUpdated({
               changedNodeIds: cNodes,
               changedClipIds: cClips,
@@ -440,8 +447,63 @@ export function AgentDrawer({
       abortRef.current = null;
       setRunning(false);
       setStreamingNote(null);
+      setAiSplittingEpisodeId(null);
     }
   };
+
+  // Auto-fire quick-start streaming script segmentation ONCE when landing with autostart=1
+  const sendMessageRef = useRef(sendMessage);
+  sendMessageRef.current = sendMessage;
+
+  useEffect(() => {
+    if (!open || !activeSession || running) return;
+    const sid = activeSession.session_id;
+    if (autoStartedRef.current.has(sid)) return;
+
+    let promptToFire: string | null = null;
+    if (pendingAutoStart && pendingAutoStart.sessionId === sid) {
+      promptToFire = pendingAutoStart.prompt;
+    } else if (typeof window !== "undefined") {
+      try {
+        const storedRaw = window.sessionStorage.getItem(`voxstudio.autostart.${sid}`);
+        if (storedRaw) {
+          const parsed = JSON.parse(storedRaw) as { prompt?: string };
+          if (parsed?.prompt) promptToFire = parsed.prompt;
+        }
+      } catch {
+        // ignore storage errors
+      }
+      if (!promptToFire) {
+        const sp = new URLSearchParams(window.location.search);
+        const urlSid = sp.get("agent_session") || sp.get("agentSessionId");
+        if (sp.get("autostart") === "1" && (!urlSid || urlSid === sid)) {
+          promptToFire =
+            "请读取 raw_input.txt，按当前节目形态完成分场拆本与角色表提取，" +
+            "严禁把剧名/时长/时间戳/音效标记拆成角色。" +
+            "拆完后必须调用 validate_script_structure 自检，如有问题自行修正直至通过，" +
+            "然后调用 apply_to_studio 落库并完成默认音色绑定与初始画布生成。";
+        }
+      }
+    }
+
+    if (!promptToFire) return;
+    autoStartedRef.current.add(sid);
+    setPendingAutoStart(null);
+    setAiSplittingEpisodeId(episodeId || activeSession.episode_id || null);
+    if (typeof window !== "undefined") {
+      try {
+        window.sessionStorage.removeItem(`voxstudio.autostart.${sid}`);
+        const url = new URL(window.location.href);
+        if (url.searchParams.has("autostart")) {
+          url.searchParams.delete("autostart");
+          window.history.replaceState({}, "", url.pathname + url.search + url.hash);
+        }
+      } catch {
+        // ignore history errors
+      }
+    }
+    void sendMessageRef.current(promptToFire, "execute");
+  }, [open, activeSession, running, pendingAutoStart, setPendingAutoStart, setAiSplittingEpisodeId, episodeId]);
 
   const handleSteer = async (action: "steer" | "stop") => {
     if (!activeSession) return;

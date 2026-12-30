@@ -71,8 +71,18 @@ export async function requestJson<T>(
   if (!resp.ok) {
     let detail = `${resp.status} ${resp.statusText}`;
     try {
-      const body = (await resp.json()) as { detail?: string };
-      if (body.detail) detail = body.detail;
+      const body = (await resp.json()) as {
+        detail?: string | { message?: string; errors?: string[] } | Array<{ msg?: string }>;
+      };
+      if (typeof body.detail === "string") {
+        detail = body.detail;
+      } else if (Array.isArray(body.detail)) {
+        detail = body.detail.map((d) => d.msg || "").filter(Boolean).join("；") || detail;
+      } else if (body.detail && typeof body.detail === "object") {
+        const msg = body.detail.message || "";
+        const errs = Array.isArray(body.detail.errors) ? body.detail.errors.join("；") : "";
+        detail = [msg, errs].filter(Boolean).join("：") || JSON.stringify(body.detail);
+      }
     } catch {
       // ignore non-json error body
     }

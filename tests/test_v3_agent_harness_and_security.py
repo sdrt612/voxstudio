@@ -22,9 +22,24 @@ def _make_settings(tmp_path: Path, db_name: str, **overrides):
         auth_mode="strict",
         auto_seed_default_admin=False,
         plugin_secret_key="test-strong-v3-secret-key-for-agent-harness-123456",
+        sandbox_enabled=True,
+        sandbox_backend="local",
+        sandbox_root_dir=str(tmp_path / "sandboxes"),
     )
     base.update(overrides)
     return Settings(**base)
+
+
+async def _run_auto_start(client: httpx.AsyncClient, hdr: dict[str, str], qdata: dict) -> list[tuple[str, dict]]:
+    assert qdata.get("auto_start") is True
+    assert qdata.get("auto_start_prompt")
+    resp = await client.post(
+        f"/api/v1/agent/sessions/{qdata['session_id']}/messages",
+        json={"content": qdata["auto_start_prompt"], "mode": "execute"},
+        headers=hdr,
+    )
+    assert resp.status_code == 200, resp.text
+    return _parse_sse(resp.text)
 
 
 def _parse_sse(body: str) -> list[tuple[str, dict]]:
@@ -172,6 +187,8 @@ async def test_v3_agent_harness_full_lifecycle(tmp_path: Path) -> None:
             proj_id = qdata["project_id"]
             sess_id = qdata["session_id"]
             assert "/canvas?" in qdata["canvas_url"]
+            assert "autostart=1" in qdata["script_url"]
+            await _run_auto_start(client, hdr, qdata)
 
             canvas_before = (await client.get(f"/api/v1/episodes/{ep_id}/canvas", headers=hdr)).json()
             take_nodes = [n for n in canvas_before["nodes"] if n["type"] == "take_compare_node"]
@@ -386,10 +403,11 @@ async def test_chitchat_greeting_no_tools_and_suggested_actions(tmp_path: Path) 
             assert qs.status_code == 201
             sess_id = qs.json()["session_id"]
 
-            # Verify quick-start welcome message carries proactive suggested_actions
-            detail0 = (await client.get(f"/api/v1/agent/sessions/{sess_id}", headers=hdr)).json()
-            welcome_acts = detail0["messages"][0]["tool_result"]["suggested_actions"]
-            assert isinstance(welcome_acts, list) and len(welcome_acts) >= 2
+            # Verify quick-start returns async handoff instruction instead of blocking synchronously
+            qdata = qs.json()
+            assert qdata["auto_start"] is True
+            assert qdata["auto_start_prompt"]
+            await _run_auto_start(client, hdr, qdata)
 
             # Greeting must NOT invoke tools or expose English tool names
             resp = await client.post(
@@ -439,6 +457,7 @@ async def test_react_multi_turn_search_then_attach_bgm(tmp_path: Path) -> None:
             proj_id = qdata["project_id"]
             ep_id = qdata["episode_id"]
             sess_id = qdata["session_id"]
+            await _run_auto_start(client, hdr, qdata)
 
             # Seed 2 explicit scene groups so Scene 2 targeting is deterministically verified
             canvas0 = (await client.get(f"/api/v1/episodes/{ep_id}/canvas", headers=hdr)).json()
@@ -540,6 +559,7 @@ async def test_mcp_approval_guardrail_blocks_without_confirm(tmp_path: Path) -> 
             )
             assert qs.status_code == 201
             ep_id = qs.json()["episode_id"]
+            await _run_auto_start(client, hdr, qs.json())
 
             # Verify tools/list advertises optional confirm param on high-risk tools
             mcp_list = (
@@ -650,6 +670,7 @@ async def test_agent_lock_scene_via_chat(tmp_path: Path) -> None:
             assert qs.status_code == 201
             ep_id = qs.json()["episode_id"]
             sess_id = qs.json()["session_id"]
+            await _run_auto_start(client, hdr, qs.json())
 
             lock_resp = await client.post(
                 f"/api/v1/agent/sessions/{sess_id}/messages",

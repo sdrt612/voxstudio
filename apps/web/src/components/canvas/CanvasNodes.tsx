@@ -92,7 +92,7 @@ function useZoomLod(): ZoomLod {
   return "detail";
 }
 
-function StatusLed({ status }: { status: EffectiveNodeStatus }) {
+function StatusLed({ status, reason }: { status: EffectiveNodeStatus; reason?: string }) {
   const cls =
     status === "ready"
       ? "bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.75)]"
@@ -101,9 +101,17 @@ function StatusLed({ status }: { status: EffectiveNodeStatus }) {
         : status === "error"
           ? "bg-rose-500 shadow-[0_0_6px_rgba(244,63,94,0.85)]"
           : "bg-zinc-500";
-  const title =
+  const base =
     status === "ready" ? "已就绪" : status === "generating" ? "生成中" : status === "error" ? "失败（可重试）" : "待生成";
+  // Surface the backend-provided reason so users know WHY a node is not ready.
+  const title = reason ? `${base}\n${reason}` : base;
   return <span className={`inline-block h-2 w-2 shrink-0 rounded-full ${cls}`} title={title} />;
+}
+
+/** Read a human-readable reason persisted on the node by the backend. */
+function readNodeReason(data: Record<string, unknown>): string | undefined {
+  const msg = data["error_message"];
+  return typeof msg === "string" && msg.trim() ? msg : undefined;
 }
 
 function readViewMeta(data: Record<string, unknown>): NodeViewMeta {
@@ -726,6 +734,7 @@ function MusicSfxNodeView({ id, data }: NodeProps) {
   const trackType = String(d["track_type"] ?? "sfx_anchored") as TrackType;
   const gainDb = typeof d["gain_db"] === "number" ? d["gain_db"] : 0;
   const status = getEffectiveNodeStatus(id, d, actions.nodeStatuses, "music");
+  const reason = readNodeReason(d);
   const label = String(d["label"] ?? (trackType === "bgm" ? "背景配乐" : trackType === "room_tone" ? "环境底噪" : "音效"));
   const hi = actions.inspectorNodeId === id || actions.highlightedNodeId === id;
   const tagText = trackType === "bgm" ? "BGM" : trackType === "room_tone" ? "底噪" : "SFX";
@@ -766,7 +775,7 @@ function MusicSfxNodeView({ id, data }: NodeProps) {
             <Play className="h-2.5 w-2.5" />
           </button>
         )}
-        <StatusLed status={status} />
+        <StatusLed status={status} reason={reason} />
       </div>
       <Handle id="audio" type="source" position={Position.Right} className="!h-2 !w-2 !border-[#161920] !bg-purple-400" title="音频输出 → FX (audio)" />
     </div>

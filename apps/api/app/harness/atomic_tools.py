@@ -32,7 +32,12 @@ from ..models.tables import AgentApprovalRow, AudioQAReportRow, EpisodeRow
 from ..plugins.pipeline import persist_media_asset_row
 from ..services.embeddings import search_media_semantic
 from ..services.media_tagging import build_asset_content_tags
-from .workspace_mirror import apply_workspace_to_studio, mirror_episode_to_workspace
+from .script_validator import validate_script_structure as _validate_script_structure
+from .workspace_mirror import (
+    apply_workspace_to_studio,
+    mirror_episode_to_workspace,
+    parse_script_md_for_validation,
+)
 
 _PUNCT_RE = re.compile(r"[\s，。！？、；：‘’“”（）()\[\]【】,.!?;:\"'`~—…·\-]+")
 _SILENCE_START_RE = re.compile(r"silence_start:\s*([0-9.]+)")
@@ -134,6 +139,23 @@ ATOMIC_TOOL_SPECS: list[AgentToolSpec] = [
                 "asset_id": {"type": "string"},
             },
             "required": ["file_path"],
+        },
+    ),
+    AgentToolSpec(
+        name="validate_script_structure",
+        title="校验剧本分场与角色结构",
+        description="确定性检查剧本是否把剧名/时长/时间戳/音效标记误拆为角色或台词、是否存在场次塌缩与孤立角色。拆完剧本后必须先调用自检，passed=true 后才允许调用 apply_to_studio 落库。",
+        risk="read",
+        requires_approval=False,
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "episode_id": {"type": "string", "description": "剧集 ID，默认当前会话绑定剧集"},
+                "scenes": {"type": "array", "description": "可选：直接传入待校验的 scenes JSON"},
+                "characters": {"type": "array", "description": "可选：直接传入待校验的 characters JSON"},
+                "raw_text": {"type": "string", "description": "可选：原始剧本文本，不传则读取沙箱 raw_input.txt"},
+            },
+            "required": [],
         },
     ),
     AgentToolSpec(
@@ -729,6 +751,11 @@ async def execute_atomic_tool(
         if create_content is not None:
             fpath.parent.mkdir(parents=True, exist_ok=True)
             fpath.write_text(str(create_content), encoding="utf-8")
+            try:
+                import os
+                os.chmod(fpath, 0o666)
+            except OSError:
+                pass
             return {"ok": True, "path": rel, "action": "created"}
         if not fpath.exists():
             return {"ok": False, "error": f"文件不存在且未提供 create_content：{rel}"}
@@ -740,7 +767,56 @@ async def execute_atomic_tool(
         if old_str not in text:
             return {"ok": False, "error": f"未在 {rel} 中找到精确匹配的 old_str"}
         fpath.write_text(text.replace(old_str, new_str, 1), encoding="utf-8")
+        try:
+            import os
+            os.chmod(fpath, 0o666)
+        except OSError:
+            pass
         return {"ok": True, "path": rel, "action": "edited"}
+
+    if name == "validate_script_structure":
+        import yaml as _yaml
+
+        target_ep_id = str(arguments.get("episode_id") or episode_id).strip()
+        target_dir = mgr.episode_workspace_dir(actor_id, target_ep_id)
+        if not (target_dir / ".vox_state.json").exists():
+            await mirror_episode_to_workspace(session, app_state, actor_id, target_ep_id)
+
+        raw_text_arg = arguments.get("raw_text")
+        if raw_text_arg is not None:
+            raw_text = str(raw_text_arg)
+        elif (target_dir / "raw_input.txt").exists():
+            raw_text = (target_dir / "raw_input.txt").read_text(encoding="utf-8", errors="replace")
+        else:
+            ep_row = await session.get(EpisodeRow, target_ep_id)
+            raw_text = str(((ep_row.script_ir_json or {}) if ep_row else {}).get("raw_input") or "")
+
+        chars_arg = arguments.get("characters")
+        chars_for_check: list[dict[str, Any]] | None = None
+        if isinstance(chars_arg, list):
+            chars_for_check = [c for c in chars_arg if isinstance(c, dict)]
+        elif (target_dir / "cast.yaml").exists():
+            try:
+                loaded_cast = _yaml.safe_load((target_dir / "cast.yaml").read_text(encoding="utf-8"))
+                if isinstance(loaded_cast, list) and loaded_cast:
+                    chars_for_check = [c for c in loaded_cast if isinstance(c, dict)]
+            except Exception:
+                chars_for_check = None
+
+        scenes_arg = arguments.get("scenes")
+        if isinstance(scenes_arg, list):
+            scenes_for_check = [s for s in scenes_arg if isinstance(s, dict)]
+        else:
+            md_path = target_dir / "script.md"
+            md_text = md_path.read_text(encoding="utf-8", errors="replace") if md_path.exists() else ""
+            scenes_for_check = parse_script_md_for_validation(md_text)
+            if not scenes_for_check:
+                ep_row = await session.get(EpisodeRow, target_ep_id)
+                if ep_row and isinstance(ep_row.script_ir_json, dict):
+                    scenes_for_check = list(ep_row.script_ir_json.get("scenes") or [])
+
+        report = _validate_script_structure(raw_text, scenes_for_check, chars_for_check)
+        return {"ok": True, **report}
 
     if name == "run_bash":
         command = str(arguments.get("command") or "").strip()

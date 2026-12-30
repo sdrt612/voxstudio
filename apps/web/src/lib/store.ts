@@ -93,6 +93,12 @@ interface VoxStudioState {
   // v5 Audio AI IDE global collaboration slice
   aiPanelOpen: boolean;
   setAiPanelOpen: (open: boolean) => void;
+  activeAgentSessionId: string | null;
+  setActiveAgentSessionId: (sessionId: string | null) => void;
+  pendingAutoStart: { sessionId: string; episodeId: string; prompt: string } | null;
+  setPendingAutoStart: (payload: { sessionId: string; episodeId: string; prompt: string } | null) => void;
+  aiSplittingEpisodeId: string | null;
+  setAiSplittingEpisodeId: (episodeId: string | null) => void;
   selectedCanvasNodes: Array<{ id: string; label: string; locked?: boolean }>;
   setSelectedCanvasNodes: (nodes: Array<{ id: string; label: string; locked?: boolean }>) => void;
   timelinePlayheadMs: number;
@@ -181,6 +187,12 @@ export const useVoxStore = create<VoxStudioState>((set) => ({
       },
     }));
   },
+  activeAgentSessionId: null,
+  setActiveAgentSessionId: (sessionId) => set({ activeAgentSessionId: sessionId }),
+  pendingAutoStart: null,
+  setPendingAutoStart: (payload) => set({ pendingAutoStart: payload }),
+  aiSplittingEpisodeId: null,
+  setAiSplittingEpisodeId: (episodeId) => set({ aiSplittingEpisodeId: episodeId }),
   selectedCanvasNodes: [],
   setSelectedCanvasNodes: (nodes) => set({ selectedCanvasNodes: nodes }),
   timelinePlayheadMs: 0,

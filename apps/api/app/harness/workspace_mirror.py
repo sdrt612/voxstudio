@@ -32,13 +32,17 @@ from ..core.security import AuthenticatedUser, record_audit_log
 from ..models.tables import CharacterBibleRow, EpisodeRow, MediaAssetRow
 from ..plugins.pipeline import persist_media_asset_row
 from ..services.media_tagging import build_asset_content_tags
+from .script_validator import validate_script_structure
 from .tools import create_episode_snapshot
 
-_SCENE_HDR_RE = re.compile(r"^##\s+\[(?:scene:)?(?P<scene_id>[^\]]+)\]\s*(?P<title>.*)$")
+_SCENE_HDR_RE = re.compile(r"^##\s+(?:\[(?:scene:)?(?P<scene_id>[^\]]+)\]\s*)?(?P<title>.*)$")
 _LINE_RE = re.compile(
-    r"^-\s+\[(?P<line_id>[^\]]+)\]\s+\*\*(?P<speaker>[^*]+)\*\*"
-    r"(?:\s*\((?P<emotion>[^)]+)\))?\s*:\s*(?P<text>.*)$"
+    r"^-\s+(?:\[(?P<line_id>[^\]]+)\]\s+)?\*\*(?P<speaker>[^*]+)\*\*"
+    r"(?:\s*\((?P<emotion>[^)]+)\))?\s*[:：]\s*(?P<text>.*)$"
 )
+_SFX_COMMENT_RE = re.compile(r"^<!--\s*sfx:\s*(.+?)\s*-->$", re.IGNORECASE)
+_BGM_COMMENT_RE = re.compile(r"^<!--\s*bgm:\s*(.+?)\s*-->$", re.IGNORECASE)
+_DIRECTIVE_COMMENT_RE = re.compile(r"^<!--\s*directive:\s*(.+?)\s*-->$", re.IGNORECASE)
 _AUDIO_REF_RE = re.compile(r"(?:file://)?(?:\./)?outputs/[A-Za-z0-9._/\-]+\.(?:wav|mp3|flac|m4a|ogg|aac)", re.IGNORECASE)
 
 
@@ -86,6 +90,67 @@ def render_script_md(script_dict: dict[str, Any], char_name_by_id: dict[str, str
     return "\n".join(lines).rstrip() + "\n"
 
 
+def parse_script_md_for_validation(
+    md_text: str,
+    char_name_by_id: dict[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    """Parse `script.md` into scene dicts preserving real human speaker names for structure validation."""
+    name_map = char_name_by_id or {}
+    scenes: list[dict[str, Any]] = []
+    cur_scene: dict[str, Any] | None = None
+    for raw in (md_text or "").splitlines():
+        sline = raw.strip()
+        if not sline or sline.startswith("# "):
+            continue
+        if sline.startswith("<!--"):
+            if cur_scene and cur_scene["lines"]:
+                m_sfx = _SFX_COMMENT_RE.match(sline)
+                if m_sfx:
+                    hints = [h.strip() for h in re.split(r"[,，、;；]", m_sfx.group(1)) if h.strip()]
+                    cur_scene["lines"][-1].setdefault("sfx_hints", []).extend(hints)
+                    continue
+                m_bgm = _BGM_COMMENT_RE.match(sline)
+                if m_bgm:
+                    cur_scene["lines"][-1]["bgm_mood"] = m_bgm.group(1).strip()
+                    continue
+                m_dir = _DIRECTIVE_COMMENT_RE.match(sline)
+                if m_dir:
+                    cur_scene["lines"][-1]["prompt_directive"] = m_dir.group(1).strip()
+                    continue
+            continue
+        sm = _SCENE_HDR_RE.match(sline)
+        if sm:
+            sid = (sm.group("scene_id") or "").strip() or f"scene-{len(scenes) + 1}"
+            title = (sm.group("title") or "").strip() or sid
+            cur_scene = {"scene_id": sid, "title": title, "description": "", "lines": []}
+            scenes.append(cur_scene)
+            continue
+        if sline.startswith("> ") and cur_scene is not None:
+            cur_scene["description"] = sline[2:].strip()
+            continue
+        lm = _LINE_RE.match(sline)
+        if lm:
+            if cur_scene is None:
+                cur_scene = {"scene_id": "scene-1", "title": "默认场次", "description": "", "lines": []}
+                scenes.append(cur_scene)
+            s_idx = len(scenes)
+            l_idx = len(cur_scene["lines"]) + 1
+            lid = (lm.group("line_id") or "").strip() or f"s{s_idx}-line-{l_idx}"
+            raw_sp = lm.group("speaker").strip()
+            speaker = name_map.get(raw_sp, raw_sp)
+            emotion = (lm.group("emotion") or "neutral").strip()
+            text = lm.group("text").strip()
+            cur_scene["lines"].append({
+                "line_id": lid,
+                "speaker": speaker,
+                "emotion_tag": emotion,
+                "text": text,
+                "sfx_hints": [],
+                "bgm_mood": None,
+            })
+    return scenes
+
+
 def parse_script_md_merge(
     md_text: str,
     base_script_dict: dict[str, Any],
@@ -104,12 +169,31 @@ def parse_script_md_merge(
 
     for raw in md_text.splitlines():
         sline = raw.strip()
-        if not sline or sline.startswith("# ") or sline.startswith("<!--"):
+        if not sline or sline.startswith("# "):
+            continue
+        if sline.startswith("<!--"):
+            if cur_scene and cur_scene["lines"]:
+                m_sfx = _SFX_COMMENT_RE.match(sline)
+                if m_sfx:
+                    hints = [h.strip() for h in re.split(r"[,，、;；]", m_sfx.group(1)) if h.strip()]
+                    cur_scene["lines"][-1]["sfx_hints"] = [
+                        *list(cur_scene["lines"][-1].get("sfx_hints") or []),
+                        *hints,
+                    ]
+                    continue
+                m_bgm = _BGM_COMMENT_RE.match(sline)
+                if m_bgm:
+                    cur_scene["lines"][-1]["bgm_mood"] = m_bgm.group(1).strip()
+                    continue
+                m_dir = _DIRECTIVE_COMMENT_RE.match(sline)
+                if m_dir:
+                    cur_scene["lines"][-1]["prompt_directive"] = m_dir.group(1).strip()
+                    continue
             continue
         sm = _SCENE_HDR_RE.match(sline)
         if sm:
-            sid = sm.group("scene_id").strip()
-            title = sm.group("title").strip() or sid
+            sid = (sm.group("scene_id") or "").strip() or f"scene-{len(parsed_scenes) + 1}"
+            title = (sm.group("title") or "").strip() or sid
             prev = base_scenes.get(sid)
             if prev is not None:
                 cur_scene = {**prev, "scene_id": sid, "title": title, "lines": []}
@@ -128,9 +212,11 @@ def parse_script_md_merge(
         lm = _LINE_RE.match(sline)
         if lm:
             if cur_scene is None:
-                cur_scene = {"scene_id": "sc-1", "title": "默认场次", "description": "", "lines": []}
+                cur_scene = {"scene_id": "scene-1", "title": "默认场次", "description": "", "lines": []}
                 parsed_scenes.append(cur_scene)
-            lid = lm.group("line_id").strip()
+            s_idx = len(parsed_scenes)
+            l_idx = len(cur_scene["lines"]) + 1
+            lid = (lm.group("line_id") or "").strip() or f"s{s_idx}-line-{l_idx}"
             speaker = lm.group("speaker").strip()
             emotion = (lm.group("emotion") or "neutral").strip()
             text = lm.group("text").strip()
@@ -299,6 +385,10 @@ async def mirror_episode_to_workspace(
         "- [ ] 广电响度质检（-23 LUFS / <= -1.5 dBTP）\n"
     )
     (ep_dir / "plan.md").write_text(plan_text, encoding="utf-8")
+    raw_input_val = str(script_dict.get("raw_input") or "").strip()
+    raw_input_path = ep_dir / "raw_input.txt"
+    if raw_input_val and not raw_input_path.exists():
+        raw_input_path.write_text(raw_input_val, encoding="utf-8")
 
     # Write compact searchable index of global reusable SFX / BGM / Room Tone library
     asset_rows = list(
@@ -329,12 +419,14 @@ async def mirror_episode_to_workspace(
         ep_dir / "canvas.json",
         ep_dir / "timeline.json",
         ep_dir / "plan.md",
+        ep_dir / "raw_input.txt",
         ep_dir / "assets" / "sfx_catalog_index.json",
     ):
-        try:
-            os.chmod(fpath, 0o666)
-        except OSError:
-            pass
+        if fpath.exists():
+            try:
+                os.chmod(fpath, 0o666)
+            except OSError:
+                pass
     return ep_dir
 
 
@@ -500,6 +592,7 @@ async def apply_workspace_to_studio(
         ).scalars().all()
     )
     char_id_by_name = {c.name: c.character_id for c in chars}
+    char_name_by_id = {c.character_id: c.name for c in chars}
 
     validation_errors: list[str] = []
     new_canvas = old_canvas
@@ -507,31 +600,97 @@ async def apply_workspace_to_studio(
     new_script = old_script
     new_plan_md = ep.active_plan_md
 
+    apply_canvas = changed_files is None or any(
+        f.strip().lstrip("./") == "canvas.json" for f in changed_files
+    )
+    apply_timeline = changed_files is None or any(
+        f.strip().lstrip("./") == "timeline.json" for f in changed_files
+    )
+    apply_plan = changed_files is None or any(
+        f.strip().lstrip("./") == "plan.md" for f in changed_files
+    )
+
     canvas_file = workspace_ep_dir / "canvas.json"
-    if canvas_file.exists():
+    if apply_canvas and canvas_file.exists():
         try:
             new_canvas = json.loads(canvas_file.read_text(encoding="utf-8"))
         except Exception as exc:
             validation_errors.append(f"canvas.json JSON parse error: {exc}")
 
     timeline_file = workspace_ep_dir / "timeline.json"
-    if timeline_file.exists():
+    if apply_timeline and timeline_file.exists():
         try:
             new_timeline = json.loads(timeline_file.read_text(encoding="utf-8"))
         except Exception as exc:
             validation_errors.append(f"timeline.json JSON parse error: {exc}")
 
+    # Mandatory script structure validation gate when script.md or cast.yaml is modified
+    explicit_script_or_cast = changed_files is not None and any(
+        f.strip().lstrip("./") in {"script.md", "cast.yaml"} for f in changed_files
+    )
     script_file = workspace_ep_dir / "script.md"
-    if script_file.exists() and (changed_files is None or "script.md" in changed_files):
+    cast_file = workspace_ep_dir / "cast.yaml"
+    raw_input_file = workspace_ep_dir / "raw_input.txt"
+    cast_items: list[dict[str, Any]] | None = None
+    if cast_file.exists():
+        try:
+            loaded_cast = yaml.safe_load(cast_file.read_text(encoding="utf-8"))
+            if isinstance(loaded_cast, list):
+                cast_items = [x for x in loaded_cast if isinstance(x, dict)]
+        except Exception as exc:
+            if explicit_script_or_cast:
+                validation_errors.append(f"cast.yaml YAML parse error: {exc}")
+
+    script_md_text = script_file.read_text(encoding="utf-8") if script_file.exists() else ""
+    parsed_val_scenes = (
+        parse_script_md_for_validation(script_md_text, char_name_by_id)
+        if script_md_text.strip()
+        else []
+    )
+    script_changed_implicitly = False
+    if changed_files is None and script_file.exists():
+        baseline_md = render_script_md(old_script, char_name_by_id)
+        script_changed_implicitly = script_md_text.strip() != baseline_md.strip()
+    cast_changed_implicitly = False
+    if changed_files is None and cast_items is not None:
+        old_names = [c.name for c in chars]
+        new_names = [str(c.get("name") or "").strip() for c in cast_items if str(c.get("name") or "").strip()]
+        cast_changed_implicitly = bool(new_names) and new_names != old_names
+
+    should_validate_script = explicit_script_or_cast or script_changed_implicitly or cast_changed_implicitly
+    if should_validate_script:
+        raw_text_for_val = (
+            raw_input_file.read_text(encoding="utf-8")
+            if raw_input_file.exists()
+            else str(old_script.get("raw_input") or "")
+        )
+        chars_for_val: list[dict[str, Any]] | None = None
+        if cast_items is not None and len(cast_items) > 0:
+            chars_for_val = cast_items
+        val_report = validate_script_structure(raw_text_for_val, parsed_val_scenes, chars_for_val)
+        if not val_report["passed"]:
+            return {
+                "ok": False,
+                "status_code": 422,
+                "new_revision": current_rev,
+                "conflicts": [],
+                "locked_violations": [],
+                "validation_errors": val_report["errors"],
+                "errors": val_report["errors"],
+                "warnings": val_report["warnings"],
+                "stats": val_report["stats"],
+            }
+
+    if script_file.exists() and (should_validate_script or changed_files is None or "script.md" in changed_files):
         new_script, s_errs = parse_script_md_merge(
-            script_file.read_text(encoding="utf-8"),
+            script_md_text,
             old_script,
             char_id_by_name,
         )
         validation_errors.extend(s_errs)
 
     plan_file = workspace_ep_dir / "plan.md"
-    if plan_file.exists():
+    if apply_plan and plan_file.exists():
         new_plan_md = plan_file.read_text(encoding="utf-8")
 
     # Step 2: Optimistic lock conflict check BEFORE modifying DB
@@ -661,16 +820,18 @@ async def apply_workspace_to_studio(
         new_script = _replace_outputs_refs(new_script, ref_to_asset)
 
     # Re-validate Step 1 with Pydantic contracts AFTER replacing outputs/ refs
-    try:
-        new_canvas = CanvasGraph.model_validate(new_canvas).model_dump(mode="json")
-    except ValidationError as exc:
-        for err in exc.errors():
-            validation_errors.append(f"canvas.json {'.'.join(str(x) for x in err['loc'])}: {err['msg']}")
-    try:
-        new_timeline = TimelineJSON.model_validate(new_timeline).model_dump(mode="json")
-    except ValidationError as exc:
-        for err in exc.errors():
-            validation_errors.append(f"timeline.json {'.'.join(str(x) for x in err['loc'])}: {err['msg']}")
+    if apply_canvas:
+        try:
+            new_canvas = CanvasGraph.model_validate(new_canvas).model_dump(mode="json")
+        except ValidationError as exc:
+            for err in exc.errors():
+                validation_errors.append(f"canvas.json {'.'.join(str(x) for x in err['loc'])}: {err['msg']}")
+    if apply_timeline:
+        try:
+            new_timeline = TimelineJSON.model_validate(new_timeline).model_dump(mode="json")
+        except ValidationError as exc:
+            for err in exc.errors():
+                validation_errors.append(f"timeline.json {'.'.join(str(x) for x in err['loc'])}: {err['msg']}")
     try:
         new_script = ScriptIR.model_validate(new_script).model_dump(mode="json")
     except ValidationError as exc:
@@ -715,11 +876,78 @@ async def apply_workspace_to_studio(
         or _node_changed(old_clips_map[cid], new_clips_map[cid])
     )
 
-    # Step 6: Atomic DB commit + revision bump + state refresh
+    # Step 6: Upsert new valid characters from script.md/cast.yaml, atomic DB commit + revision bump
+    if should_validate_script and parsed_val_scenes:
+        char_by_lower: dict[str, CharacterBibleRow] = {c.name.strip().lower(): c for c in chars}
+        for c in chars:
+            for al in c.aliases_json or []:
+                char_by_lower[str(al).strip().lower()] = c
+        # Collect ordered speaker names from cast.yaml + validated scenes
+        ordered_names: list[str] = []
+        cast_meta_by_name: dict[str, dict[str, Any]] = {}
+        for ci in cast_items or []:
+            cn = str(ci.get("name") or "").strip()
+            if cn:
+                cast_meta_by_name[cn.lower()] = ci
+                if cn.lower() not in {x.lower() for x in ordered_names}:
+                    ordered_names.append(cn)
+        for sc in parsed_val_scenes:
+            for ln in sc.get("lines") or []:
+                sp = str(ln.get("speaker") or "").strip()
+                if sp and sp.lower() not in {x.lower() for x in ordered_names}:
+                    ordered_names.append(sp)
+        for sp in ordered_names:
+            lk = sp.lower()
+            if lk not in char_by_lower:
+                ci = cast_meta_by_name.get(lk) or {}
+                new_char = CharacterBibleRow(
+                    character_id=str(ci.get("character_id") or f"char-{uuid.uuid4().hex[:10]}"),
+                    project_id=ep.project_id,
+                    name=sp,
+                    aliases_json=list(ci.get("aliases") or []),
+                    voice_asset_id=ci.get("voice_asset_id"),
+                    preferred_tts_plugin_id=ci.get("preferred_tts_plugin_id"),
+                    default_params_json=dict(ci.get("default_params") or {}),
+                    created_at=_utc_now(),
+                )
+                session.add(new_char)
+                chars.append(new_char)
+                char_by_lower[lk] = new_char
+        # Ensure every line in new_script points to a real CharacterBibleRow character_id
+        for s_idx, sc in enumerate(new_script.get("scenes") or []):
+            v_lines = (
+                parsed_val_scenes[s_idx].get("lines") or []
+                if s_idx < len(parsed_val_scenes)
+                else []
+            )
+            for l_idx, ln in enumerate(sc.get("lines") or []):
+                cur_cid = str(ln.get("character_id") or "")
+                sp_name = str(v_lines[l_idx].get("speaker") or "") if l_idx < len(v_lines) else cur_cid
+                matched = char_by_lower.get(sp_name.strip().lower()) or char_by_lower.get(cur_cid.strip().lower())
+                if matched is not None:
+                    ln["character_id"] = matched.character_id
+        new_script["characters"] = [
+            {
+                "character_id": c.character_id,
+                "name": c.name,
+                "aliases": list(c.aliases_json or []),
+                "voice_asset_id": c.voice_asset_id,
+                "preferred_tts_plugin_id": c.preferred_tts_plugin_id,
+                "default_params": dict(c.default_params_json or {}),
+            }
+            for c in chars
+        ]
+        # Preserve raw_input hint for UI awareness
+        if old_script.get("raw_input") and not new_script.get("raw_input"):
+            new_script["raw_input"] = old_script["raw_input"]
+
     ep.script_ir_json = new_script
-    ep.canvas_graph_json = new_canvas
-    ep.timeline_json = new_timeline
-    ep.active_plan_md = new_plan_md
+    if apply_canvas:
+        ep.canvas_graph_json = new_canvas
+    if apply_timeline:
+        ep.timeline_json = new_timeline
+    if apply_plan:
+        ep.active_plan_md = new_plan_md
     ep.version = int(ep.version or 1) + 1
     ep.workspace_revision = current_rev + 1
     ep.updated_at = _utc_now()
@@ -742,6 +970,26 @@ async def apply_workspace_to_studio(
         )
     await session.commit()
     await session.refresh(ep)
+
+    # Auto-assign default sensory voices & initial canvas when a newly split script lands
+    if should_validate_script and parsed_val_scenes:
+        try:
+            from ..routers.script import assign_default_sensory_voices
+            await assign_default_sensory_voices(session, ep.project_id)
+            if not ((ep.canvas_graph_json or {}).get("nodes")):
+                from ..agents.canvas_director_agent import generate_ai_director_canvas
+                await generate_ai_director_canvas(
+                    session,
+                    app_state.plugin_registry,
+                    ep.episode_id,
+                    preserve_locked=True,
+                    auto_bind_assets=True,
+                    generation_mode="per_line",
+                )
+                await session.refresh(ep)
+                new_canvas = _default_canvas_dict(ep)
+        except Exception:
+            pass
 
     # Sync back `.vox_state.json` & rewritten files so subsequent AI edits see new base_revision & asset_ids
     new_locked = _collect_locked_ids(new_canvas, new_timeline)
